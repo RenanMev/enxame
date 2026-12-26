@@ -39,27 +39,30 @@ impl Render for Workspace {
             .text_color(text())
             .font_family(UI_FONT)
             .text_size(px(14.))
-            .on_action(cx.listener(|t, _: &NewTask, w, cx| t.open_new_task(None, w, cx)))
-            .on_action(cx.listener(|t, _: &AddProject, w, cx| t.open_add_project(w, cx)))
-            .on_action(cx.listener(|t, _: &NewShell, w, cx| t.open_shell(w, cx)))
-            .on_action(cx.listener(|t, _: &CloseTab, w, cx| {
-                let index = t.active.and_then(|id| t.terminals.get(&id)).map(|s| s.active);
-                if let Some(index) = index.filter(|_| t.page == Page::Task) {
-                    t.close_tab(index, w, cx);
-                }
-            }))
-            .on_action(cx.listener(|t, _: &NextTab, w, cx| t.cycle_tab(1, w, cx)))
-            .on_action(cx.listener(|t, _: &PreviousTab, w, cx| t.cycle_tab(-1, w, cx)))
+            // Com uma janela aberta, só ela responde.
+            .when(self.modal.is_none(), |d| {
+                d.on_action(cx.listener(|t, _: &NewTask, w, cx| t.open_new_task(None, w, cx)))
+                .on_action(cx.listener(|t, _: &AddProject, w, cx| t.open_add_project(w, cx)))
+                .on_action(cx.listener(|t, _: &NewShell, w, cx| t.open_shell(w, cx)))
+                .on_action(cx.listener(|t, _: &CloseTab, w, cx| {
+                    let index = t.active.and_then(|id| t.terminals.get(&id)).map(|s| s.active);
+                    if let Some(index) = index.filter(|_| t.page == Page::Task) {
+                        t.close_tab(index, w, cx);
+                    }
+                }))
+                .on_action(cx.listener(|t, _: &NextTab, w, cx| t.cycle_tab(1, w, cx)))
+                .on_action(cx.listener(|t, _: &PreviousTab, w, cx| t.cycle_tab(-1, w, cx)))
+                .on_action(cx.listener(|t, _: &ToggleChanges, w, cx| t.toggle_changes(w, cx)))
+                .on_action(cx.listener(|t, _: &ToggleSidebar, _, cx| {
+                    t.sidebar_open = !t.sidebar_open;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|t, _: &ShowHarnesses, w, cx| t.show_harnesses(w, cx)))
+                .on_action(cx.listener(|t, _: &NextTask, w, cx| t.step_task(1, w, cx)))
+                .on_action(cx.listener(|t, _: &PreviousTask, w, cx| t.step_task(-1, w, cx)))
+                .on_action(cx.listener(|t, _: &NextWaiting, w, cx| t.next_waiting(w, cx)))
+            })
             .on_action(cx.listener(|t, _: &TogglePalette, w, cx| t.toggle_palette(w, cx)))
-            .on_action(cx.listener(|t, _: &ToggleChanges, w, cx| t.toggle_changes(w, cx)))
-            .on_action(cx.listener(|t, _: &ToggleSidebar, _, cx| {
-                t.sidebar_open = !t.sidebar_open;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|t, _: &ShowHarnesses, w, cx| t.show_harnesses(w, cx)))
-            .on_action(cx.listener(|t, _: &NextTask, w, cx| t.step_task(1, w, cx)))
-            .on_action(cx.listener(|t, _: &PreviousTask, w, cx| t.step_task(-1, w, cx)))
-            .on_action(cx.listener(|t, _: &NextWaiting, w, cx| t.next_waiting(w, cx)))
             .on_action(cx.listener(|t, _: &CloseModal, w, cx| t.close_modal(w, cx)))
             .on_action(cx.listener(|t, _: &Submit, w, cx| t.submit(w, cx)))
             .on_action(cx.listener(|t, _: &Quit, w, cx| t.quit(w, cx)))

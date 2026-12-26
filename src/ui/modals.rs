@@ -42,7 +42,7 @@ pub struct ProjectForm {
 impl Workspace {
     pub fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = Some(modal);
-        window.focus(&self.focus, cx);
+        window.focus(&self.modal_focus, cx);
         cx.notify();
     }
 
@@ -249,6 +249,7 @@ impl Workspace {
             div()
                 .id("fundo")
                 .key_context("Modal")
+                .track_focus(&self.modal_focus)
                 .absolute()
                 .inset_0()
                 .occlude()

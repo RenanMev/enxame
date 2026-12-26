@@ -104,6 +104,7 @@ pub struct Toast {
 
 pub struct Workspace {
     pub focus: FocusHandle,
+    pub modal_focus: FocusHandle,
     pub paths: Paths,
     pub store: Store,
     pub harnesses: Vec<Harness>,
@@ -157,6 +158,7 @@ impl Workspace {
 
         let mut this = Self {
             focus: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
             paths,
             store,
             harnesses,
