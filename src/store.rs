@@ -5,11 +5,28 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{params, Connection, Row};
 
+use crate::flow::{
+    engine::Run,
+    model::{examples, Flow},
+};
+
+mod extras;
+pub use extras::*;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     pub id: i64,
     pub name: String,
     pub path: PathBuf,
+    /// Comando que prepara cada cópia criada por um fluxo, como copiar o `.env`.
+    pub setup: String,
+}
+
+/// Um fluxo desenhado pela pessoa.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedFlow {
+    pub id: i64,
+    pub flow: Flow,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +35,8 @@ pub struct Task {
     pub project_id: i64,
     pub title: String,
     pub harness: String,
+    /// `None`: o padrão do agente.
+    pub model: Option<String>,
     /// Onde o agente trabalha: o worktree, ou a própria pasta do projeto.
     pub dir: PathBuf,
     /// Só existe quando a tarefa tem worktree próprio.
@@ -25,8 +44,10 @@ pub struct Task {
     pub base_commit: Option<String>,
 }
 
+mod queue;
+
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
 }
 
 impl Store {
@@ -53,16 +74,124 @@ impl Store {
                 harness TEXT NOT NULL,
                 dir TEXT NOT NULL,
                 branch TEXT,
-                base_commit TEXT
+                base_commit TEXT,
+                model TEXT
              );",
         )?;
-        Ok(Self { db })
+        // Bancos criados antes de existir a escolha de modelo.
+        let has_model = db
+            .prepare("SELECT 1 FROM pragma_table_info('task') WHERE name = 'model'")?
+            .exists([])?;
+        if !has_model {
+            db.execute_batch("ALTER TABLE task ADD COLUMN model TEXT;")?;
+        }
+        let has_setup = db
+            .prepare("SELECT 1 FROM pragma_table_info('project') WHERE name = 'setup'")?
+            .exists([])?;
+        if !has_setup {
+            db.execute_batch("ALTER TABLE project ADD COLUMN setup TEXT NOT NULL DEFAULT '';")?;
+        }
+        let has_archived = db
+            .prepare("SELECT 1 FROM pragma_table_info('task') WHERE name = 'archived'")?
+            .exists([])?;
+        if !has_archived {
+            db.execute_batch("ALTER TABLE task ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS command (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                line TEXT NOT NULL
+             );",
+        )?;
+        extras::init(&db)?;
+        queue::prepare(&db)?;
+        let store = Self { db };
+        // Tudo ou nada: pela metade, a próxima abertura pularia o que faltou.
+        let tx = store.db.unchecked_transaction()?;
+        let had_flows = tx
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'flow'")?
+            .exists([])?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS flow (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS flow_run (
+                task_id INTEGER PRIMARY KEY REFERENCES task(id) ON DELETE CASCADE,
+                body TEXT NOT NULL
+             );",
+        )?;
+        // Só na primeira vez: um exemplo apagado não volta.
+        if !had_flows {
+            for flow in examples() {
+                store.add_flow(&flow)?;
+            }
+        }
+        tx.commit()?;
+        Ok(store)
+    }
+
+    // ---- fluxos ----
+
+    pub fn flows(&self) -> Result<Vec<SavedFlow>> {
+        let mut q = self.db.prepare("SELECT id, body FROM flow ORDER BY id")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = vec![];
+        for row in rows {
+            let (id, body) = row?;
+            out.extend(readable("fluxo", id, &body).map(|flow| SavedFlow { id, flow }));
+        }
+        Ok(out)
+    }
+
+    pub fn add_flow(&self, flow: &Flow) -> Result<i64> {
+        self.db.execute("INSERT INTO flow (body) VALUES (?1)", [serde_json::to_string(flow)?])?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn save_flow(&self, id: i64, flow: &Flow) -> Result<()> {
+        self.db.execute(
+            "UPDATE flow SET body = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(flow)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_flow(&self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM flow WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn runs(&self) -> Result<Vec<(i64, Run)>> {
+        let mut q = self.db.prepare("SELECT task_id, body FROM flow_run")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = vec![];
+        for row in rows {
+            let (id, body) = row?;
+            out.extend(readable("andamento do fluxo", id, &body).map(|run| (id, run)));
+        }
+        Ok(out)
+    }
+
+    pub fn save_run(&self, task: i64, run: &Run) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO flow_run (task_id, body) VALUES (?1, ?2)
+             ON CONFLICT(task_id) DO UPDATE SET body = excluded.body",
+            params![task, serde_json::to_string(run)?],
+        )?;
+        Ok(())
+    }
+
+    // ---- projetos ----
+
+    pub fn set_setup(&self, project: i64, setup: &str) -> Result<()> {
+        self.db.execute("UPDATE project SET setup = ?2 WHERE id = ?1", params![project, setup])?;
+        Ok(())
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let mut q = self.db.prepare("SELECT id, name, path FROM project ORDER BY id")?;
+        let mut q = self.db.prepare("SELECT id, name, path, setup FROM project ORDER BY id")?;
         let rows = q.query_map([], |r| {
-            Ok(Project { id: r.get(0)?, name: r.get(1)?, path: path(r, 2)? })
+            Ok(Project { id: r.get(0)?, name: r.get(1)?, path: path(r, 2)?, setup: r.get(3)? })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -72,7 +201,8 @@ impl Store {
             "INSERT INTO project (name, path) VALUES (?1, ?2)",
             params![name, path.to_string_lossy()],
         )?;
-        Ok(Project { id: self.db.last_insert_rowid(), name: name.into(), path: path.into() })
+        let id = self.db.last_insert_rowid();
+        Ok(Project { id, name: name.into(), path: path.into(), setup: String::new() })
     }
 
     pub fn remove_project(&self, id: i64) -> Result<()> {
@@ -82,7 +212,7 @@ impl Store {
 
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.db.prepare(
-            "SELECT id, project_id, title, harness, dir, branch, base_commit FROM task ORDER BY id",
+            "SELECT id, project_id, title, harness, dir, branch, base_commit, model FROM task ORDER BY id",
         )?;
         let rows = q.query_map([], |r| {
             Ok(Task {
@@ -93,6 +223,7 @@ impl Store {
                 dir: path(r, 4)?,
                 branch: r.get(5)?,
                 base_commit: r.get(6)?,
+                model: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -101,18 +232,24 @@ impl Store {
     /// Grava a tarefa e preenche o `id`.
     pub fn add_task(&self, task: &mut Task) -> Result<()> {
         self.db.execute(
-            "INSERT INTO task (project_id, title, harness, dir, branch, base_commit)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO task (project_id, title, harness, dir, branch, base_commit, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 task.project_id,
                 task.title,
                 task.harness,
                 task.dir.to_string_lossy(),
                 task.branch,
-                task.base_commit
+                task.base_commit,
+                task.model
             ],
         )?;
         task.id = self.db.last_insert_rowid();
+        Ok(())
+    }
+
+    pub fn rename_task(&self, id: i64, title: &str) -> Result<()> {
+        self.db.execute("UPDATE task SET title = ?2 WHERE id = ?1", params![id, title])?;
         Ok(())
     }
 
@@ -122,6 +259,11 @@ impl Store {
     }
 }
 
+/// Uma linha que não dá para ler fica no banco, mas não impede o app de abrir.
+fn readable<T: serde::de::DeserializeOwned>(what: &str, id: i64, body: &str) -> Option<T> {
+    serde_json::from_str(body).map_err(|e| eprintln!("enxame: não li o {what} {id}: {e}")).ok()
+}
+
 fn path(row: &Row, index: usize) -> rusqlite::Result<PathBuf> {
     row.get::<_, String>(index).map(PathBuf::from)
 }
@@ -129,6 +271,7 @@ fn path(row: &Row, index: usize) -> rusqlite::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flow::engine::Place;
 
     #[test]
     fn survives_reopening() {
@@ -142,15 +285,46 @@ mod tests {
             project_id: p.id,
             title: "Ação".into(),
             harness: "codex".into(),
+            model: Some("gpt-x".into()),
             dir: "/tmp/w".into(),
             branch: Some("enxame/acao".into()),
             base_commit: None,
         };
         store.add_task(&mut t).unwrap();
+        store.set_setup(p.id, "npm install").unwrap();
+        let mut flow = store.flows().unwrap().remove(0);
+        flow.flow.name = "Meu".into();
+        store.save_flow(flow.id, &flow.flow).unwrap();
+        store.remove_flow(2).unwrap();
+        let root = Place { dir: "/tmp/w".into(), branch: "b".into(), base: "c".into() };
+        let mut run = Run::new(flow.flow.clone(), "pedido".into(), root);
+        run.start();
+        store.save_run(t.id, &run).unwrap();
         drop(store);
         let store = Store::open(&file).unwrap();
-        assert_eq!(store.tasks().unwrap(), vec![t]);
+        assert_eq!(store.tasks().unwrap(), vec![t.clone()]);
+        assert_eq!(store.projects().unwrap()[0].setup, "npm install");
+        let flows = store.flows().unwrap();
+        assert_eq!(flows.len(), examples().len() - 1, "o exemplo apagado não volta");
+        assert_eq!(flows[0], flow);
+        assert_eq!(store.runs().unwrap(), vec![(t.id, run)]);
         store.remove_project(p.id).unwrap();
+        assert!(store.runs().unwrap().is_empty());
         assert!(store.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_databases_gain_the_model_column() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE project (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
+             CREATE TABLE task (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, title TEXT NOT NULL,
+                harness TEXT NOT NULL, dir TEXT NOT NULL, branch TEXT, base_commit TEXT);
+             INSERT INTO project VALUES (1, 'loja', '/tmp/loja');
+             INSERT INTO task VALUES (1, 1, 'Antiga', 'claude', '/tmp/loja', NULL, NULL);",
+        )
+        .unwrap();
+        let tasks = Store::init(db).unwrap().tasks().unwrap();
+        assert_eq!((tasks.len(), tasks[0].title.as_str(), &tasks[0].model), (1, "Antiga", &None));
     }
 }

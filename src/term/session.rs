@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     time::Duration,
@@ -48,8 +48,6 @@ impl Dimensions for Dims {
 #[derive(Debug)]
 pub enum SessionEvent {
     Output,
-    Title(Option<String>),
-    Bell,
     CopyToClipboard(String),
     Exited(i32),
 }
@@ -60,6 +58,7 @@ pub struct Launch {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub path_env: Option<String>,
+    pub env: Vec<(String, String)>,
     pub unset_env: Vec<String>,
 }
 
@@ -84,15 +83,6 @@ impl EventListener for Proxy {
             Event::TextAreaSizeRequest(format) => {
                 let size = *self.size.lock();
                 self.input.send(format(size).into_bytes()).ok();
-            }
-            Event::Title(title) => {
-                self.ui.try_send(SessionEvent::Title(Some(title))).ok();
-            }
-            Event::ResetTitle => {
-                self.ui.try_send(SessionEvent::Title(None)).ok();
-            }
-            Event::Bell => {
-                self.ui.try_send(SessionEvent::Bell).ok();
             }
             Event::ClipboardStore(_, text) => {
                 self.ui.try_send(SessionEvent::CopyToClipboard(text)).ok();
@@ -138,6 +128,9 @@ impl Session {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "enxame");
+        for (key, value) in &launch.env {
+            cmd.env(key, value);
+        }
         for key in &launch.unset_env {
             cmd.env_remove(key);
         }
@@ -232,13 +225,14 @@ impl Session {
         Ok((session, ui_rx))
     }
 
-    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
-        self.input.send(bytes.into()).ok();
+    /// `false`: o programa fechou e ninguém vai ler.
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) -> bool {
+        !self.exited.load(Ordering::Acquire) && self.input.send(bytes.into()).is_ok()
     }
 
-    pub fn paste(&self, text: &str) {
+    pub fn paste(&self, text: &str) -> bool {
         let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
-        self.write(encode_paste(text, bracketed));
+        self.write(encode_paste(text, bracketed))
     }
 
     pub fn mode(&self) -> TermMode {
@@ -271,13 +265,19 @@ impl Session {
 
     /// Texto visível na parte ativa da tela, uma linha por linha.
     pub fn screen_text(&self) -> String {
+        self.text(0)
+    }
+
+    /// A tela e até `above` linhas do que já rolou para cima.
+    pub fn text(&self, above: usize) -> String {
         let term = self.term.lock();
         let grid = term.grid();
         let mut out = String::new();
-        for line in 0..grid.screen_lines() {
+        let first = -(above.min(grid.history_size()) as i32);
+        for line in first..grid.screen_lines() as i32 {
             let start = out.len();
             for col in 0..grid.columns() {
-                let cell = &grid[Point::new(Line(line as i32), Column(col))];
+                let cell = &grid[Point::new(Line(line), Column(col))];
                 if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
                 {
                     out.push(cell.c);
@@ -290,25 +290,48 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        let Some(pid) = self.pid.map(|p| p as i32) else { return };
+/// Quantos grupos de processos ainda estão sendo encerrados.
+static CLOSING: AtomicUsize = AtomicUsize::new(0);
+
+/// Espera os terminais fechados saírem de vez, com um limite de tempo. Bloqueia.
+pub fn wait_closed() {
+    for _ in 0..40 {
+        if CLOSING.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Session {
+    /// Encerra o programa e o que ele tiver iniciado no mesmo grupo.
+    pub fn close(&mut self) {
+        let Some(pid) = self.pid.take().map(|p| p as i32) else { return };
         if self.exited.load(Ordering::Acquire) {
             return;
         }
-        // O filho é líder da própria sessão, então o sinal alcança também o que
-        // o agente tiver iniciado no mesmo grupo.
+        CLOSING.fetch_add(1, Ordering::AcqRel);
         unsafe { libc::kill(-pid, libc::SIGHUP) };
-        let exited = self.exited.clone();
         std::thread::spawn(move || {
+            // O líder pode sair antes dos filhos: o que conta é o grupo.
+            let gone = || unsafe { libc::kill(-pid, 0) } != 0;
             for _ in 0..30 {
-                if exited.load(Ordering::Acquire) {
-                    return;
+                if gone() {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            if !gone() {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            CLOSING.fetch_sub(1, Ordering::AcqRel);
         });
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -340,6 +363,7 @@ mod tests {
             args: vec!["-c".into(), script.into()],
             cwd: "/".into(),
             path_env: None,
+            env: vec![],
             unset_env: vec!["ENXAME_SEGREDO".into()],
         };
         Session::spawn(&launch, Dims { cols: 40, rows: 10 }).unwrap()
@@ -371,6 +395,11 @@ mod tests {
         assert_eq!(wait_exit(&rx), 0);
         let text = s.screen_text();
         assert!(text.contains("21 77") && text.contains("<ação>"), "{text}");
+        let end = Instant::now() + Duration::from_secs(5);
+        while s.write("tarde\r") {
+            assert!(Instant::now() < end, "aceitou texto depois do fim");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -393,6 +422,19 @@ mod tests {
                 state != "Z" && fields.nth(1) == Some(&group.to_string())
             })
             .count()
+    }
+
+    /// O líder sai com o SIGHUP; o filho que o ignora não pode sobrar.
+    #[test]
+    fn dropping_kills_children_that_ignore_hangup() {
+        let (s, _rx) = sh("(trap '' HUP; sleep 300) & wait");
+        std::thread::sleep(Duration::from_millis(200));
+        let pid = s.pid.unwrap() as i32;
+        assert!(alive_in_group(pid) >= 2);
+        drop(s);
+        wait_closed();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(alive_in_group(pid), 0);
     }
 
     #[test]

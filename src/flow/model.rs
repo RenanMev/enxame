@@ -1,0 +1,769 @@
+//! O desenho de um fluxo: etapas, ligações e as regras dos caminhos paralelos.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+pub type StepId = u32;
+
+/// Largura de uma etapa no quadro e espaço padrão entre duas.
+pub const WIDTH: f32 = 232.;
+pub const GAP: f32 = 72.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Start,
+    Agent,
+    Command,
+    Human,
+    Join,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exit {
+    Next,
+    Ok,
+    No,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    pub id: StepId,
+    pub kind: Kind,
+    pub name: String,
+    /// Instrução do agente, comando do terminal ou o que a pessoa deve conferir.
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub links: BTreeMap<Exit, Vec<StepId>>,
+    /// Quem trabalha nela; em Juntar, quem resolve conflitos.
+    pub harness: String,
+    pub model: String,
+    pub skills: Vec<String>,
+    /// Uma revisão aprova ou pede ajustes, em vez de só terminar.
+    pub review: bool,
+    pub writes: bool,
+    /// Quantas vezes pode devolver antes de chamar a pessoa.
+    pub max_returns: u32,
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: Kind::Agent,
+            name: String::new(),
+            text: String::new(),
+            x: 0.,
+            y: 0.,
+            links: BTreeMap::new(),
+            harness: "claude".into(),
+            model: String::new(),
+            skills: vec![],
+            review: false,
+            writes: true,
+            max_returns: 3,
+        }
+    }
+}
+
+impl Step {
+    pub fn new(id: StepId, kind: Kind, x: f32, y: f32) -> Self {
+        let name = match kind {
+            Kind::Start => "Tarefa",
+            Kind::Agent => "Novo agente",
+            Kind::Command => "Testes",
+            Kind::Human => "Conferir",
+            Kind::Join => "Juntar",
+        };
+        let text = if kind == Kind::Command { "npm test" } else { "" };
+        Self { id, kind, name: name.into(), text: text.into(), x, y, ..Default::default() }
+    }
+
+    pub fn exits(&self) -> &'static [Exit] {
+        match self.kind {
+            Kind::Start | Kind::Join => &[Exit::Next],
+            Kind::Agent if !self.review => &[Exit::Next],
+            _ => &[Exit::Ok, Exit::No],
+        }
+    }
+
+    pub fn exit_label(&self, exit: Exit) -> &'static str {
+        match (self.kind, exit) {
+            (Kind::Start, _) => "Começa",
+            (Kind::Join, _) => "Juntou",
+            (Kind::Command, Exit::Ok) => "Passou",
+            (Kind::Command, Exit::No) => "Falhou",
+            (_, Exit::Next) => "Terminou",
+            (_, Exit::Ok) => "Aprovado",
+            (_, Exit::No) => "Pede ajustes",
+        }
+    }
+
+    pub fn targets(&self, exit: Exit) -> &[StepId] {
+        self.links.get(&exit).map_or(&[], |v| v.as_slice())
+    }
+
+    /// Só as ligações de saídas que a etapa tem hoje; as outras ficam guardadas.
+    fn live_links(&self) -> impl Iterator<Item = (Exit, &[StepId])> {
+        self.exits().iter().map(|e| (*e, self.targets(*e)))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Flow {
+    pub name: String,
+    pub steps: Vec<Step>,
+}
+
+/// Um caminho paralelo. Vazio é o tronco; cada divisão acrescenta `/etapa.saída.número`.
+pub type Lane = String;
+
+pub fn parent_lane(lane: &str) -> &str {
+    lane.rfind('/').map_or("", |at| &lane[..at])
+}
+
+pub fn child_lane(lane: &str, step: StepId, exit: Exit, index: usize) -> Lane {
+    let exit = match exit {
+        Exit::Next => 'n',
+        Exit::Ok => 'o',
+        Exit::No => 'x',
+    };
+    format!("{lane}/{step}.{exit}.{}", index + 1)
+}
+
+/// "caminho 2.1" para mostrar; vazio no tronco.
+pub fn lane_label(lane: &str) -> String {
+    if lane.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = lane.split('/').skip(1).filter_map(|p| p.rsplit('.').next()).collect();
+    format!("caminho {}", parts.join("."))
+}
+
+/// Os caminhos que nasceram na mesma divisão deste.
+fn split_prefix(lane: &str) -> &str {
+    lane.rfind('.').map_or("", |at| &lane[..=at])
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    Empty,
+    /// Liga caminhos paralelos sem uma etapa Juntar.
+    Crossed(StepId),
+    /// Um caminho paralelo acaba sem chegar a um Juntar.
+    Open(StepId),
+    /// Dá voltas sem nenhuma devolução que as limite.
+    Endless(StepId),
+    Loose(Vec<StepId>),
+    NoText(StepId),
+}
+
+impl Problem {
+    pub fn step(&self) -> Option<StepId> {
+        match self {
+            Self::Empty => None,
+            Self::Crossed(s) | Self::Open(s) | Self::Endless(s) | Self::NoText(s) => Some(*s),
+            Self::Loose(all) => all.first().copied(),
+        }
+    }
+
+    /// Uma etapa solta é só ignorada; o resto impede o fluxo de começar.
+    pub fn blocks(&self) -> bool {
+        !matches!(self, Self::Loose(_))
+    }
+
+    pub fn text(&self, flow: &Flow) -> String {
+        let name = |id: &StepId| flow.step(*id).map_or("", |s| s.name.as_str());
+        match self {
+            Self::Empty => "Ligue a tarefa a pelo menos uma etapa.".into(),
+            Self::Crossed(s) => {
+                format!("“{}” liga caminhos paralelos sem uma etapa Juntar.", name(s))
+            }
+            Self::Open(s) => {
+                format!("O caminho de “{}” não chega a uma etapa Juntar.", name(s))
+            }
+            Self::Endless(s) => format!("“{}” está numa volta que nunca termina.", name(s)),
+            Self::NoText(s) => format!("Falta o comando de “{}”.", name(s)),
+            Self::Loose(all) if all.len() == 1 => {
+                format!("“{}” não está ligada ao fluxo.", name(&all[0]))
+            }
+            Self::Loose(all) => format!("{} etapas não estão ligadas ao fluxo.", all.len()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Analysis {
+    pub lanes: BTreeMap<StepId, Lane>,
+    pub problems: Vec<Problem>,
+}
+
+impl Flow {
+    pub fn empty(name: &str) -> Self {
+        Self { name: name.into(), steps: vec![Step::new(1, Kind::Start, 0., 40.)] }
+    }
+
+    pub fn step(&self, id: StepId) -> Option<&Step> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+
+    pub fn step_mut(&mut self, id: StepId) -> Option<&mut Step> {
+        self.steps.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn start(&self) -> Option<&Step> {
+        self.steps.iter().find(|s| s.kind == Kind::Start)
+    }
+
+    pub fn next_id(&self) -> StepId {
+        self.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    /// Percorre o fluxo uma vez e diz em que caminho cada etapa roda. Cada divisão
+    /// abre caminhos; só uma etapa Juntar os fecha.
+    pub fn analyze(&self) -> Analysis {
+        let mut out = Analysis::default();
+        let Some(start) = self.start() else {
+            out.problems.push(Problem::Empty);
+            return out;
+        };
+        if start.targets(Exit::Next).is_empty() {
+            out.problems.push(Problem::Empty);
+        }
+        let mut crossed = BTreeSet::new();
+        // Todos os caminhos de uma divisão precisam fechar no mesmo Juntar.
+        let mut closes: BTreeMap<String, StepId> = BTreeMap::new();
+        out.lanes.insert(start.id, String::new());
+        let mut queue = VecDeque::from([start.id]);
+        while let Some(id) = queue.pop_front() {
+            let Some(step) = self.step(id) else { continue };
+            let lane = out.lanes[&id].clone();
+            for (exit, targets) in step.live_links() {
+                if targets.is_empty() && exit != Exit::No && !lane.is_empty() {
+                    out.problems.push(Problem::Open(id));
+                }
+                for (i, to) in targets.iter().enumerate() {
+                    let Some(target) = self.step(*to) else { continue };
+                    let mut next = if targets.len() > 1 {
+                        child_lane(&lane, id, exit, i)
+                    } else {
+                        lane.clone()
+                    };
+                    if target.kind == Kind::Join && !next.is_empty() {
+                        let split = split_prefix(&next).to_string();
+                        if *closes.entry(split).or_insert(*to) != *to {
+                            crossed.insert(id);
+                        }
+                        next = parent_lane(&next).to_string();
+                    }
+                    match out.lanes.get(to) {
+                        None => {
+                            out.lanes.insert(*to, next);
+                            queue.push_back(*to);
+                        }
+                        Some(known) if *known != next => {
+                            crossed.insert(id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out.problems.extend(crossed.into_iter().map(Problem::Crossed));
+        out.problems.extend(self.endless(&out.lanes).map(Problem::Endless));
+        for s in &self.steps {
+            if s.kind == Kind::Command && s.text.trim().is_empty() && out.lanes.contains_key(&s.id)
+            {
+                out.problems.push(Problem::NoText(s.id));
+            }
+        }
+        let loose: Vec<_> =
+            self.steps.iter().map(|s| s.id).filter(|id| !out.lanes.contains_key(id)).collect();
+        if !loose.is_empty() {
+            out.problems.push(Problem::Loose(loose));
+        }
+        out
+    }
+
+    /// Tira as etapas sem entrada ou sem saída até não sobrar nenhuma; o que resta é uma volta.
+    /// Devoluções não contam porque têm limite.
+    fn endless(&self, reached: &BTreeMap<StepId, Lane>) -> Option<StepId> {
+        let mut left: BTreeSet<StepId> = reached.keys().copied().collect();
+        loop {
+            let fed: BTreeSet<StepId> = left
+                .iter()
+                .filter_map(|id| self.step(*id))
+                .flat_map(|s| s.live_links().filter(|(e, _)| *e != Exit::No))
+                .flat_map(|(_, t)| t.iter().copied())
+                .collect();
+            let before = left.len();
+            let leads = |id: &StepId| {
+                self.step(*id).is_some_and(|s| {
+                    s.live_links().any(|(e, t)| e != Exit::No && t.iter().any(|t| left.contains(t)))
+                })
+            };
+            left = left.iter().copied().filter(|id| fed.contains(id) && leads(id)).collect();
+            if left.is_empty() {
+                return None;
+            }
+            if left.len() == before {
+                return left.first().copied();
+            }
+        }
+    }
+
+    /// O que impede o fluxo de começar.
+    pub fn blocker(&self) -> Option<Problem> {
+        self.analyze().problems.into_iter().find(Problem::blocks)
+    }
+
+    fn crossings(&self) -> usize {
+        self.analyze().problems.iter().filter(|p| matches!(p, Problem::Crossed(_))).count()
+    }
+
+    /// Aplica a mudança só se ela não misturar caminhos paralelos.
+    fn try_edit(&mut self, edit: impl FnOnce(&mut Flow)) -> Result<(), String> {
+        let mut copy = self.clone();
+        edit(&mut copy);
+        if copy.crossings() > self.crossings() {
+            return Err("Caminhos paralelos só se encontram numa etapa Juntar, e uma devolução \
+                        não pode sair do próprio caminho."
+                .into());
+        }
+        *self = copy;
+        Ok(())
+    }
+
+    pub fn link(&mut self, from: StepId, exit: Exit, to: StepId) -> Result<(), String> {
+        if from == to {
+            return Err("Uma etapa não pode ligar nela mesma.".into());
+        }
+        if self.step(to).is_none_or(|s| s.kind == Kind::Start) {
+            return Err("A tarefa só começa o fluxo. Ligue a outra etapa.".into());
+        }
+        self.try_edit(|f| f.put(from, exit, to))
+    }
+
+    fn put(&mut self, from: StepId, exit: Exit, to: StepId) {
+        let Some(step) = self.step_mut(from) else { return };
+        let list = step.links.entry(exit).or_default();
+        // Uma devolução vai para um lugar só.
+        if exit == Exit::No {
+            list.clear();
+        }
+        if !list.contains(&to) {
+            list.push(to);
+        }
+    }
+
+    pub fn unlink(&mut self, from: StepId, exit: Exit, to: StepId) {
+        if let Some(list) = self.step_mut(from).and_then(|s| s.links.get_mut(&exit)) {
+            list.retain(|t| *t != to);
+        }
+    }
+
+    fn free_spot(&self, x: f32, mut y: f32) -> (f32, f32) {
+        let hits = |y: f32| {
+            self.steps.iter().any(|s| {
+                (s.x - x).abs() < WIDTH + 20. && y < s.y + height(s) + 20. && y + 150. > s.y
+            })
+        };
+        while hits(y) {
+            y += 60.;
+        }
+        (x, y)
+    }
+
+    /// Cria uma etapa, ligada a `from` quando houver.
+    pub fn add(
+        &mut self,
+        kind: Kind,
+        from: Option<(StepId, Exit)>,
+        at: Option<(f32, f32)>,
+    ) -> Result<StepId, String> {
+        let origin = from.and_then(|(id, _)| self.step(id));
+        let (x, y) = at.unwrap_or_else(|| match origin {
+            Some(s) => self.free_spot(s.x + WIDTH + GAP, s.y),
+            None => self.free_spot(0., 40.),
+        });
+        let step = Step::new(self.next_id(), kind, x.round(), y.round());
+        let id = step.id;
+        self.try_edit(|f| {
+            f.steps.push(step);
+            if let Some((from, exit)) = from {
+                f.put(from, exit, id);
+            }
+        })?;
+        Ok(id)
+    }
+
+    /// Onde o botão "adicionar" liga a etapa nova: a escolhida ou a última com saída livre.
+    pub fn free_exit(&self, preferred: Option<StepId>) -> Option<(StepId, Exit)> {
+        let free = |s: &Step| {
+            s.exits()
+                .iter()
+                .find(|e| **e != Exit::No && s.targets(**e).is_empty())
+                .map(|e| (s.id, *e))
+        };
+        if let Some(found) = preferred.and_then(|id| self.step(id)).and_then(free) {
+            return Some(found);
+        }
+        let reached = self.analyze().lanes;
+        self.steps
+            .iter()
+            .filter(|s| reached.contains_key(&s.id))
+            .filter(|s| free(s).is_some())
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .and_then(free)
+    }
+
+    /// Põe uma etapa no meio de uma ligação e empurra as seguintes.
+    pub fn insert(
+        &mut self,
+        kind: Kind,
+        from: StepId,
+        exit: Exit,
+        to: StepId,
+    ) -> Result<StepId, String> {
+        let (Some(a), Some(b)) = (self.step(from), self.step(to)) else {
+            return Err("Essa ligação não existe mais.".into());
+        };
+        let id = self.next_id();
+        let forward = b.x > a.x;
+        let limit = b.x;
+        let (x, y) = if forward {
+            (a.x + WIDTH + GAP, b.y)
+        } else {
+            self.free_spot((a.x + b.x) / 2., a.y.max(b.y) + 230.)
+        };
+        self.try_edit(|f| {
+            let push = x + WIDTH + GAP - limit;
+            if forward && push > 0. {
+                for s in f.steps.iter_mut().filter(|s| s.id != from && s.x >= limit) {
+                    s.x += push;
+                }
+            }
+            let mut step = Step::new(id, kind, x.round(), y.round());
+            step.links.insert(step.exits()[0], vec![to]);
+            f.steps.push(step);
+            if let Some(list) = f.step_mut(from).and_then(|s| s.links.get_mut(&exit)) {
+                for t in list.iter_mut().filter(|t| **t == to) {
+                    *t = id;
+                }
+            }
+        })?;
+        Ok(id)
+    }
+
+    /// Remove a etapa e religa quem chegava nela ao que vinha depois.
+    pub fn remove(&mut self, id: StepId) -> bool {
+        let Some(step) = self.step(id).filter(|s| s.kind != Kind::Start).cloned() else {
+            return false;
+        };
+        let after = step.targets(step.exits()[0]).to_vec();
+        let cut = |f: &mut Flow, after: &[StepId]| {
+            f.steps.retain(|s| s.id != id);
+            for s in &mut f.steps {
+                let own = s.id;
+                for (exit, list) in &mut s.links {
+                    if let Some(at) = list.iter().position(|t| *t == id) {
+                        let rest = if *exit == Exit::No { &[][..] } else { after };
+                        list.splice(at..=at, rest.iter().copied());
+                        let mut seen = BTreeSet::new();
+                        list.retain(|t| *t != own && *t != id && seen.insert(*t));
+                    }
+                }
+            }
+        };
+        if self.try_edit(|f| cut(f, &after)).is_err() {
+            cut(self, &[]);
+        }
+        true
+    }
+
+    /// Fecha com uma etapa Juntar os caminhos que ficaram abertos na divisão de `step`.
+    pub fn close_split(&mut self, step: StepId) -> Result<StepId, String> {
+        let analysis = self.analyze();
+        let lane = analysis.lanes.get(&step).cloned().unwrap_or_default();
+        let prefix = split_prefix(&lane).to_string();
+        if prefix.is_empty() {
+            return Err("Essa etapa não está num caminho paralelo.".into());
+        }
+        let inside: Vec<StepId> = analysis
+            .lanes
+            .iter()
+            .filter(|(_, l)| l.starts_with(&prefix) && !l[prefix.len()..].contains('/'))
+            .map(|(id, _)| *id)
+            .collect();
+        // Se um dos caminhos já chega a um Juntar, os outros vão para o mesmo.
+        let existing = inside.iter().filter_map(|id| self.step(*id)).find_map(|s| {
+            s.live_links().flat_map(|(_, t)| t).copied().find(|t| {
+                self.step(*t).is_some_and(|t| t.kind == Kind::Join)
+                    && analysis.lanes.get(t).is_some_and(|l| l == parent_lane(&lane))
+            })
+        });
+        let right = inside.iter().filter_map(|id| self.step(*id)).map(|s| s.x).fold(0., f32::max);
+        let top = self.step(step).map_or(40., |s| s.y);
+        let (x, y) = self.free_spot(right + WIDTH + GAP, top);
+        let new = self.next_id();
+        let id = existing.unwrap_or(new);
+        self.try_edit(|f| {
+            if existing.is_none() {
+                f.steps.push(Step::new(new, Kind::Join, x, y));
+            }
+            for from in &inside {
+                let Some(s) = f.step_mut(*from) else { continue };
+                for exit in s.exits().iter().filter(|e| **e != Exit::No) {
+                    let list = s.links.entry(*exit).or_default();
+                    if list.is_empty() {
+                        list.push(id);
+                    }
+                }
+            }
+        })?;
+        Ok(id)
+    }
+}
+
+// ---- medidas ---- fixas, para o quadro saber onde está cada saída.
+
+pub const HEAD: f32 = 52.;
+pub const TEXT: f32 = 44.;
+pub const SKILLS: f32 = 26.;
+pub const EXIT: f32 = 30.;
+
+/// O texto mostrado no cartão; em Juntar ele explica o conflito.
+pub fn shows_text(step: &Step) -> bool {
+    step.kind == Kind::Join || !step.text.trim().is_empty()
+}
+
+pub fn height(step: &Step) -> f32 {
+    exit_y(step, 0) - EXIT / 2. + EXIT * step.exits().len() as f32 + 4.
+}
+
+/// Centro da saída, medido do topo da etapa.
+pub fn exit_y(step: &Step, index: usize) -> f32 {
+    let mut y = HEAD;
+    if shows_text(step) {
+        y += TEXT;
+    }
+    if !step.skills.is_empty() {
+        y += SKILLS;
+    }
+    y + EXIT * (index as f32 + 0.5)
+}
+
+// ---- exemplos ----
+
+pub fn examples() -> Vec<Flow> {
+    let col = |n: f32| n * (WIDTH + GAP);
+    let step = |id, kind, name: &str, x, y, links: &[(Exit, &[StepId])], text: &str| Step {
+        name: name.into(),
+        text: text.into(),
+        links: links.iter().map(|(e, t)| (*e, t.to_vec())).collect(),
+        ..Step::new(id, kind, x, y)
+    };
+    use {Exit::*, Kind::*};
+    let pr = |id, x, y| Step {
+        writes: false,
+        ..step(id, Agent, "Subir PR", x, y, &[], "Envie a branch e abra o pull request.")
+    };
+    vec![
+        Flow {
+            name: "Fazer, revisar e subir PR".into(),
+            steps: vec![
+                step(1, Start, "Tarefa", 0., 40., &[(Next, &[2])], ""),
+                step(
+                    2,
+                    Agent,
+                    "Fazer",
+                    col(1.),
+                    40.,
+                    &[(Next, &[3])],
+                    "Implemente a tarefa e faça commits pequenos.",
+                ),
+                Step {
+                    review: true,
+                    writes: false,
+                    ..step(
+                        3,
+                        Agent,
+                        "Revisar",
+                        col(2.),
+                        40.,
+                        &[(Ok, &[4]), (No, &[2])],
+                        "Compare o resultado com o pedido. Liste só problemas reais.",
+                    )
+                },
+                pr(4, col(3.), 40.),
+            ],
+        },
+        Flow {
+            name: "Corrigir bug com testes".into(),
+            steps: vec![
+                step(1, Start, "Tarefa", 0., 40., &[(Next, &[2])], ""),
+                step(
+                    2,
+                    Agent,
+                    "Achar e corrigir",
+                    col(1.),
+                    40.,
+                    &[(Next, &[3])],
+                    "Reproduza o defeito antes de mudar o código.",
+                ),
+                step(3, Command, "Testes", col(2.), 40., &[(Ok, &[4]), (No, &[2])], "npm test"),
+                step(
+                    4,
+                    Human,
+                    "Conferir a correção",
+                    col(3.),
+                    40.,
+                    &[(Ok, &[5]), (No, &[2])],
+                    "Abra o app e veja se o defeito sumiu.",
+                ),
+                pr(5, col(4.), 40.),
+            ],
+        },
+        Flow {
+            name: "Dividir e juntar".into(),
+            steps: vec![
+                step(1, Start, "Tarefa", 0., 130., &[(Next, &[2, 3])], ""),
+                step(
+                    2,
+                    Agent,
+                    "Fazer a API",
+                    col(1.),
+                    0.,
+                    &[(Next, &[4])],
+                    "Faça só a parte do servidor.",
+                ),
+                step(
+                    3,
+                    Agent,
+                    "Fazer a tela",
+                    col(1.),
+                    250.,
+                    &[(Next, &[4])],
+                    "Faça só a parte da interface.",
+                ),
+                step(4, Join, "Juntar", col(2.), 130., &[(Next, &[5])], ""),
+                step(5, Command, "Testes", col(3.), 130., &[(Ok, &[6]), (No, &[7])], "npm test"),
+                pr(6, col(4.), 20.),
+                step(
+                    7,
+                    Agent,
+                    "Corrigir",
+                    col(4.),
+                    250.,
+                    &[(Next, &[5])],
+                    "Corrija o que os testes apontaram.",
+                ),
+            ],
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parallel() -> Flow {
+        examples().remove(2)
+    }
+
+    #[test]
+    fn examples_are_ready_to_run() {
+        for f in examples() {
+            assert_eq!(f.analyze().problems, vec![], "{}", f.name);
+        }
+    }
+
+    #[test]
+    fn lanes_open_at_the_split_and_close_at_the_join() {
+        let lanes = parallel().analyze().lanes;
+        assert_eq!((lanes[&2].as_str(), lanes[&3].as_str()), ("/1.n.1", "/1.n.2"));
+        assert!([1, 4, 5, 6, 7].iter().all(|id| lanes[id].is_empty()));
+        assert_eq!(lane_label("/1.n.2/3.o.1"), "caminho 2.1");
+    }
+
+    #[test]
+    fn a_lane_that_never_joins_blocks_the_flow() {
+        let mut f = parallel();
+        f.unlink(3, Exit::Next, 4);
+        assert_eq!(f.blocker(), Some(Problem::Open(3)));
+        assert_eq!(f.close_split(3), Ok(4), "usa o Juntar que já existe");
+        assert_eq!(f.blocker(), None);
+
+        f.remove(4);
+        assert!(matches!(f.blocker(), Some(Problem::Open(..))), "sem Juntar, não roda");
+    }
+
+    #[test]
+    fn closing_a_split_creates_the_join() {
+        let mut f = Flow::empty("x");
+        let a = f.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        let b = f.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        assert!(matches!(f.blocker(), Some(Problem::Open(..))));
+        let j = f.close_split(a).unwrap();
+        assert_eq!(f.step(b).unwrap().targets(Exit::Next), [j]);
+        assert_eq!(f.blocker(), None);
+    }
+
+    #[test]
+    fn links_cannot_mix_lanes() {
+        let mut f = parallel();
+        assert!(f.link(2, Exit::Next, 3).is_err(), "de um caminho para o outro");
+        let before = f.clone();
+        f.step_mut(2).unwrap().review = true;
+        f.step_mut(2).unwrap().links.insert(Exit::Ok, vec![4]);
+        assert!(f.link(2, Exit::No, 1).is_err(), "ninguém volta para a tarefa");
+        assert_ne!(f, before);
+        assert!(f.link(5, Exit::No, 5).is_err());
+    }
+
+    #[test]
+    fn siblings_must_reach_the_same_join() {
+        let mut f = Flow::empty("x");
+        let a = f.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        let b = f.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        f.add(Kind::Join, Some((a, Exit::Next)), None).unwrap();
+        assert!(f.add(Kind::Join, Some((b, Exit::Next)), None).is_err());
+    }
+
+    #[test]
+    fn a_loop_without_a_return_never_ends() {
+        let mut f = Flow::empty("x");
+        let a = f.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        let b = f.add(Kind::Agent, Some((a, Exit::Next)), None).unwrap();
+        assert_eq!(f.link(b, Exit::Next, a), Ok(()));
+        assert!(matches!(f.blocker(), Some(Problem::Endless(_))));
+    }
+
+    #[test]
+    fn insert_and_remove_keep_the_chain() {
+        let mut f = examples().remove(0);
+        let id = f.insert(Kind::Command, 2, Exit::Next, 3).unwrap();
+        assert_eq!(f.step(2).unwrap().targets(Exit::Next), [id]);
+        assert_eq!(f.step(id).unwrap().targets(Exit::Ok), [3]);
+        assert!(f.step(3).unwrap().x >= f.step(id).unwrap().x + WIDTH);
+        assert!(f.remove(id));
+        assert_eq!(f.step(2).unwrap().targets(Exit::Next), [3]);
+        assert!(!f.remove(1), "a tarefa não sai");
+        // Quem devolvia para a etapa removida fica sem devolução.
+        f.remove(2);
+        assert!(f.step(3).unwrap().targets(Exit::No).is_empty());
+        assert_eq!(f.step(1).unwrap().targets(Exit::Next), [3]);
+    }
+
+    #[test]
+    fn survives_json() {
+        for f in examples() {
+            let text = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<Flow>(&text).unwrap(), f);
+        }
+    }
+}

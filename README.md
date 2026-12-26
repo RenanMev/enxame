@@ -1,21 +1,25 @@
 # Enxame
 
-Vários agentes de código em paralelo, cada um num terminal real e no seu próprio worktree do git. Escrito em Rust com GPUI, a biblioteca de interface do editor Zed.
+Terminais e agentes de código em paralelo, cada um numa cópia própria do projeto (um worktree do git), se você quiser. Você escolhe o que roda em cada terminal: seu shell ou um agente, com o modelo que preferir. Escrito em Rust com GPUI, a biblioteca de interface do editor Zed.
 
-O Enxame abre o programa oficial de cada agente, com o login que você já fez nele. Ele não lê nem guarda credenciais.
+O Enxame abre o programa oficial de cada agente, com o login que você já fez nele. Ele não lê nem guarda esse login.
 
 ## Instalar
 
+Gere o pacote (veja abaixo) e instale:
+
 ```sh
-sudo apt install ./enxame_0.1.0_amd64.deb
+sudo apt install ./dist/enxame_*.deb
 ```
 
 Precisa de Linux com driver Vulkan. Os agentes são instalados à parte.
 
 ## Compilar
 
+Precisa do [rustup](https://rustup.rs), que baixa sozinho a versão certa do Rust.
+
 ```sh
-sudo apt install build-essential cmake pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+sudo apt install build-essential dpkg-dev cmake pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
   libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev
 cargo run --release
 packaging/deb.sh   # gera dist/*.deb
@@ -25,32 +29,100 @@ packaging/deb.sh   # gera dist/*.deb
 
 | Atalho | O que faz |
 | --- | --- |
-| Ctrl Shift N | Nova tarefa |
-| Ctrl Shift J | Ir para o próximo agente que espera você |
-| Ctrl Shift P | Buscar tarefa ou comando |
+| Ctrl Shift N | Novo terminal |
+| Ctrl Shift I | Começar de uma issue do GitHub |
+| Ctrl Shift S | Pedidos salvos: enviar ao agente aberto ou inserir no pedido |
+| Ctrl Shift J | Ir para o próximo terminal que espera você |
+| Ctrl Shift P | Buscar terminal ou comando |
 | Ctrl Shift D | Alterações |
-| Ctrl Shift T | Novo terminal na tarefa |
+| Ctrl Shift G | Commitar (abre as alterações na mensagem) |
+| Ctrl Shift Y | Abrir no editor o arquivo das alterações |
+| Ctrl Shift L | Fila de pedidos do agente |
+| Ctrl Shift T | Nova aba no mesmo terminal |
 | Ctrl Shift W | Fechar aba |
-| Ctrl Tab | Próxima aba |
-| Ctrl Shift ↑ ↓ | Trocar de tarefa |
+| Ctrl Shift X / Z | Dividir a tela à direita / embaixo (de novo desfaz) |
+| Alt ← → ↑ ↓ | Trocar de painel, com a tela dividida |
+| Ctrl Shift K | Buscar no terminal (Enter sobe, Shift Enter desce, Esc fecha) |
+| Ctrl Tab / Ctrl Shift Tab | Próxima aba / aba anterior |
+| Ctrl Shift ↑ ↓ | Trocar de terminal |
+| Alt 1 a 9 | Ir direto a um terminal (segure Alt para ver os números) |
+| Ctrl Shift R | Renomear o terminal (ou dois cliques no nome, na lista do projeto) |
+| Ctrl Shift E | Abrir a pasta do terminal |
 | Ctrl Shift O | Abrir projeto |
+| Ctrl Shift M | Comandos do projeto |
+| Ctrl Shift A | Arquivar o terminal |
+| Ctrl Shift F | Fluxos |
 | Ctrl Shift H | Agentes |
 | Ctrl Shift B | Barra lateral |
 | Ctrl Shift C / V | Copiar / colar no terminal |
+| Shift PgUp / PgDn | Rolar o terminal |
+| Ctrl Shift Q | Sair |
+| Ctrl Enter | Confirmar a janela aberta |
+| Delete, Ctrl Z, Ctrl Shift Z | No quadro de fluxos: apagar etapa, desfazer, refazer |
 | Ctrl + / − / 0 | Tamanho da letra |
 
 Shift com o mouse seleciona texto mesmo quando o agente usa o mouse. Ctrl com clique abre links.
+Solte arquivos num terminal para colar o caminho, ou pastas na barra lateral para abrir projetos.
+
+## Entregar
+
+No rodapé de **Alterações**, um botão acompanha o trabalho: **Commitar**, **Enviar branch**, **Abrir PR** e **Ver PR**. Cada passo só roda com o seu clique, a mensagem e a descrição são editáveis e o push nunca é forçado. O PR usa o [GitHub CLI](https://cli.github.com) já logado.
+
+Passe o mouse numa linha do diff para comentar e depois envie tudo ao agente de uma vez. Os comentários ficam só na memória: fechar o Enxame os descarta.
+
+Dois cliques num arquivo ou numa linha abrem o editor (VS Code, Cursor, Zed, VSCodium, Sublime, IntelliJ, ou o de `$VISUAL`/`$EDITOR` se tiver janela).
+
+## Começar um terminal
+
+- **Comparar agentes** (ou Ctrl clique num segundo agente): o mesmo pedido vai para vários, cada um no seu worktree, e cada um consome a própria assinatura. **Comparar** mostra as tentativas lado a lado; “Ficar com esta” guarda a escolha, e remover as outras passa pela confirmação de sempre.
+- **De uma issue**: lista as issues abertas pelo [`gh`](https://cli.github.com) (com `gh auth login` feito) e preenche nome, branch e pedido. Nada é enviado sem você mandar. O texto da issue vai delimitado, como descrição do problema.
+- **Pedidos salvos**: quatro vêm prontos; dá para criar, editar e apagar. Nada é enviado por cima de uma pergunta aberta ou de um rascunho.
+
+## Sem abrir o terminal
+
+- Quando um agente pergunta algo, a linha dele em **Ativos** mostra a pergunta e, se o menu for reconhecido, as opções como botões. Nada é respondido sozinho, e se a tela tiver mudado nada é enviado.
+- **Fila** (Ctrl Shift L): escreva o próximo pedido enquanto o agente trabalha; ele é enviado quando o agente termina. Depois de reabrir o Enxame, ou de o agente ser encerrado, a fila fica pausada até você retomar.
+- Em **Ativos**, o tempo ao lado do nome diz há quanto o agente está naquele estado.
+
+## Uso da assinatura
+
+No rodapé da barra lateral, quanto do Claude Code e do Codex já foi usado, pelo limite mais apertado de cada um. Clique para ver sessão, semana e quando voltam. Os números vêm dos próprios programas, a cada 5 minutos com a janela à frente, sem gastar tokens; a partir de 90% o Enxame avisa uma vez.
+
+## Fluxos
+
+Um fluxo encadeia agentes: um faz, outro revisa, outro abre o PR. Desenhe em **Fluxos** (três já vêm prontos) e escolha o fluxo ao abrir um terminal.
+
+- Etapas: agente, comando (`npm test`), você confere e juntar. Uma saída ligada a mais de uma etapa divide o trabalho em caminhos paralelos, que precisam terminar numa etapa Juntar.
+- Cada caminho paralelo trabalha num worktree próprio. Ao juntar, os commits voltam para a branch da tarefa; se houver conflito, o agente escolhido na etapa Juntar resolve.
+- Cada agente avisa que terminou por um comando que o Enxame cria em `.enxame/`, fora do git. Se ele parar sem avisar, recebe um lembrete; se continuar parado, o fluxo chama você. Perguntas e permissões sempre esperam a sua resposta.
+- Revisões e testes podem devolver o trabalho até o limite de cada etapa (3, se você não mudar).
+- O fluxo em andamento usa uma cópia do desenho: editar depois não muda o que já começou.
+- Se o Enxame fechar no meio, o fluxo volta pausado. Ao retomar, a etapa interrompida recomeça numa conversa nova, na mesma pasta.
+
+Fluxos exigem um projeto git com pelo menos um commit.
+
+## Conflitos, comandos e arquivo
+
+- Quando dois terminais do mesmo projeto mudam o mesmo arquivo, cada linha da barra lateral ganha um sinal, e o painel de alterações diz quem mais mexe nele. O triângulo coral quer dizer que os trechos se sobrepõem, ou que um dos dois criou, apagou ou trocou o arquivo inteiro. Só se compara quando os dois partiram do mesmo commit. Terminais na mesma pasta não contam.
+- Cada projeto guarda comandos como Rodar ou Testar. **Ctrl Shift M** roda um deles na pasta do terminal atual, numa aba que mostra se deu certo. As sugestões vêm de `package.json`, `Cargo.toml`, `Makefile` e `pyproject.toml`, e nada roda sem você escolher.
+- Arquivar tira o terminal da lista sem apagar worktree, branch nem conversa. Ele fica em **Arquivados**, no fim da barra lateral, e continua aparecendo na busca.
 
 ## Onde ficam as coisas
 
-- `~/.local/share/enxame/enxame.db`: projetos e tarefas
-- `~/.local/share/enxame/worktrees/`: as cópias de trabalho
+- `~/.local/share/enxame/enxame.db`: projetos, terminais, fluxos e seu andamento, comandos, filas e pedidos salvos
+- `~/.local/share/enxame/janela.json`: tamanho da janela e preferências
+- `~/.local/share/enxame/bashrc.sh`: carrega o seu `~/.bashrc` e mostra a pasta do projeto no prompt do bash
+- `<projeto>/.enxame/`: as cópias de trabalho, fora do git do projeto
 - `~/.config/enxame/harnesses.json`: agentes que você mudou ou criou
 
-Remover uma tarefa apaga a pasta do worktree, mas a branch `enxame/...` e os commits ficam no repositório.
+Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo git, mas a branch `enxame/...` e os commits ficam no repositório. Apagar a pasta do projeto, ou rodar `git clean -ffdx` nela, apaga também as cópias.
 
 ## Limites conhecidos
 
 - O estado do agente (trabalhando, precisa de você, terminou) é deduzido do que aparece no terminal, então pode errar.
-- Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree.
-- Trazer a branch de volta (merge ou pull request) é feito por você, no terminal da tarefa.
+- Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree. Num fluxo, o campo **Preparo** pode copiá-los ou instalar tudo.
+- Juntar o PR ou fazer o merge da branch continua com você.
+
+## Licença
+
+[MIT](LICENSE). As fontes Inter e JetBrains Mono seguem a SIL Open Font License, em `assets/fonts/`. Os logos em `assets/agentes/` são marcas dos seus donos e servem só para identificar cada agente.

@@ -1,4 +1,4 @@
-//! Paleta e fontes. Neutros quentes, um só destaque: mel.
+//! Paleta e fontes. Cinzas zinc; cor só quando ela informa um estado.
 
 use std::borrow::Cow;
 
@@ -12,23 +12,25 @@ macro_rules! colors {
 }
 
 colors! {
-    base = 0x141513;
-    side = 0x1a1b19;
-    raised = 0x232521;
-    hover = 0x262824;
-    selected = 0x2e302b;
-    line = 0x2b2d28;
-    line_strong = 0x3d4039;
-    text = 0xe8e5dc;
-    muted = 0xa3a196;
-    faint = 0x87857b;
-    honey = 0xe9b44c;
-    honey_hover = 0xf3c566;
-    on_honey = 0x1e1804;
-    green = 0x8fc78a;
-    coral = 0xf08a7b;
-    added_bg = 0x1c2a1c;
-    removed_bg = 0x321e1b;
+    base = 0x0b0b0c;
+    // Igual ao fundo: só uma linha separa a barra lateral do conteúdo.
+    sidebar = 0x0b0b0c;
+    raised = 0x131314;
+    hover = 0x19191b;
+    selected = 0x202022;
+    line = 0x1c1c1e;
+    line_strong = 0x2d2d30;
+    text = 0xdededf;
+    muted = 0x97979c;
+    faint = 0x8b8b91;
+    accent = 0xdededf;
+    accent_hover = 0xc4c4c8;
+    on_accent = 0x0b0b0c;
+    // As duas únicas cores: verde é pronto ou adicionado; coral, atenção ou removido.
+    green = 0x8db89a;
+    coral = 0xd99a88;
+    added_bg = 0x121b15;
+    removed_bg = 0x1f1513;
 }
 
 pub const UI_FONT: &str = "Inter";
@@ -38,7 +40,6 @@ pub fn init(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Regular.otf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Medium.otf")),
-        Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-SemiBold.otf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf")),
@@ -59,22 +60,23 @@ pub fn init(cx: &mut App) {
         c.foreground = text();
         c.border = line();
         c.input = line_strong();
-        c.ring = honey();
-        c.caret = honey();
-        c.selection = rgb(0x5a4c22).into();
+        c.ring = faint();
+        c.caret = accent();
+        c.selection = line_strong();
         c.muted = raised();
         c.muted_foreground = faint();
-        c.primary = honey();
-        c.primary_hover = honey_hover();
-        c.primary_active = honey();
-        c.primary_foreground = on_honey();
+        c.primary = accent();
+        c.primary_hover = accent_hover();
+        c.primary_active = accent();
+        c.primary_foreground = on_accent();
         c.popover = raised();
         c.popover_foreground = text();
-        c.title_bar = side();
+        c.title_bar = base();
         c.title_bar_border = line();
         c.window_border = line_strong();
         c.switch = line_strong();
-        c.switch_thumb = text();
+        // Escuro, porque o trilho ligado é quase branco.
+        c.switch_thumb = sidebar();
         c.scrollbar_thumb = line_strong();
         c.scrollbar_thumb_hover = faint();
     });

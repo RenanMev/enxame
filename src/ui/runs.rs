@@ -1,0 +1,1038 @@
+//! Fluxos rodando: liga o motor aos terminais e mostra o andamento.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla, SharedString,
+    SystemNotification, Window,
+};
+use gpui_component::{
+    input::{Textarea, TextareaState},
+    IconName,
+};
+
+use super::{
+    board::{self, Board, Extra, Look},
+    flows::zoom_controls,
+    shell::still,
+    theme::*,
+    widgets::*,
+    workspace::*,
+};
+use crate::{
+    flow::{
+        engine::{Action, Choice, Event, Progress, Run, State},
+        model::{Kind, StepId},
+        notice,
+        work::{self, Site},
+    },
+    harness::{self, Start},
+    store::Task,
+    term::{Delivery, Launch, Status},
+};
+
+/// Silêncio, sem aviso, que já conta como parado.
+const SILENCE: Duration = Duration::from_secs(8);
+/// Antes de colar um pedido, espera o agente parar de escrever, mas não para sempre.
+const SETTLE: Duration = Duration::from_millis(1800);
+const PATIENCE: Duration = Duration::from_secs(20);
+const TICK: Duration = Duration::from_millis(500);
+
+/// Um pedido esperando a hora de ser colado no terminal.
+struct Letter {
+    text: String,
+    force: bool,
+    since: Instant,
+}
+
+pub struct LiveRun {
+    pub run: Run,
+    /// O quadro está à frente, em vez de um terminal.
+    pub overview: bool,
+    pub seen: bool,
+    pub selected: Option<StepId>,
+    pub board: Board,
+    /// Distingue esta execução de outra que herde o número da tarefa.
+    token: u64,
+    /// Um campo por etapa: a resposta de uma não vai parar em outra.
+    replies: HashMap<StepId, Entity<TextareaState>>,
+    outbox: HashMap<StepId, Letter>,
+    /// Avisos que estão sendo conferidos no git.
+    checking: HashSet<(StepId, u32)>,
+    asked: HashMap<StepId, Instant>,
+}
+
+impl LiveRun {
+    fn new(run: Run, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let replies = run
+            .flow
+            .steps
+            .iter()
+            .map(|s| {
+                let field = cx.new(|cx| {
+                    TextareaState::new(window, cx).placeholder("Resposta ou detalhes (opcional)")
+                });
+                (s.id, field)
+            })
+            .collect();
+        Self {
+            token: NEXT.fetch_add(1, Ordering::Relaxed),
+            replies,
+            seen: run.progress == Progress::Finished,
+            run,
+            overview: true,
+            selected: None,
+            board: Board::default(),
+            outbox: HashMap::new(),
+            checking: HashSet::new(),
+            asked: HashMap::new(),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        match self.run.progress {
+            Progress::Paused => Status::NeedsReply,
+            Progress::Running if self.run.needs().next().is_some() => Status::NeedsReply,
+            Progress::Running => Status::Working,
+            Progress::Finished if self.seen => Status::Exited(0),
+            Progress::Finished => Status::Done,
+        }
+    }
+}
+
+impl Workspace {
+    pub fn load_flows(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.flows = self.store.flows()?;
+        for (task, mut run) in self.store.runs()? {
+            // Os agentes fecharam junto com o app; só a pessoa manda continuar.
+            run.pause();
+            self.runs.insert(task, LiveRun::new(run, window, cx));
+        }
+        Ok(())
+    }
+
+    /// Todas as pastas da tarefa: o tronco e os caminhos paralelos abertos.
+    pub fn task_dirs(&self, id: i64) -> Vec<PathBuf> {
+        match self.runs.get(&id) {
+            Some(live) => live.run.places.values().map(|p| p.dir.clone()).collect(),
+            None => self.any_task(id).map(|t| t.dir.clone()).into_iter().collect(),
+        }
+    }
+
+    fn site(&self, project: i64) -> Option<Site> {
+        let p = self.project(project)?;
+        Some(Site { repo: p.path.clone(), setup: p.setup.clone() })
+    }
+
+    fn site_of(&self, task: i64) -> Option<Site> {
+        self.site(self.any_task(task)?.project_id)
+    }
+
+    /// Cria a cópia de trabalho e começa. O erro volta para a janela que pediu.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_flow_task(
+        &mut self,
+        project: i64,
+        flow: i64,
+        request: String,
+        name: String,
+        author: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flow) = self.flows.iter().find(|f| f.id == flow).map(|f| f.flow.clone()) else {
+            return;
+        };
+        let Some(site) = self.site(project) else { return };
+        let title = task_title(&name, &request, &flow.name);
+        let title2 = title.clone();
+        let work = cx.background_spawn(async move {
+            if let Some((name, email)) = author {
+                crate::git::set_identity(&site.repo, &name, &email)?;
+            }
+            site.root(&title2)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = work.await;
+            this.update_in(cx, |this, window, cx| {
+                let saved = made.and_then(|place| {
+                    let mut task = Task {
+                        id: 0,
+                        project_id: project,
+                        title,
+                        harness: harness::FLOW.into(),
+                        model: None,
+                        dir: place.dir.clone(),
+                        branch: Some(place.branch.clone()),
+                        base_commit: Some(place.base.clone()),
+                    };
+                    if let Err(e) = this.store.add_task(&mut task) {
+                        if let Some(site) = this.site(project) {
+                            site.undo([&place]);
+                        }
+                        return Err(e);
+                    }
+                    Ok((task, place))
+                });
+                match saved {
+                    Ok((task, place)) => {
+                        let id = task.id;
+                        let mut run = Run::new(flow, request, place);
+                        let actions = run.start();
+                        this.tasks.push(task);
+                        this.runs.insert(id, LiveRun::new(run, window, cx));
+                        this.close_busy_modal();
+                        this.act(id, actions, window, cx);
+                        this.select_task(id, window, cx);
+                        this.watch_runs(window, cx);
+                    }
+                    Err(e) => this.new_task_failed(format!("Não consegui começar: {e:#}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn resume_run(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        let actions = live.run.resume();
+        self.act(task, actions, window, cx);
+        self.watch_runs(window, cx);
+    }
+
+    // ---- motor ----
+
+    fn tell(&mut self, task: i64, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        let before = live.run.clone();
+        let actions = live.run.on(event);
+        // A ronda repete perguntas; sem mudança não há o que gravar nem desenhar.
+        if actions.is_empty() && live.run == before {
+            return;
+        }
+        self.act(task, actions, window, cx);
+    }
+
+    fn act(
+        &mut self,
+        task: i64,
+        actions: Vec<Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Grava antes de agir: se o app cair, o que começou aparece como interrompido.
+        if let Some(live) = self.runs.get_mut(&task) {
+            if let Err(e) = self.store.save_run(task, &live.run) {
+                live.run.pause();
+                self.say(
+                    format!("Pausei o fluxo: não consegui gravar o andamento ({e:#})."),
+                    true,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
+        for action in actions {
+            match action {
+                Action::Ask { step, round, fresh, follow, force } => {
+                    if let Err(e) =
+                        self.ask_agent(task, step, round, fresh, follow, force, window, cx)
+                    {
+                        let why = format!("O agente não abriu: {e:#}");
+                        self.tell(task, Event::Failed { step, why }, window, cx);
+                    }
+                }
+                Action::Command { step, .. } => {
+                    if let Err(e) = self.run_command(task, step, window, cx) {
+                        let why = format!("O comando não abriu: {e:#}");
+                        self.tell(task, Event::Failed { step, why }, window, cx);
+                    }
+                }
+                Action::Split { from, lanes } => {
+                    let from = self.runs.get(&task).and_then(|l| l.run.places.get(&from)).cloned();
+                    let site = self.site_of(task);
+                    let (Some(from), Some(site)) = (from, site) else { continue };
+                    let steps: Vec<StepId> = lanes.iter().map(|(_, s)| *s).collect();
+                    let undo = self.site_of(task);
+                    let work = cx.background_spawn(async move { site.split(&from, &lanes) });
+                    let token = self.runs.get(&task).map(|l| l.token);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let made = work.await;
+                        this.update_in(cx, |this, window, cx| {
+                            let live = this.runs.get(&task).filter(|l| Some(l.token) == token);
+                            let running = live.is_some_and(|l| l.run.progress == Progress::Running);
+                            match made {
+                                Ok(places) if running => {
+                                    this.tell(task, Event::Lanes { steps, places }, window, cx)
+                                }
+                                // O fluxo parou ou saiu enquanto as cópias eram criadas.
+                                Ok(places) => {
+                                    if let Some(site) = undo {
+                                        cx.background_spawn(
+                                            async move { site.undo(places.values()) },
+                                        )
+                                        .detach();
+                                    }
+                                }
+                                Err(e) if running => {
+                                    let why = format!("Não consegui criar os caminhos: {e:#}");
+                                    for step in steps {
+                                        let why = why.clone();
+                                        this.tell(task, Event::Failed { step, why }, window, cx);
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                Action::Merge { step, into, lanes, skip } => {
+                    let Some(places) = self.runs.get(&task).map(|l| &l.run.places) else {
+                        continue;
+                    };
+                    let Some(into) = places.get(&into).cloned() else { continue };
+                    let lanes: Vec<_> =
+                        lanes.into_iter().map(|l| (l.clone(), places.get(&l).cloned())).collect();
+                    let work =
+                        cx.background_spawn(async move { work::merge(step, &into, &lanes, skip) });
+                    self.tell_later(task, window, cx, async move { vec![work.await] });
+                }
+                Action::Drop { lanes } => self.drop_lanes(task, lanes, window, cx),
+                Action::Call { step, why } => {
+                    if let Some(live) = self.runs.get_mut(&task) {
+                        // Quem já está respondendo a uma etapa continua nela.
+                        let answering = live
+                            .selected
+                            .is_some_and(|s| matches!(live.run.state(s), State::Needs(_)));
+                        if !answering {
+                            live.selected = Some(step);
+                        }
+                    }
+                    self.notify_run(task, why, window, cx);
+                }
+                Action::Finish => {
+                    let watching = self.active == Some(task)
+                        && self.page == Page::Task
+                        && window.is_window_active();
+                    if let Some(live) = self.runs.get_mut(&task) {
+                        live.seen = watching;
+                    }
+                    self.notify_run(task, "O fluxo terminou.".into(), window, cx);
+                }
+            }
+        }
+        self.refresh_totals(task, cx);
+        cx.notify();
+    }
+
+    fn tell_later(
+        &mut self,
+        task: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        events: impl std::future::Future<Output = Vec<Event>> + 'static,
+    ) {
+        let token = self.runs.get(&task).map(|l| l.token);
+        cx.spawn_in(window, async move |this, cx| {
+            let events = events.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.runs.get(&task).map(|l| l.token) != token {
+                    return;
+                }
+                for event in events {
+                    this.tell(task, event, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn notify_run(&mut self, task: i64, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            return;
+        }
+        let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
+        cx.show_system_notification(SystemNotification {
+            tag: format!("tarefa-{task}").into(),
+            title: title.into(),
+            body: body.chars().take(200).collect::<String>().into(),
+            actions: vec![],
+        });
+        window.request_attention();
+    }
+
+    fn step_tab(&self, task: i64, step: StepId) -> Option<(usize, &Tab)> {
+        let set = self.terminals.get(&task)?;
+        set.tabs.iter().enumerate().find(|(_, t)| t.step == Some(step))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_agent(
+        &mut self,
+        task: i64,
+        step: StepId,
+        round: u32,
+        fresh: String,
+        follow: String,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(live) = self.runs.get(&task) else { return Ok(()) };
+        let (Some(def), Some(place)) = (live.run.flow.step(step), live.run.place(step)) else {
+            anyhow::bail!("a pasta desta etapa não existe mais");
+        };
+        let (def, dir) = (def.clone(), place.dir.clone());
+        if !dir.is_dir() {
+            anyhow::bail!("a pasta {} não existe mais", dir.display());
+        }
+        notice::prepare(&dir, step, round)?;
+        let open = self
+            .step_tab(task, step)
+            .is_some_and(|(_, tab)| !matches!(tab.view.read(cx).status(), Status::Exited(_)));
+        let now = Instant::now();
+        if let Some(live) = self.runs.get_mut(&task) {
+            live.asked.insert(step, now);
+            live.outbox.remove(&step);
+            if open {
+                live.outbox.insert(step, Letter { text: follow, force, since: now });
+                return Ok(());
+            }
+        }
+        let h = self.harness(&def.harness).allowing(&notice::command_path(&dir, step));
+        let model = Some(def.model.trim()).filter(|m| !m.is_empty());
+        let launch = Launch {
+            program: harness::expand_home(&h.command).to_string_lossy().into_owned(),
+            args: h.arguments(Start::New { prompt: &fresh, model }),
+            cwd: dir,
+            path_env: Some(harness::login_path().into()),
+            env: vec![],
+            unset_env: h.unset_env(),
+        };
+        self.open_terminal(task, launch, Role::Step(step, def.name), window, cx)
+    }
+
+    fn run_command(
+        &mut self,
+        task: i64,
+        step: StepId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(live) = self.runs.get(&task) else { return Ok(()) };
+        let (Some(def), Some(place)) = (live.run.flow.step(step), live.run.place(step)) else {
+            anyhow::bail!("a pasta desta etapa não existe mais");
+        };
+        let launch = Launch {
+            program: harness::shell(),
+            args: vec!["-c".into(), def.text.clone()],
+            cwd: place.dir.clone(),
+            path_env: Some(harness::login_path().into()),
+            env: vec![],
+            unset_env: vec![],
+        };
+        let name = def.name.clone();
+        self.open_terminal(task, launch, Role::Step(step, name), window, cx)
+    }
+
+    fn drop_lanes(
+        &mut self,
+        task: i64,
+        lanes: Vec<(String, crate::flow::engine::Place)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.runs.get(&task) else { return };
+        let all = live.run.flow.analyze().lanes;
+        let gone: Vec<StepId> = all
+            .iter()
+            .filter(|(_, lane)| lanes.iter().any(|(l, _)| lane.starts_with(l.as_str())))
+            .map(|(id, _)| *id)
+            .collect();
+        for step in gone {
+            if let Some((index, _)) = self.step_tab(task, step) {
+                self.remove_tab(task, index, window, cx);
+            }
+        }
+        let Some(site) = self.task(task).and_then(|t| self.site(t.project_id)) else { return };
+        let places: Vec<_> = lanes.into_iter().map(|(_, p)| p).collect();
+        let work = cx.background_spawn(async move { site.discard(&places) });
+        cx.spawn(async move |this, cx| {
+            let kept = work.await;
+            if let Some(dir) = kept.first() {
+                let text =
+                    format!("Há arquivos sem commit em {}, então a pasta ficou.", dir.display());
+                this.update(cx, |this, cx| this.say(text, false, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// O terminal de uma etapa mudou de estado. Só o encerramento importa aqui; o resto
+    /// é visto na ronda.
+    pub fn on_step_status(
+        &mut self,
+        task: i64,
+        step: StepId,
+        view: gpui::EntityId,
+        status: Status,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let Status::Exited(code) = status else { return };
+        // O terminal pode já ter sido trocado por outro da mesma etapa.
+        let Some((_, tab)) = self.step_tab(task, step).filter(|(_, t)| t.view.entity_id() == view)
+        else {
+            return;
+        };
+        let output = work::tail(&tab.view.read(cx).text(300), 60);
+        let Some(live) = self.runs.get(&task) else { return };
+        let round = live.run.steps.get(&step).map_or(0, |s| s.round);
+        let event = if live.run.flow.step(step).is_some_and(|s| s.kind == Kind::Command) {
+            Event::Command { step, round, code, output }
+        } else if live.checking.contains(&(step, round)) || self.notice(task, step, round).is_some()
+        {
+            // Avisou e saiu: a ronda cuida do aviso.
+            return;
+        } else {
+            Event::Closed { step }
+        };
+        self.tell(task, event, window, cx);
+    }
+
+    fn notice(&self, task: i64, step: StepId, round: u32) -> Option<notice::Notice> {
+        let place = self.runs.get(&task)?.run.place(step)?;
+        notice::read(&place.dir, step, round)
+    }
+
+    /// Enquanto houver fluxo andando, passa de tempo em tempo olhando avisos e silêncios.
+    fn watch_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runs_job.is_some() {
+            return;
+        }
+        self.runs_job = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(TICK).await;
+            let more = this.update_in(cx, |this, window, cx| {
+                let running: Vec<i64> = this
+                    .runs
+                    .iter()
+                    .filter(|(_, l)| l.run.progress == Progress::Running)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for task in &running {
+                    this.round_of(*task, window, cx);
+                }
+                if running.is_empty() {
+                    this.runs_job = None;
+                }
+                !running.is_empty()
+            });
+            if !matches!(more, Ok(true)) {
+                break;
+            }
+        }));
+    }
+
+    fn round_of(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.runs.get(&task) else { return };
+        let steps: Vec<(StepId, u32, Kind)> = live
+            .run
+            .steps
+            .iter()
+            .filter(|(_, s)| matches!(s.state, State::Working | State::Needs(_)))
+            .filter_map(|(id, s)| Some((*id, s.round, live.run.flow.step(*id)?.kind, s.resolving)))
+            .filter(|(_, _, kind, resolving)| {
+                matches!(kind, Kind::Agent | Kind::Command) || (*kind == Kind::Join && *resolving)
+            })
+            .map(|(id, round, kind, _)| (id, round, kind))
+            .collect();
+        for (step, round, kind) in steps {
+            if kind == Kind::Command {
+                if self.step_tab(task, step).is_none() {
+                    self.tell(task, Event::Closed { step }, window, cx);
+                }
+            } else if let Some(found) = self.notice(task, step, round) {
+                self.check_notice(task, step, round, found, window, cx);
+            } else {
+                self.look_at(task, step, window, cx);
+            }
+        }
+    }
+
+    fn check_notice(
+        &mut self,
+        task: i64,
+        step: StepId,
+        round: u32,
+        found: notice::Notice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        if !live.checking.insert((step, round)) {
+            return;
+        }
+        let run = live.run.clone();
+        let work = cx.background_spawn(async move { work::problem(&run, step) });
+        self.tell_later(task, window, cx, async move {
+            match work.await {
+                Ok(problem) => vec![Event::Notice { step, round, notice: found, problem }],
+                Err(e) => {
+                    let why = format!("Não consegui conferir o worktree: {e:#}");
+                    vec![Event::Failed { step, why }]
+                }
+            }
+        });
+    }
+
+    /// Sem aviso ainda: entrega pedidos, percebe perguntas e silêncio.
+    fn look_at(&mut self, task: i64, step: StepId, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.step_tab(task, step).map(|(_, t)| t.view.clone());
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        let Some(view) = view else {
+            self.tell(task, Event::Closed { step }, window, cx);
+            return;
+        };
+        let (status, quiet, asking) = {
+            let v = view.read(cx);
+            (v.status(), v.quiet_for(), v.asking())
+        };
+        let working = *live.run.state(step) == State::Working;
+        // Um menu que acabou de aparecer pode estar só passando; um já anunciado
+        // vale até sumir da tela.
+        if status == Status::NeedsReply || (asking && (!working || quiet >= SETTLE)) {
+            if working {
+                self.tell(task, Event::Asking { step }, window, cx);
+            }
+            return;
+        }
+        if !working {
+            live.asked.insert(step, Instant::now());
+            self.tell(task, Event::Answered { step }, window, cx);
+            return;
+        }
+        if let Some(letter) = live.outbox.get(&step) {
+            if quiet < SETTLE && letter.since.elapsed() < PATIENCE {
+                return;
+            }
+            let (text, force) = (letter.text.clone(), letter.force);
+            let result = view.update(cx, |v, cx| v.deliver(&text, force, cx));
+            if result != Delivery::Asking {
+                live.outbox.remove(&step);
+                live.asked.insert(step, Instant::now());
+            }
+            match result {
+                Delivery::Sent => {}
+                Delivery::Asking => self.tell(task, Event::Asking { step }, window, cx),
+                // O encerramento do terminal chega por conta própria.
+                Delivery::Closed => {}
+                Delivery::Draft => self.tell(task, Event::Draft { step }, window, cx),
+            }
+            return;
+        }
+        let since = live.asked.get(&step).map_or(Duration::MAX, |t| t.elapsed());
+        if status != Status::Working && quiet >= SILENCE && since >= SILENCE {
+            live.asked.insert(step, Instant::now());
+            self.tell(task, Event::Silent { step }, window, cx);
+        }
+    }
+
+    // ---- tela ----
+
+    fn show_step(&mut self, task: i64, step: StepId, window: &mut Window, cx: &mut Context<Self>) {
+        match self.step_tab(task, step).map(|(i, _)| i) {
+            Some(index) => self.select_tab(index, window, cx),
+            None => self.say("O terminal desta etapa não está aberto.", false, cx),
+        }
+    }
+
+    pub fn show_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels.request = true;
+        if let Some(live) = self.active.and_then(|id| self.runs.get_mut(&id)) {
+            live.overview = true;
+        }
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn choose(
+        &mut self,
+        task: i64,
+        step: StepId,
+        choice: Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if choice == Choice::Open {
+            self.show_step(task, step, window, cx);
+            return;
+        }
+        let Some(live) = self.runs.get(&task) else { return };
+        let Some(reply) = live.replies.get(&step).cloned() else { return };
+        let text = reply.read(cx).value().to_string();
+        reply.update(cx, |r, cx| r.set_value("", window, cx));
+        self.tell(task, Event::Choose { step, choice, text }, window, cx);
+    }
+
+    /// As abas de um fluxo rodando: o quadro e o terminal de cada etapa.
+    pub fn render_flow_tabs(&self, task: i64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let live = self.runs.get(&task)?;
+        let set = self.terminals.get(&task);
+        let overview = live.overview;
+        let tabs: Vec<_> = set
+            .into_iter()
+            .flat_map(|s| s.tabs.iter().enumerate())
+            .map(|(i, tab)| {
+                let on = !overview && set.is_some_and(|s| s.active == i);
+                let mark = tab
+                    .step
+                    .and_then(|s| state_look(live, s))
+                    .map(|(c, f, _)| dot(DOT, c, f))
+                    .or_else(|| self.render_command_mark(&tab.view, cx));
+                tab_box(("aba", i), on)
+                    .pr(px(4.))
+                    .children(mark)
+                    .child(tab.label.clone())
+                    .child(
+                        icon_button(
+                            ("fechar-aba", i),
+                            IconName::Close,
+                            "Fechar (Ctrl Shift W)",
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(i, window, cx)
+                            }),
+                        )
+                        .size(px(22.)),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.select_tab(i, window, cx)),
+                    )
+            })
+            .collect();
+        Some(
+            still()
+                .id("abas-do-fluxo")
+                .min_w_0()
+                .overflow_x_scroll()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    tab_box("aba-fluxo", overview).child("Fluxo").on_click(
+                        cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
+                    ),
+                )
+                .children(tabs)
+                .child(icon_button(
+                    "novo-terminal",
+                    IconName::Plus,
+                    "Nova aba (Ctrl Shift T)",
+                    cx.listener(|this, _, window, cx| this.open_shell(window, cx)),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    pub fn render_flow_task(&mut self, task: i64, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(live) = self.runs.get_mut(&task) {
+            live.board.settle(&live.run.flow);
+        }
+        let Some(live) = self.runs.get(&task) else { return div().into_any_element() };
+        match self.active_tab() {
+            Some(tab) => {
+                let view = tab.view.clone();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(view))
+                    .children(self.render_command_bar(tab, cx))
+                    .into_any_element()
+            }
+            None => self.render_overview(task, live, cx),
+        }
+    }
+
+    /// O quadro num painel que não passa por `active_tab`.
+    pub fn render_flow_overview(&mut self, task: i64, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(live) = self.runs.get_mut(&task) {
+            live.board.settle(&live.run.flow);
+        }
+        let Some(live) = self.runs.get(&task) else { return div().into_any_element() };
+        self.render_overview(task, live, cx)
+    }
+
+    fn render_overview(&self, task: i64, live: &LiveRun, cx: &mut Context<Self>) -> AnyElement {
+        let lanes = live.run.flow.analyze().lanes;
+        let picture = board::draw(&live.board, &live.run.flow, Extra::default(), |s| Look {
+            harness: Some(self.harness(&s.harness)),
+            selected: live.selected == Some(s.id),
+            state: state_look(live, s.id),
+            lane: lanes.get(&s.id).cloned().unwrap_or_default(),
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(live.run.progress == Progress::Paused, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(line())
+                        .bg(coral().opacity(0.1))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .text_size(px(13.))
+                        .child(div().flex_1().min_w_0().child(
+                            "O fluxo está pausado. Ao retomar, as etapas que \
+                             estavam no meio recomeçam na mesma pasta.",
+                        ))
+                        .child(primary(
+                            "retomar-fluxo",
+                            "Retomar",
+                            cx.listener(move |this, _, window, cx| {
+                                this.resume_run(task, window, cx)
+                            }),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.board_events("quadro-rodando", picture, cx))
+                            .child(zoom_controls(live.board.zoom, cx)),
+                    )
+                    .child(self.render_run_panel(task, live, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_run_panel(&self, task: i64, live: &LiveRun, cx: &mut Context<Self>) -> AnyElement {
+        let running = live.run.progress == Progress::Running;
+        let needs: Vec<StepId> = live.run.needs().map(|(id, _)| id).collect();
+        let step =
+            live.selected.filter(|s| live.run.flow.step(*s).is_some()).or(needs.first().copied());
+        let others = needs
+            .iter()
+            .filter(|id| Some(**id) != step)
+            .map(|id| {
+                let id = *id;
+                let name = live.run.flow.step(id).map(|s| s.name.clone()).unwrap_or_default();
+                div()
+                    .id(("outra", id as u64))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(coral().opacity(0.5))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover()))
+                    .child(dot(DOT, coral(), true))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(live) = this.runs.get_mut(&task) {
+                            live.selected = Some(id);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let mut panel = div()
+            .id("painel-do-fluxo")
+            .w(px(300.))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(line())
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(14.));
+        if !others.is_empty() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field_label("Também precisam de você"))
+                    .children(others),
+            );
+        }
+        let Some(def) = step.and_then(|s| live.run.flow.step(s)) else {
+            let text = match live.run.progress {
+                Progress::Finished => "O fluxo terminou. Clique numa etapa para ver o resumo dela.",
+                _ => "Clique numa etapa para ver o que ela recebeu e o que respondeu.",
+            };
+            return panel
+                .child(paragraph("Tarefa", live.run.request.clone()))
+                .child(div().text_size(px(12.5)).text_color(faint()).child(text))
+                .into_any_element();
+        };
+        let id = def.id;
+        let state = live.run.steps.get(&id).cloned().unwrap_or_default();
+        let (color, _, label) =
+            state_look(live, id).unwrap_or((muted(), false, "ainda não começou".into()));
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(board::step_tile(def.kind, Some(&self.harness(&def.harness)), 28.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(def.name.clone()),
+                        )
+                        .child(div().text_size(px(12.)).text_color(color).child(label)),
+                ),
+        );
+        if let State::Needs(need) = &state.state {
+            // Só pede texto quando alguma das escolhas usa o texto.
+            let writes = need
+                .choices
+                .iter()
+                .any(|c| matches!(c, Choice::Adjust | Choice::Retry | Choice::Again))
+                && def.kind != Kind::Command;
+            let buttons = need.choices.iter().enumerate().map(|(i, choice)| {
+                let choice = *choice;
+                let go = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
+                    this.choose(task, id, choice, window, cx)
+                });
+                if i == 0 {
+                    primary(("escolha", i), choice.label(), go)
+                } else {
+                    secondary(("escolha", i), choice.label(), go)
+                }
+            });
+            panel = panel.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(coral().opacity(0.6))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(div().text_size(px(13.)).line_height(px(20.)).child(need.why.clone()))
+                    .when(running, |d| {
+                        d.children(
+                            live.replies
+                                .get(&id)
+                                .filter(|_| writes)
+                                .map(|r| Textarea::new(r).h(px(76.))),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(8.)).children(buttons))
+                    }),
+            );
+        }
+        if !def.text.trim().is_empty() {
+            panel = panel.child(paragraph("O que ela faz", def.text.clone()));
+        }
+        if !state.received.is_empty() {
+            panel = panel.child(paragraph("O que recebeu", state.received.clone()));
+        }
+        // Num pedido de ajuda o cartão de cima já traz a resposta.
+        if !state.summary.is_empty() && !matches!(state.state, State::Needs(_)) {
+            panel = panel.child(paragraph("O que respondeu", state.summary.clone()));
+        }
+        if self.step_tab(task, id).is_some() && !matches!(state.state, State::Needs(_)) {
+            panel = panel.child(div().flex().child(secondary(
+                "ver-terminal",
+                "Abrir terminal",
+                cx.listener(move |this, _, window, cx| this.show_step(task, id, window, cx)),
+            )));
+        }
+        panel.into_any_element()
+    }
+}
+
+fn paragraph(label: &'static str, text: String) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(field_label(label))
+        .child(div().text_size(px(13.)).line_height(px(20.)).child(text))
+}
+
+fn tab_box(id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .h(px(30.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .text_size(px(13.))
+        .text_color(if on { text() } else { muted() })
+        .when(on, |d| d.bg(selected()))
+        .cursor_pointer()
+        .hover(|s| s.text_color(text()))
+}
+
+/// Cor, ponto cheio ou vazio, e o texto do estado. `None`: ainda não começou.
+fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)> {
+    let s = live.run.steps.get(&step)?;
+    let paused = live.run.progress == Progress::Paused;
+    Some(match &s.state {
+        State::Idle => return None,
+        State::Done => (green(), true, "terminou".into()),
+        State::Needs(_) => (coral(), true, "precisa de você".into()),
+        _ if paused => (muted(), true, "interrompida".into()),
+        State::Preparing => (text(), true, "criando a cópia".into()),
+        State::Waiting => {
+            let text = match s.arrived.len() {
+                1 => "1 caminho chegou".to_string(),
+                n => format!("{n} caminhos chegaram"),
+            };
+            (muted(), true, text.into())
+        }
+        State::Working if s.resolving => (text(), true, "resolvendo conflito".into()),
+        State::Working if s.round > 1 => {
+            (text(), true, format!("trabalhando, {}ª vez", s.round).into())
+        }
+        State::Working => (text(), true, "trabalhando".into()),
+    })
+}

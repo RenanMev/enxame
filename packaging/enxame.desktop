@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Enxame
-Comment=Agentes de código em paralelo, cada um no seu worktree
+Comment=Agentes de código em paralelo, cada um numa cópia própria do projeto
 Exec=enxame
 Icon=enxame
 Terminal=false
