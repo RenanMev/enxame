@@ -107,7 +107,13 @@ impl Harness {
     }
 
     pub fn glyph(&self) -> String {
-        self.name.chars().next().unwrap_or('?').to_uppercase().collect()
+        // Vários nomes começam com C; duas letras bastam para distinguir.
+        if self.id == "codex" {
+            return "Cx".into();
+        }
+        let mut chars = self.name.chars();
+        let first = chars.next().unwrap_or('?').to_uppercase();
+        first.chain(chars.next()).collect()
     }
 }
 

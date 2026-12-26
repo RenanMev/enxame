@@ -40,10 +40,6 @@ pub fn head_commit(path: &Path) -> Result<String> {
         .map_err(|_| anyhow!("o repositório ainda não tem commits; faça o primeiro e tente de novo"))
 }
 
-pub fn current_branch(path: &Path) -> Option<String> {
-    git(path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok().map(|s| s.trim().to_string())
-}
-
 pub fn slug(title: &str) -> String {
     let mut out = String::new();
     for c in title.to_lowercase().chars() {
@@ -62,8 +58,12 @@ pub fn slug(title: &str) -> String {
         } else if !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
-        if out.len() >= 40 {
-            break;
+    }
+    // Corta em palavra inteira: vira nome de pasta e de branch.
+    while out.len() > 36 {
+        match out.rfind('-') {
+            Some(at) => out.truncate(at),
+            None => out.truncate(36),
         }
     }
     let out = out.trim_matches('-').to_string();
@@ -315,6 +315,8 @@ mod tests {
         assert_eq!(slug("Corrigir AÇÃO do botão!"), "corrigir-acao-do-botao");
         assert_eq!(slug("--"), "tarefa");
         assert_eq!(slug("../../etc"), "etc");
+        assert_eq!(slug("adicionar testes de integração ao módulo"), "adicionar-testes-de-integracao-ao");
+        assert_eq!(slug(&"a".repeat(90)).len(), 36);
     }
 
     #[test]

@@ -54,6 +54,8 @@ pub enum TerminalEvent {
     StatusChanged(Status),
 }
 
+type Started = (Session, async_channel::Receiver<SessionEvent>);
+
 pub struct TerminalView {
     pub focus: FocusHandle,
     pub font_size: f32,
@@ -80,8 +82,12 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(launch: &Launch, cx: &mut Context<Self>) -> Result<Self> {
-        let (session, events) = Session::spawn(launch, Dims { cols: 100, rows: 30 })?;
+    /// Inicia o processo. Separado de `new` para que a falha chegue a quem pediu.
+    pub fn prepare(launch: &Launch) -> Result<Started> {
+        Session::spawn(launch, Dims { cols: 100, rows: 30 })
+    }
+
+    pub fn new((session, events): Started, cx: &mut Context<Self>) -> Self {
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this.update(cx, |this, cx| this.on_session(event, cx)).is_err() {
@@ -89,7 +95,7 @@ impl TerminalView {
                 }
             }
         });
-        Ok(Self {
+        Self {
             focus: cx.focus_handle(),
             font_size: FONT_SIZE,
             marked: None,
@@ -103,7 +109,7 @@ impl TerminalView {
             last_cell: None,
             scroll_rest: 0.,
             _events: task,
-        })
+        }
     }
 
     pub fn status(&self) -> Status {

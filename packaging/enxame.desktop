@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Enxame
+Comment=Agentes de código em paralelo, cada um no seu worktree
+Exec=enxame
+Icon=enxame
+Terminal=false
+Categories=Development;
+StartupWMClass=enxame

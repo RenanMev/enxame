@@ -85,25 +85,42 @@ impl Tracker {
     }
 }
 
-/// Reconhece menus de aprovação e perguntas de sim ou não no fim da tela.
+/// Reconhece menus de aprovação e perguntas de sim ou não no fim da tela. Uma
+/// pergunta já respondida continua visível mais acima e não conta.
 pub fn asks_for_reply(screen: &str) -> bool {
-    let lines: Vec<&str> =
-        screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    lines.iter().rev().take(16).any(|line| {
-        let l = line.trim_start_matches(['│', '┃', '|', ' ']);
+    let numbered = |l: &str| {
+        let rest = l.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < l.len() && rest.starts_with(['.', ')'])
+    };
+    // Linhas de texto comum entre a pergunta e o fim da tela.
+    let mut below = 0;
+    for line in screen.lines().rev() {
+        let l = line.trim_matches(|c: char| {
+            c.is_whitespace() || c == '|' || ('\u{2500}'..='\u{257f}').contains(&c)
+        });
+        if l.is_empty() {
+            continue;
+        }
         let selected = l
             .strip_prefix(['❯', '›', '▶', '>', '→'])
-            .map(str::trim_start)
-            .is_some_and(|r| {
-                let digits = r.trim_start_matches(|c: char| c.is_ascii_digit());
-                digits.len() < r.len() && digits.starts_with(['.', ')'])
-            });
+            .is_some_and(|rest| numbered(rest.trim_start()));
         let low = l.to_lowercase();
-        selected
-            || ["(y/n)", "[y/n]", "(s/n)", "[s/n]", "(y/n/a)", "[y/n/t]"]
-                .iter()
-                .any(|p| low.contains(p))
-    })
+        let asks = [
+            "(y/n)", "[y/n]", "(s/n)", "[s/n]", "(y/n/a)", "[y/n/t]",
+            // Rodapé dos menus de escolha dos CLIs.
+            "enter to confirm", "enter to select", "enter to continue",
+        ];
+        if selected || asks.iter().any(|p| low.contains(p)) {
+            return true;
+        }
+        if !numbered(l) {
+            below += 1;
+            if below > 2 {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -157,6 +174,9 @@ mod tests {
         assert!(asks_for_reply("│ ❯ 1. Yes │"));
         assert!(asks_for_reply("› 1. Allow once"));
         assert!(asks_for_reply("Apply patch? [y/N]"));
+        assert!(asks_for_reply("╭──╮\n│ ❯ 1. Sim │\n│ 2. Não │\n│ 3. Sempre │\n╰──╯\n Esc to cancel"));
+        let answered = "❯ 1. Sim\n  2. Não\n✻ Pensando… 2s\n● Pronto.\n> \n";
+        assert!(!asks_for_reply(answered), "pergunta já respondida");
         assert!(!asks_for_reply("❯ \n"));
         assert!(!asks_for_reply("> escreva algo\n1. item comum"));
     }
