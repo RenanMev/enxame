@@ -225,13 +225,14 @@ impl Session {
         Ok((session, ui_rx))
     }
 
-    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
-        self.input.send(bytes.into()).ok();
+    /// `false`: o programa fechou e ninguém vai ler.
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) -> bool {
+        !self.exited.load(Ordering::Acquire) && self.input.send(bytes.into()).is_ok()
     }
 
-    pub fn paste(&self, text: &str) {
+    pub fn paste(&self, text: &str) -> bool {
         let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
-        self.write(encode_paste(text, bracketed));
+        self.write(encode_paste(text, bracketed))
     }
 
     pub fn mode(&self) -> TermMode {
@@ -394,6 +395,11 @@ mod tests {
         assert_eq!(wait_exit(&rx), 0);
         let text = s.screen_text();
         assert!(text.contains("21 77") && text.contains("<ação>"), "{text}");
+        let end = Instant::now() + Duration::from_secs(5);
+        while s.write("tarde\r") {
+            assert!(Instant::now() < end, "aceitou texto depois do fim");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

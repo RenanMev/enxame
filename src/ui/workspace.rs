@@ -976,9 +976,15 @@ impl Workspace {
         let start = if self.harness(&task.harness).resume_args.is_empty() {
             Start::New { prompt: "", model: task.model.as_deref() }
         } else {
-            Start::Resume
+            Start::Resume { model: task.model.as_deref() }
         };
         self.start_agent(task.id, start, window, cx);
+    }
+
+    /// Retoma a conversa com o modelo escolhido para a tarefa.
+    pub fn resume_agent(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.task(id).and_then(|t| t.model.clone());
+        self.start_agent(id, Start::Resume { model: model.as_deref() }, window, cx);
     }
 
     /// Pula para a próxima tarefa que espera a pessoa.
@@ -989,7 +995,24 @@ impl Workspace {
             .map(|i| order[(at + i) % order.len()])
             .find(|id| matches!(self.status(*id, cx), Some(Status::NeedsReply | Status::Done)));
         match next {
-            Some(id) => self.select_task(id, window, cx),
+            Some(id) => {
+                self.select_task(id, window, cx);
+                // Quem espera pode estar numa aba que não é a última vista.
+                let waits = |s: Status| matches!(s, Status::NeedsReply | Status::Done);
+                let tab = self.terminals.get(&id).and_then(|set| {
+                    let here = set.tabs.get(set.active)?;
+                    let in_front = self.runs.get(&id).is_none_or(|l| !l.overview);
+                    if in_front && waits(here.view.read(cx).status()) {
+                        return None;
+                    }
+                    set.tabs.iter().position(|t| {
+                        (t.agent || t.step.is_some()) && waits(t.view.read(cx).status())
+                    })
+                });
+                if let Some(tab) = tab {
+                    self.select_tab(tab, window, cx);
+                }
+            }
             None => self.say("Nenhum terminal está esperando você.", false, cx),
         }
     }
@@ -1113,6 +1136,14 @@ impl Workspace {
                 return Ok(());
             }
             session::wait_closed();
+            // Confere todas antes de apagar a primeira: nada sai pela metade.
+            if !force {
+                for dir in dirs.iter().filter(|d| d.exists()) {
+                    if git::loss(dir)?.is_work() {
+                        anyhow::bail!("há trabalho novo em {}; confira antes", dir.display());
+                    }
+                }
+            }
             // O tronco por último: se um caminho falhar, a tarefa continua na lista.
             dirs.reverse();
             for dir in dirs {

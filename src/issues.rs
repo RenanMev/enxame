@@ -27,13 +27,21 @@ pub struct Label {
 /// Corpo maior que isto é cortado: o link leva ao resto.
 const MAX_BODY: usize = 6000;
 const TIMEOUT: Duration = Duration::from_secs(30);
-const MISSING: &str = "O GitHub CLI (gh) não está instalado. Instale por cli.github.com, rode \
-                       `gh auth login` num terminal e tente de novo.";
+pub const NO_GH: &str = "O GitHub CLI (gh) não está instalado. Instale por cli.github.com, rode \
+                         `gh auth login` num terminal e tente de novo.";
+const NO_LOGIN: &str =
+    "Você não está logado no GitHub. Rode `gh auth login` num terminal e tente de novo.";
+
+/// A mensagem, quando o que falta ao `gh` é o login.
+pub fn no_login(stderr: &str) -> Option<&'static str> {
+    let low = stderr.to_lowercase();
+    ["gh auth login", "not logged", "http 401"].iter().any(|w| low.contains(w)).then_some(NO_LOGIN)
+}
 
 /// Bloqueia; chame fora da thread da interface. O erro já diz o que fazer.
 pub fn list(dir: &Path) -> Result<Vec<Issue>, String> {
     let path = harness::login_path();
-    let program = harness::find_program("gh", path).ok_or(MISSING)?;
+    let program = harness::find_program("gh", path).ok_or(NO_GH)?;
     let mut cmd = Command::new(program);
     cmd.args(["issue", "list", "--json", "number,title,body,labels,url", "--limit", "50"])
         .current_dir(dir)
@@ -55,8 +63,10 @@ pub fn parse(json: &str) -> Result<Vec<Issue>, String> {
 pub fn explain(stderr: &str) -> String {
     let low = stderr.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    if has(&["gh auth login", "not logged", "authentication", "http 401"]) {
-        "Você não está logado no GitHub. Rode `gh auth login` num terminal e tente de novo.".into()
+    if let Some(why) = no_login(stderr) {
+        why.into()
+    } else if low.contains("authentication") {
+        NO_LOGIN.into()
     } else if has(&[
         "no git remotes",
         "none of the git remotes",

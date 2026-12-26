@@ -20,7 +20,7 @@ use super::{
     workspace::*,
 };
 use crate::{
-    git::{self, ChangeKind, DiffLine, FileChange},
+    git::{self, DiffLine, FileChange},
     harness::{self, Start},
     store::{Groups, SavedPrompt, Task},
 };
@@ -613,11 +613,7 @@ impl Workspace {
             (Some(column), Some(Ok(files))) => {
                 let rows = files.iter().enumerate().map(|(i, f)| {
                     let on = column.selected.as_ref() == Some(&f.path);
-                    let (letter, color) = match f.kind {
-                        ChangeKind::Added | ChangeKind::Untracked => ("A", green()),
-                        ChangeKind::Modified => ("M", muted()),
-                        ChangeKind::Deleted => ("D", coral()),
-                    };
+                    let (letter, color) = change_mark(f.kind);
                     let path = f.path.clone();
                     div()
                         .id(SharedString::from(format!("comparar-{id}-{i}")))

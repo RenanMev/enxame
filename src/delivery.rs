@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 
 use crate::{
     git::{self, DiffLine, LineKind},
-    harness,
+    harness, issues,
     process::{self, Output},
     text::clean,
 };
@@ -346,19 +346,14 @@ fn push_error(output: &str) -> String {
     format!("{why}\n{output}")
 }
 
-const NO_GH: &str =
-    "O `gh` (GitHub CLI) não está instalado. Instale em https://cli.github.com e tente de novo.";
-
 fn gh(dir: &Path, args: &[&str], path: &str, timeout: Duration) -> Result<Output> {
-    let program = harness::find_program("gh", path).ok_or_else(|| anyhow!(NO_GH))?;
+    let program = harness::find_program("gh", path).ok_or_else(|| anyhow!(issues::NO_GH))?;
     run(&program, dir, args, path, timeout, true)
 }
 
 fn gh_error(what: &str, output: &str) -> String {
-    if output.contains("gh auth login") || output.contains("not logged") {
-        return "O `gh` está sem login. Rode `gh auth login` num terminal (Ctrl Shift T) e \
-                tente de novo."
-            .into();
+    if let Some(why) = issues::no_login(output) {
+        return why.into();
     }
     format!("{what}\n{output}")
 }

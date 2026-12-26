@@ -149,7 +149,7 @@ fn gh_is_called_with_separate_arguments_and_errors_are_explained() {
 
     let gh = bin.join("gh");
     script(&gh, "echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4");
-    assert!(find_pr(&work, "b", only).unwrap_err().to_string().contains("sem login"));
+    assert!(find_pr(&work, "b", only).unwrap_err().to_string().contains("não está logado"));
 
     script(&gh, "echo 'no pull requests found for branch \"b\"' >&2; exit 1");
     assert_eq!(find_pr(&work, "b", only).unwrap(), None);

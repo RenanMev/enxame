@@ -64,8 +64,14 @@ impl Workspace {
         if changed {
             self.radar.files.insert(id, files.to_vec());
         }
+        let wanted = conflict::wanted(&self.sides());
+        if (changed || reread) && !wanted.iter().any(|(task, _)| *task == id) {
+            // Ninguém compara agora; quando comparar, tem de ler de novo.
+            self.radar.spans.remove(&id);
+            self.radar.asking.remove(&id);
+        }
         self.recompute_clashes(cx);
-        for (task, paths) in conflict::wanted(&self.sides()) {
+        for (task, paths) in wanted {
             let fresh = task == id && (changed || reread);
             let read = self.radar.spans.get(&task);
             let missing = paths.iter().any(|p| read.is_none_or(|m| !m.contains_key(p)));
@@ -97,10 +103,11 @@ impl Workspace {
                 }
                 this.radar.asking.remove(&id);
                 // Sem os trechos, o aviso fica no nível do arquivo.
-                if let Ok(spans) = spans {
-                    this.radar.spans.insert(id, spans);
-                    this.recompute_clashes(cx);
-                }
+                match spans {
+                    Ok(spans) => this.radar.spans.insert(id, spans),
+                    Err(_) => this.radar.spans.remove(&id),
+                };
+                this.recompute_clashes(cx);
             })
             .ok();
         })

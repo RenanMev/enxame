@@ -825,7 +825,7 @@ impl Workspace {
                         .cursor_pointer()
                         .child(format!("Reabrir {what}"))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_agent(id, Start::Resume, window, cx)
+                            this.resume_agent(id, window, cx)
                         })),
                 )
             })
@@ -878,7 +878,7 @@ impl Workspace {
                             "retomar",
                             "Retomar conversa",
                             cx.listener(move |this, _, window, cx| {
-                                this.start_agent(id, Start::Resume, window, cx)
+                                this.resume_agent(id, window, cx)
                             }),
                         )
                         .when(parked, |d| d.child(enter_key())),

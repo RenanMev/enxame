@@ -641,6 +641,8 @@ impl Workspace {
             match result {
                 Delivery::Sent => {}
                 Delivery::Asking => self.tell(task, Event::Asking { step }, window, cx),
+                // O encerramento do terminal chega por conta própria.
+                Delivery::Closed => {}
                 Delivery::Draft => self.tell(task, Event::Draft { step }, window, cx),
             }
             return;

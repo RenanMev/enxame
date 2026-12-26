@@ -67,6 +67,8 @@ pub enum Delivery {
     Asking,
     /// A pessoa escreveu algo e não enviou; colar juntaria os dois textos.
     Draft,
+    /// O programa já saiu.
+    Closed,
 }
 
 type Started = (Session, async_channel::Receiver<SessionEvent>);
@@ -175,8 +177,9 @@ impl TerminalView {
             text.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         self.session.term.lock().scroll_display(Scroll::Bottom);
-        self.session.paste(&text);
-        self.session.write(vec![b'\r']);
+        if !(self.session.paste(&text) && self.session.write(vec![b'\r'])) {
+            return Delivery::Closed;
+        }
         self.draft = 0;
         self.with_status(cx, |t| t.input(Instant::now()));
         cx.notify();

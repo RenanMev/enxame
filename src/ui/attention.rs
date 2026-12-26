@@ -133,9 +133,9 @@ impl Workspace {
                 self.attention.opened_at.entry(view.entity_id()).or_insert(now);
             }
         }
-        // A fila de um terminal arquivado espera por ele, pausada.
+        // A fila de um terminal arquivado espera por ele, pausada, com o que estava sendo escrito.
         self.attention.queues.retain(|id, _| ids.contains(id) || self.archive.has(*id));
-        self.attention.fields.retain(|id, _| ids.contains(id));
+        self.attention.fields.retain(|id, _| ids.contains(id) || self.archive.has(*id));
 
         let mut upcoming: Option<Duration> = None;
         for id in self.attention.queues.keys().copied().collect::<Vec<_>>() {
@@ -453,6 +453,9 @@ impl Workspace {
             }
             Some(Delivery::Draft) => {
                 self.say("Há texto digitado no terminal. Envie ou apague antes.", false, cx)
+            }
+            Some(Delivery::Closed) => {
+                self.say("O agente foi encerrado. Reabra para enviar.", false, cx)
             }
             _ => {}
         }

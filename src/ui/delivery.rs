@@ -676,6 +676,9 @@ impl Workspace {
                         "O agente está fazendo uma pergunta. Responda no terminal e envie de novo.",
                         cx,
                     ),
+                    Delivery::Closed => {
+                        this.fail(id, "O agente foi encerrado. Reabra e envie de novo.", cx)
+                    }
                     Delivery::Draft => this.fail(
                         id,
                         "Há um texto digitado e não enviado no terminal. Envie ou apague e tente \
@@ -917,7 +920,7 @@ impl Workspace {
                 format!("{n} {many}")
             }
         };
-        let remote = repo.remote.as_deref().unwrap_or("o remoto");
+        let to = repo.remote.as_ref().map_or("ao remoto".into(), |r| format!("a {r}"));
         let (line, label): (Option<String>, Option<String>) = match &next {
             Next::Commit => (
                 Some(plural(
@@ -929,7 +932,7 @@ impl Workspace {
             ),
             Next::Push => (
                 Some(format!(
-                    "{} em {} para enviar a {remote}{}",
+                    "{} em {} para enviar {to}{}",
                     plural(repo.unpushed, "commit", "commits"),
                     repo.branch.as_deref().unwrap_or_default(),
                     if repo.on_default { ". Na branch principal não há PR a abrir." } else { "" }
@@ -939,7 +942,7 @@ impl Workspace {
             Next::OpenPr => (
                 Some(match &look {
                     PrLook::Failed(why) => why.lines().next().unwrap_or_default().to_string(),
-                    _ => format!("Branch em {remote}, ainda sem PR"),
+                    _ => format!("Branch enviada {to}, ainda sem PR"),
                 }),
                 Some("Abrir PR".into()),
             ),

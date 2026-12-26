@@ -59,30 +59,22 @@ impl Default for Harness {
 #[derive(Clone, Debug)]
 pub enum Start<'a> {
     New { prompt: &'a str, model: Option<&'a str> },
-    Resume,
+    Resume { model: Option<&'a str> },
 }
 
 impl Harness {
     pub fn arguments(&self, start: Start) -> Vec<String> {
         let mut out = Vec::new();
         match start {
-            Start::Resume if !self.resume_args.is_empty() => {
-                out.extend(self.resume_args.iter().cloned());
-                out.extend(self.args.iter().cloned());
-            }
-            Start::Resume => {
-                out.extend(self.start_args.iter().cloned());
-                out.extend(self.args.iter().cloned());
+            Start::Resume { model } => {
+                let resumes = !self.resume_args.is_empty();
+                let first = if resumes { &self.resume_args } else { &self.start_args };
+                out.extend(first.iter().cloned());
+                self.push_args(model, &mut out);
             }
             Start::New { prompt, model } => {
                 out.extend(self.start_args.iter().cloned());
-                match model.filter(|_| self.takes_model()) {
-                    Some(model) => {
-                        out.extend(["--model".into(), model.into()]);
-                        out.extend(without_model(&self.args));
-                    }
-                    None => out.extend(self.args.iter().cloned()),
-                }
+                self.push_args(model, &mut out);
                 let prompt = prompt.trim();
                 if !prompt.is_empty() {
                     if let PromptStyle::Flag(flag) = &self.prompt {
@@ -97,6 +89,17 @@ impl Harness {
             }
         }
         out
+    }
+
+    /// Os argumentos fixos, com o modelo da tarefa no lugar do deles.
+    fn push_args(&self, model: Option<&str>, out: &mut Vec<String>) {
+        match model.filter(|_| self.takes_model()) {
+            Some(model) => {
+                out.extend(["--model".into(), model.into()]);
+                out.extend(without_model(&self.args));
+            }
+            None => out.extend(self.args.iter().cloned()),
+        }
     }
 
     /// Todos os agentes que vêm com o app aceitam `--model`; de um próprio não dá para saber.
@@ -185,7 +188,7 @@ pub fn builtin() -> Vec<Harness> {
             id: "cursor".into(),
             name: "Cursor".into(),
             command: "cursor-agent".into(),
-            resume_args: strings(&["resume"]),
+            resume_args: strings(&["--continue"]),
             api_env: strings(&["CURSOR_API_KEY"]),
             ..Default::default()
         },
@@ -520,7 +523,9 @@ mod tests {
         assert_eq!(get("gemini").arguments(new("oi")), ["--prompt-interactive", "oi"]);
         let mut codex = get("codex");
         codex.args = strings(&["-m", "x"]);
-        assert_eq!(codex.arguments(Start::Resume), ["resume", "--last", "-m", "x"]);
+        let resume = |model| codex.arguments(Start::Resume { model });
+        assert_eq!(resume(None), ["resume", "--last", "-m", "x"]);
+        assert_eq!(resume(Some("y")), ["resume", "--last", "--model", "y"]);
     }
 
     #[test]

@@ -31,11 +31,7 @@ impl Workspace {
                 for (i, f) in files.iter().enumerate() {
                     rows.push({
                         let on = self.changes.selected.as_ref() == Some(&f.path);
-                        let (letter, color) = match f.kind {
-                            ChangeKind::Added | ChangeKind::Untracked => ("A", green()),
-                            ChangeKind::Modified => ("M", muted()),
-                            ChangeKind::Deleted => ("D", coral()),
-                        };
+                        let (letter, color) = change_mark(f.kind);
                         let (dir, name) = match f.path.rsplit_once('/') {
                             Some((d, n)) => (format!("{d}/"), n.to_string()),
                             None => (String::new(), f.path.clone()),

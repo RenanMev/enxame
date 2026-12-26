@@ -228,6 +228,9 @@ impl Workspace {
                 true,
                 cx,
             ),
+            Delivery::Closed => {
+                self.say("Não enviei: o agente foi encerrado. Reabra e tente de novo.", true, cx)
+            }
             Delivery::Draft => self.say(
                 "Não enviei: há um rascunho no terminal. Envie ou apague e tente de novo.",
                 true,

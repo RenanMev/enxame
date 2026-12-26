@@ -9,6 +9,7 @@ use gpui_kit_assets::IconName as Lucide;
 
 use super::theme::*;
 use crate::{
+    git::ChangeKind,
     harness::{self, Harness},
     term::Status,
 };
@@ -294,6 +295,15 @@ pub fn chip(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .cursor_pointer()
         .tab_index(0)
         .focus_visible(ring)
+}
+
+/// A letra e a cor de um arquivo alterado.
+pub fn change_mark(kind: ChangeKind) -> (&'static str, Hsla) {
+    match kind {
+        ChangeKind::Added | ChangeKind::Untracked => ("A", green()),
+        ChangeKind::Modified => ("M", muted()),
+        ChangeKind::Deleted => ("D", coral()),
+    }
 }
 
 pub fn field_label(label: impl Into<SharedString>) -> Div {
