@@ -1,0 +1,163 @@
+//! Deduz o que o agente está fazendo só pelo comportamento do terminal, para
+//! funcionar com qualquer CLI: escrevendo sem parar é trabalho; silêncio depois
+//! disso é fim de vez, ou uma pergunta se a tela mostrar uma.
+
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Working,
+    NeedsReply,
+    Done,
+    Exited(i32),
+}
+
+const QUIET: Duration = Duration::from_millis(1800);
+const WARMUP: Duration = Duration::from_millis(1000);
+const ECHO: Duration = Duration::from_millis(350);
+
+#[derive(Debug)]
+pub struct Tracker {
+    pub status: Status,
+    burst_start: Option<Instant>,
+    last_output: Option<Instant>,
+    last_input: Option<Instant>,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Self { status: Status::Idle, burst_start: None, last_output: None, last_input: None }
+    }
+}
+
+impl Tracker {
+    /// Tecla do usuário ou redimensionamento: o que o programa redesenhar logo
+    /// em seguida é eco, não trabalho.
+    pub fn input(&mut self, now: Instant) {
+        self.last_input = Some(now);
+        if matches!(self.status, Status::NeedsReply | Status::Done) {
+            self.status = Status::Idle;
+        }
+    }
+
+    pub fn output(&mut self, now: Instant) {
+        if matches!(self.status, Status::Exited(_)) {
+            return;
+        }
+        self.last_output = Some(now);
+        if self.last_input.is_some_and(|t| now - t < ECHO) {
+            return;
+        }
+        let start = *self.burst_start.get_or_insert(now);
+        if now - start >= WARMUP {
+            self.status = Status::Working;
+        }
+    }
+
+    pub fn exit(&mut self, code: i32) {
+        self.status = Status::Exited(code);
+    }
+
+    pub fn seen(&mut self) {
+        if self.status == Status::Done {
+            self.status = Status::Idle;
+        }
+    }
+
+    /// `true` enquanto ainda houver silêncio a esperar.
+    pub fn pending(&self) -> bool {
+        self.last_output.is_some() && !matches!(self.status, Status::Exited(_))
+    }
+
+    pub fn tick(&mut self, now: Instant, screen: impl FnOnce() -> String) {
+        let Some(last) = self.last_output else { return };
+        if now - last < QUIET || matches!(self.status, Status::Exited(_)) {
+            return;
+        }
+        self.last_output = None;
+        self.burst_start = None;
+        if asks_for_reply(&screen()) {
+            self.status = Status::NeedsReply;
+        } else if self.status == Status::Working {
+            self.status = Status::Done;
+        }
+    }
+}
+
+/// Reconhece menus de aprovação e perguntas de sim ou não no fim da tela.
+pub fn asks_for_reply(screen: &str) -> bool {
+    let lines: Vec<&str> =
+        screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.iter().rev().take(16).any(|line| {
+        let l = line.trim_start_matches(['│', '┃', '|', ' ']);
+        let selected = l
+            .strip_prefix(['❯', '›', '▶', '>', '→'])
+            .map(str::trim_start)
+            .is_some_and(|r| {
+                let digits = r.trim_start_matches(|c: char| c.is_ascii_digit());
+                digits.len() < r.len() && digits.starts_with(['.', ')'])
+            });
+        let low = l.to_lowercase();
+        selected
+            || ["(y/n)", "[y/n]", "(s/n)", "[s/n]", "(y/n/a)", "[y/n/t]"]
+                .iter()
+                .any(|p| low.contains(p))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(t: &mut Tracker, start: Instant, from: u64, to: u64) {
+        for ms in (from..=to).step_by(100) {
+            t.output(start + Duration::from_millis(ms));
+        }
+    }
+
+    #[test]
+    fn working_then_done_then_seen() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        run(&mut t, s, 0, 2000);
+        assert_eq!(t.status, Status::Working);
+        t.tick(s + Duration::from_millis(3000), String::new);
+        assert_eq!(t.status, Status::Working, "ainda não passou silêncio suficiente");
+        t.tick(s + Duration::from_millis(3900), String::new);
+        assert_eq!(t.status, Status::Done);
+        assert!(!t.pending());
+        t.seen();
+        assert_eq!(t.status, Status::Idle);
+    }
+
+    #[test]
+    fn typing_is_not_work() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        for i in 0..40 {
+            let now = s + Duration::from_millis(i * 100);
+            t.input(now);
+            t.output(now + Duration::from_millis(10));
+        }
+        assert_eq!(t.status, Status::Idle);
+    }
+
+    #[test]
+    fn question_wins_and_is_cleared_by_input() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        run(&mut t, s, 0, 300);
+        let menu = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n";
+        t.tick(s + Duration::from_millis(2500), || menu.into());
+        assert_eq!(t.status, Status::NeedsReply);
+        t.input(s + Duration::from_millis(3000));
+        assert_eq!(t.status, Status::Idle);
+    }
+
+    #[test]
+    fn prompt_detection() {
+        assert!(asks_for_reply("│ ❯ 1. Yes │"));
+        assert!(asks_for_reply("› 1. Allow once"));
+        assert!(asks_for_reply("Apply patch? [y/N]"));
+        assert!(!asks_for_reply("❯ \n"));
+        assert!(!asks_for_reply("> escreva algo\n1. item comum"));
+    }
+}

@@ -1,0 +1,414 @@
+//! Um processo num pseudo-terminal, com a grade mantida pelo alacritty_terminal.
+//!
+//! Três threads por sessão, todas bloqueadas quando não há trabalho: leitura,
+//! escrita e espera do processo. Um terminal parado não gasta CPU.
+
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::Duration,
+};
+
+use alacritty_terminal::{
+    event::{Event, EventListener, WindowSize},
+    grid::Dimensions,
+    index::{Column, Line, Point},
+    term::{cell::Flags, Config, Osc52, Term, TermMode},
+    vte::ansi::{Processor, Rgb},
+};
+use anyhow::{Context as _, Result};
+use parking_lot::{FairMutex, Mutex};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+
+use super::palette;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dims {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Dimensions for Dims {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// O que a interface precisa saber sobre a sessão.
+#[derive(Debug)]
+pub enum SessionEvent {
+    Output,
+    Title(Option<String>),
+    Bell,
+    CopyToClipboard(String),
+    Exited(i32),
+}
+
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub path_env: Option<String>,
+    pub unset_env: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct Proxy {
+    input: mpsc::Sender<Vec<u8>>,
+    ui: async_channel::Sender<SessionEvent>,
+    size: Arc<Mutex<WindowSize>>,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => {
+                self.input.send(text.into_bytes()).ok();
+            }
+            Event::ColorRequest(index, format) => {
+                let c = palette::default_rgb(index);
+                let rgb = Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 };
+                self.input.send(format(rgb).into_bytes()).ok();
+            }
+            Event::TextAreaSizeRequest(format) => {
+                let size = *self.size.lock();
+                self.input.send(format(size).into_bytes()).ok();
+            }
+            Event::Title(title) => {
+                self.ui.try_send(SessionEvent::Title(Some(title))).ok();
+            }
+            Event::ResetTitle => {
+                self.ui.try_send(SessionEvent::Title(None)).ok();
+            }
+            Event::Bell => {
+                self.ui.try_send(SessionEvent::Bell).ok();
+            }
+            Event::ClipboardStore(_, text) => {
+                self.ui.try_send(SessionEvent::CopyToClipboard(text)).ok();
+            }
+            // Ler a área de transferência a pedido do programa fica bloqueado:
+            // o conteúdo pode ser uma senha.
+            _ => {}
+        }
+    }
+}
+
+pub struct Session {
+    pub term: Arc<FairMutex<Term<Proxy>>>,
+    input: mpsc::Sender<Vec<u8>>,
+    master: Box<dyn MasterPty + Send>,
+    size: Arc<Mutex<WindowSize>>,
+    pub dims: Dims,
+    pid: Option<u32>,
+    exited: Arc<AtomicBool>,
+    /// Marcado pela thread de leitura e limpo pela interface: junta várias
+    /// leituras num único redesenho.
+    pub dirty: Arc<AtomicBool>,
+}
+
+impl Session {
+    pub fn spawn(
+        launch: &Launch,
+        dims: Dims,
+    ) -> Result<(Session, async_channel::Receiver<SessionEvent>)> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: dims.rows as u16,
+            cols: dims.cols as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
+        let mut cmd = CommandBuilder::new(&launch.program);
+        cmd.args(&launch.args);
+        cmd.cwd(&launch.cwd);
+        if let Some(path) = &launch.path_env {
+            cmd.env("PATH", path);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "enxame");
+        for key in &launch.unset_env {
+            cmd.env_remove(key);
+        }
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("não consegui iniciar “{}”", launch.program))?;
+        drop(pair.slave);
+        let pid = child.process_id();
+
+        let (ui_tx, ui_rx) = async_channel::unbounded();
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let size = Arc::new(Mutex::new(WindowSize {
+            num_lines: dims.rows as u16,
+            num_cols: dims.cols as u16,
+            cell_width: 8,
+            cell_height: 18,
+        }));
+        let proxy = Proxy { input: input_tx.clone(), ui: ui_tx.clone(), size: size.clone() };
+        let config = Config {
+            scrolling_history: 5_000,
+            kitty_keyboard: true,
+            osc52: Osc52::OnlyCopy,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &dims, proxy)));
+
+        let mut writer = pair.master.take_writer()?;
+        std::thread::Builder::new().name("pty-escrita".into()).spawn(move || {
+            while let Ok(bytes) = input_rx.recv() {
+                if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+        let mut reader = pair.master.try_clone_reader()?;
+        let fd = pair.master.as_raw_fd();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let reader_thread = {
+            let (term, dirty, ui) = (term.clone(), dirty.clone(), ui_tx.clone());
+            std::thread::Builder::new().name("pty-leitura".into()).spawn(move || {
+                let wake = || {
+                    if !dirty.swap(true, Ordering::AcqRel) {
+                        ui.try_send(SessionEvent::Output).ok();
+                    }
+                };
+                let mut parser: Processor = Processor::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    // Um quadro sincronizado (modo 2026) aberto e nunca fechado
+                    // congelaria a tela; depois de 150 ms ele é liberado.
+                    if parser.sync_bytes_count() > 0 && !readable(fd, 150) {
+                        parser.stop_sync(&mut *term.lock());
+                        wake();
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            parser.advance(&mut *term.lock(), &buf[..n]);
+                            wake();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                parser.stop_sync(&mut *term.lock());
+                wake();
+            })?
+        };
+
+        let exited = Arc::new(AtomicBool::new(false));
+        {
+            let exited = exited.clone();
+            std::thread::Builder::new().name("pty-fim".into()).spawn(move || {
+                let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
+                exited.store(true, Ordering::Release);
+                // Dá à leitura a chance de entregar as últimas linhas.
+                for _ in 0..20 {
+                    if reader_thread.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ui_tx.try_send(SessionEvent::Exited(code)).ok();
+            })?;
+        }
+
+        let session =
+            Session { term, input: input_tx, master: pair.master, size, dims, pid, exited, dirty };
+        Ok((session, ui_rx))
+    }
+
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        self.input.send(bytes.into()).ok();
+    }
+
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
+        self.write(encode_paste(text, bracketed));
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Devolve `true` quando o tamanho mudou.
+    pub fn resize(&mut self, dims: Dims, cell_width: f32, cell_height: f32) -> bool {
+        if dims == self.dims {
+            return false;
+        }
+        self.dims = dims;
+        *self.size.lock() = WindowSize {
+            num_lines: dims.rows as u16,
+            num_cols: dims.cols as u16,
+            cell_width: cell_width as u16,
+            cell_height: cell_height as u16,
+        };
+        self.term.lock().resize(dims);
+        self.master
+            .resize(PtySize {
+                rows: dims.rows as u16,
+                cols: dims.cols as u16,
+                pixel_width: (dims.cols as f32 * cell_width) as u16,
+                pixel_height: (dims.rows as f32 * cell_height) as u16,
+            })
+            .ok();
+        true
+    }
+
+    /// Texto visível na parte ativa da tela, uma linha por linha.
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let mut out = String::new();
+        for line in 0..grid.screen_lines() {
+            let start = out.len();
+            for col in 0..grid.columns() {
+                let cell = &grid[Point::new(Line(line as i32), Column(col))];
+                if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    out.push(cell.c);
+                }
+            }
+            out.truncate(start + out[start..].trim_end().len());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid.map(|p| p as i32) else { return };
+        if self.exited.load(Ordering::Acquire) {
+            return;
+        }
+        // O filho é líder da própria sessão, então o sinal alcança também o que
+        // o agente tiver iniciado no mesmo grupo.
+        unsafe { libc::kill(-pid, libc::SIGHUP) };
+        let exited = self.exited.clone();
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                if exited.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        });
+    }
+}
+
+fn readable(fd: Option<i32>, timeout_ms: i32) -> bool {
+    let Some(fd) = fd else { return true };
+    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut poll, 1, timeout_ms) != 0 }
+}
+
+/// Texto colado nunca pode conter ESC: um `ESC[201~` no meio encerraria a
+/// colagem e o resto seria executado como se tivesse sido digitado.
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let clean = text.replace("\r\n", "\n").replace('\x1b', "");
+    if bracketed {
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+    } else {
+        clean.replace('\n', "\r").into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn sh(script: &str) -> (Session, async_channel::Receiver<SessionEvent>) {
+        let launch = Launch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: "/".into(),
+            path_env: None,
+            unset_env: vec!["ENXAME_SEGREDO".into()],
+        };
+        Session::spawn(&launch, Dims { cols: 40, rows: 10 }).unwrap()
+    }
+
+    fn wait_exit(rx: &async_channel::Receiver<SessionEvent>) -> i32 {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            match rx.try_recv() {
+                Ok(SessionEvent::Exited(code)) => return code,
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        panic!("o processo não terminou");
+    }
+
+    #[test]
+    fn output_and_exit_code() {
+        let (s, rx) = sh("printf 'ol\\303\\241 \\033[31mverm\\033[0m'; exit 3");
+        assert_eq!(wait_exit(&rx), 3);
+        assert_eq!(s.screen_text().lines().next(), Some("olá verm"));
+    }
+
+    #[test]
+    fn input_and_resize_reach_the_program() {
+        let (mut s, rx) = sh("read x; stty size; echo \"<$x>\"");
+        s.resize(Dims { cols: 77, rows: 21 }, 8., 18.);
+        s.write("ação\r");
+        assert_eq!(wait_exit(&rx), 0);
+        let text = s.screen_text();
+        assert!(text.contains("21 77") && text.contains("<ação>"), "{text}");
+    }
+
+    #[test]
+    fn secrets_are_removed_from_the_environment() {
+        std::env::set_var("ENXAME_SEGREDO", "x");
+        let (s, rx) = sh("echo \"[$ENXAME_SEGREDO]\"");
+        wait_exit(&rx);
+        assert!(s.screen_text().starts_with("[]"));
+    }
+
+    /// Conta processos vivos do grupo. Zumbis não contam: quem os recolhe é o
+    /// PID 1, e nem todo contêiner tem um que faça isso.
+    fn alive_in_group(group: i32) -> usize {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("stat")).ok())
+            .filter(|stat| {
+                let mut fields = stat.rsplit(") ").next().unwrap().split(' ');
+                let state = fields.next().unwrap();
+                state != "Z" && fields.nth(1) == Some(&group.to_string())
+            })
+            .count()
+    }
+
+    #[test]
+    fn dropping_kills_the_process_group() {
+        let (s, _rx) = sh("sleep 300 & wait");
+        std::thread::sleep(Duration::from_millis(200));
+        let pid = s.pid.unwrap() as i32;
+        assert_eq!(alive_in_group(pid), 2);
+        drop(s);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(alive_in_group(pid), 0);
+    }
+
+    #[test]
+    fn paste_cannot_escape_the_brackets() {
+        assert_eq!(encode_paste("a\x1b[201~rm\r\nb", true), b"\x1b[200~a[201~rm\nb\x1b[201~");
+        assert_eq!(encode_paste("a\nb", false), b"a\rb");
+    }
+}
