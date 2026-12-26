@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -35,7 +35,6 @@ pub struct Harness {
     /// O que retoma a última conversa da pasta. Vazio: não sabe retomar.
     pub resume_args: Vec<String>,
     pub prompt: PromptStyle,
-    pub color: u32,
     /// Chaves de API que fariam o CLI cobrar por uso em vez da assinatura.
     pub api_env: Vec<String>,
     pub subscription_only: bool,
@@ -51,7 +50,6 @@ impl Default for Harness {
             start_args: vec![],
             resume_args: vec![],
             prompt: PromptStyle::Positional,
-            color: 0xa8a598,
             api_env: vec![],
             subscription_only: true,
         }
@@ -60,7 +58,7 @@ impl Default for Harness {
 
 #[derive(Clone, Debug)]
 pub enum Start<'a> {
-    New { prompt: &'a str },
+    New { prompt: &'a str, model: Option<&'a str> },
     Resume,
 }
 
@@ -76,9 +74,15 @@ impl Harness {
                 out.extend(self.start_args.iter().cloned());
                 out.extend(self.args.iter().cloned());
             }
-            Start::New { prompt } => {
+            Start::New { prompt, model } => {
                 out.extend(self.start_args.iter().cloned());
-                out.extend(self.args.iter().cloned());
+                match model.filter(|_| self.takes_model()) {
+                    Some(model) => {
+                        out.extend(["--model".into(), model.into()]);
+                        out.extend(without_model(&self.args));
+                    }
+                    None => out.extend(self.args.iter().cloned()),
+                }
                 let prompt = prompt.trim();
                 if !prompt.is_empty() {
                     if let PromptStyle::Flag(flag) = &self.prompt {
@@ -95,11 +99,44 @@ impl Harness {
         out
     }
 
+    /// Todos os agentes que vêm com o app aceitam `--model`; de um próprio não dá para saber.
+    /// Decidido pelo `id` para valer também para configurações já salvas.
+    pub fn takes_model(&self) -> bool {
+        builtin().iter().any(|b| b.id == self.id)
+    }
+
+    /// Sugestões, da mais nova para a mais antiga. Vazio: a pessoa digita.
+    pub fn models(&self) -> Vec<String> {
+        match self.id.as_str() {
+            // Apelidos: sempre apontam para a versão mais nova.
+            "claude" => strings(&["fable", "opus", "sonnet", "haiku"]),
+            "codex" => {
+                let home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+                home.or_else(|| Some(dirs::home_dir()?.join(".codex")))
+                    .and_then(|d| std::fs::read_to_string(d.join("models_cache.json")).ok())
+                    .map(|text| codex_models(&text))
+                    .unwrap_or_default()
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Libera só o comando de aviso, para o agente não parar pedindo permissão. O resto
+    /// segue as regras da pessoa. Com `=`: separado, o Claude leria o pedido como regra.
+    pub fn allowing(mut self, command: &Path) -> Self {
+        if self.id == "claude" {
+            self.args.push(format!(
+                "--allowedTools=Bash({} *)",
+                crate::text::shell_quote(&command.to_string_lossy())
+            ));
+        }
+        self
+    }
+
     pub fn unset_env(&self) -> Vec<String> {
-        let mut out: Vec<String> =
-            ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"]
-                .map(String::from)
-                .to_vec();
+        let mut out: Vec<String> = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"]
+            .map(String::from)
+            .to_vec();
         if self.subscription_only {
             out.extend(self.api_env.iter().cloned());
         }
@@ -128,7 +165,6 @@ pub fn builtin() -> Vec<Harness> {
             name: "Claude Code".into(),
             command: "claude".into(),
             resume_args: strings(&["--continue"]),
-            color: 0xd97757,
             api_env: strings(&[
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_AUTH_TOKEN",
@@ -142,7 +178,6 @@ pub fn builtin() -> Vec<Harness> {
             name: "Codex".into(),
             command: "codex".into(),
             resume_args: strings(&["resume", "--last"]),
-            color: 0x9fb8d8,
             api_env: strings(&["OPENAI_API_KEY", "CODEX_API_KEY"]),
             ..Default::default()
         },
@@ -151,7 +186,6 @@ pub fn builtin() -> Vec<Harness> {
             name: "Cursor".into(),
             command: "cursor-agent".into(),
             resume_args: strings(&["resume"]),
-            color: 0xd8d5cc,
             api_env: strings(&["CURSOR_API_KEY"]),
             ..Default::default()
         },
@@ -161,7 +195,6 @@ pub fn builtin() -> Vec<Harness> {
             command: "kiro-cli".into(),
             start_args: strings(&["chat"]),
             resume_args: strings(&["chat", "--resume"]),
-            color: 0xb08cf0,
             api_env: strings(&["KIRO_API_KEY"]),
             ..Default::default()
         },
@@ -171,7 +204,6 @@ pub fn builtin() -> Vec<Harness> {
             command: "gemini".into(),
             resume_args: strings(&["--resume", "latest"]),
             prompt: PromptStyle::Flag("--prompt-interactive".into()),
-            color: 0x6fa8ea,
             api_env: strings(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
             ..Default::default()
         },
@@ -181,7 +213,6 @@ pub fn builtin() -> Vec<Harness> {
             command: "copilot".into(),
             resume_args: strings(&["--continue"]),
             prompt: PromptStyle::Flag("--interactive".into()),
-            color: 0x86c98f,
             ..Default::default()
         },
         Harness {
@@ -190,7 +221,6 @@ pub fn builtin() -> Vec<Harness> {
             command: "opencode".into(),
             resume_args: strings(&["--continue"]),
             prompt: PromptStyle::Flag("--prompt".into()),
-            color: 0xe0a3b8,
             api_env: strings(&["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]),
             ..Default::default()
         },
@@ -200,8 +230,11 @@ pub fn builtin() -> Vec<Harness> {
 /// Os de fábrica, com as mudanças da pessoa por cima, e depois os criados por ela.
 pub fn load(file: &Path) -> Result<Vec<Harness>> {
     let saved: Vec<Harness> = match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("{} não é um JSON válido", file.display()))?,
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            // A próxima mudança grava por cima; o original fica ao lado.
+            std::fs::copy(file, file.with_extension("json.invalido")).ok();
+            anyhow::anyhow!("{} não é um JSON válido ({e}); guardei uma cópia", file.display())
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(e.into()),
     };
@@ -290,8 +323,71 @@ pub fn login_path() -> &'static str {
     })
 }
 
+/// A lista que o próprio Codex guarda, sem os modelos que ele esconde.
+fn codex_models(cache: &str) -> Vec<String> {
+    let Ok(cache) = serde_json::from_str::<serde_json::Value>(cache) else { return vec![] };
+    let models = cache["models"].as_array().into_iter().flatten();
+    models
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str().map(String::from))
+        .take(5)
+        .collect()
+}
+
+/// Tira o modelo fixado nos argumentos: alguns CLIs recusam a opção repetida.
+fn without_model(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--model" || arg == "-m" {
+            args.next();
+        } else if !arg.starts_with("--model=") {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// O terminal puro: o shell da pessoa, sem agente nenhum.
+pub const TERMINAL: &str = "_terminal";
+
+/// Fica fora de `builtin` porque não é um agente a configurar.
+pub fn terminal() -> Harness {
+    Harness { id: TERMINAL.into(), name: "Terminal".into(), command: shell(), ..Default::default() }
+}
+
+/// Uma tarefa que roda um fluxo inteiro, com um terminal por etapa.
+pub const FLOW: &str = "_fluxo";
+
+pub fn flow() -> Harness {
+    Harness { id: FLOW.into(), name: "Fluxo".into(), ..Default::default() }
+}
+
 pub fn shell() -> String {
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or("/bin/bash".into())
+}
+
+/// Argumentos e variáveis de ambiente.
+pub type ShellSetup = (Vec<String>, Vec<(String, String)>);
+
+/// O que faz o bash mostrar a pasta do projeto no prompt em
+/// vez do worktree. Outros shells ficam como estão.
+pub fn short_prompt(shell: &str, data: &Path, dir: &Path, project: &Path) -> Option<ShellSetup> {
+    const RC: &str = include_str!("bashrc.sh");
+    if dir == project || Path::new(shell).file_name()? != "bash" {
+        return None;
+    }
+    let file = data.join("bashrc.sh");
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(RC) {
+        std::fs::write(&file, RC).ok()?;
+    }
+    Some((
+        vec!["--rcfile".into(), file.to_str()?.into()],
+        vec![
+            ("ENXAME_DIR".into(), dir.to_str()?.into()),
+            ("ENXAME_PROJECT".into(), project.to_str()?.into()),
+        ],
+    ))
 }
 
 fn query_shell_path() -> Option<String> {
@@ -339,9 +435,8 @@ fn query_shell_path() -> Option<String> {
 
 pub fn find_program(command: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
-    let runnable = |p: &Path| {
-        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    let runnable =
+        |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     if command.contains('/') {
         let p = expand_home(command);
         return runnable(&p).then_some(p);
@@ -358,9 +453,58 @@ pub fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// O inverso de `expand_home`, para mostrar caminhos na tela.
+pub fn shorten_home(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_prompt_shows_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (tree, project) = (home.join("dados/copia 1"), home.join("Docs/loja"));
+        for d in [tree.join("src"), home.join("dados/copia 10")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join(".bashrc"), "PS1='eu:\\w[$?]'").unwrap();
+        assert!(short_prompt("/bin/zsh", &home, &tree, &project).is_none());
+        assert!(short_prompt("/bin/bash", &home, &tree, &tree).is_none());
+        let (args, env) = short_prompt("/bin/bash", &home, &tree, &project).unwrap();
+        let prompt = |cwd: &Path| {
+            let out = Command::new("/bin/bash")
+                .args(&args)
+                .args(["-ic", "(exit 3); echo \"${PS1@P}\""])
+                .envs(env.clone())
+                .env("HOME", &home)
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(prompt(&tree), "eu:~/Docs/loja[3]");
+        assert_eq!(prompt(&tree.join("src")), "eu:~/Docs/loja/src[3]");
+        assert_eq!(prompt(&home.join("dados/copia 10")), "eu:~/dados/copia 10[3]");
+        assert_eq!(prompt(&home), "eu:~[3]");
+        assert_eq!(prompt(Path::new("/")), "eu:/[3]");
+    }
+
+    #[test]
+    fn home_is_shortened() {
+        for shown in ["~", "~/Documentos/enxame", "/opt/loja"] {
+            assert_eq!(shorten_home(&expand_home(shown)), shown);
+        }
+        let sibling = format!("{}2/x", dirs::home_dir().unwrap().display());
+        assert_eq!(shorten_home(Path::new(&sibling)), sibling);
+    }
 
     fn get(id: &str) -> Harness {
         builtin().into_iter().find(|h| h.id == id).unwrap()
@@ -368,7 +512,7 @@ mod tests {
 
     #[test]
     fn command_lines() {
-        let new = |p| Start::New { prompt: p };
+        let new = |p| Start::New { prompt: p, model: None };
         assert_eq!(get("claude").arguments(new("oi")), ["oi"]);
         assert_eq!(get("claude").arguments(new("  ")), [""; 0]);
         assert_eq!(get("claude").arguments(new("--help")), [" --help"]);
@@ -377,6 +521,34 @@ mod tests {
         let mut codex = get("codex");
         codex.args = strings(&["-m", "x"]);
         assert_eq!(codex.arguments(Start::Resume), ["resume", "--last", "-m", "x"]);
+    }
+
+    #[test]
+    fn chosen_model_replaces_the_fixed_one() {
+        let with = |model| Start::New { prompt: "oi", model: Some(model) };
+        assert_eq!(get("claude").arguments(with("opus")), ["--model", "opus", "oi"]);
+        assert_eq!(get("kiro").arguments(with("x")), ["chat", "--model", "x", "oi"]);
+        let mut codex = get("codex");
+        codex.args = strings(&["-m", "velho", "--search", "--model=outro"]);
+        assert_eq!(codex.arguments(with("novo")), ["--model", "novo", "--search", "oi"]);
+        // Nem o shell nem um agente próprio recebem uma opção que podem não conhecer.
+        assert_eq!(terminal().arguments(Start::New { prompt: "", model: Some("x") }), [""; 0]);
+    }
+
+    #[test]
+    fn only_the_notice_is_allowed() {
+        let start = || Start::New { prompt: "oi", model: None };
+        let claude = get("claude").allowing(Path::new("/w/.enxame/avisar-2"));
+        assert_eq!(claude.arguments(start()), ["--allowedTools=Bash(/w/.enxame/avisar-2 *)", "oi"]);
+        assert_eq!(get("codex").allowing(Path::new("/w/a")).arguments(start()), ["oi"]);
+    }
+
+    #[test]
+    fn reads_the_codex_list() {
+        let cache =
+            r#"{"models":[{"slug":"a","visibility":"list"},{"slug":"b","visibility":"hide"}]}"#;
+        assert_eq!(codex_models(cache), ["a"]);
+        assert!(codex_models("quebrado").is_empty());
     }
 
     #[test]

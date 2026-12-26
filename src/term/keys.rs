@@ -15,33 +15,41 @@ pub fn encode(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let name = key.key.as_str();
 
     let csi_u = |cp: u32| {
-        Some(match code {
-            1 => format!("\x1b[{cp}u"),
-            _ => format!("\x1b[{cp};{code}u"),
-        }
-        .into_bytes())
+        Some(
+            match code {
+                1 => format!("\x1b[{cp}u"),
+                _ => format!("\x1b[{cp};{code}u"),
+            }
+            .into_bytes(),
+        )
     };
     let cursor = |letter: char| {
-        Some(match (code, mode.contains(TermMode::APP_CURSOR)) {
-            (1, true) => format!("\x1bO{letter}"),
-            (1, false) => format!("\x1b[{letter}"),
-            _ => format!("\x1b[1;{code}{letter}"),
-        }
-        .into_bytes())
+        Some(
+            match (code, mode.contains(TermMode::APP_CURSOR)) {
+                (1, true) => format!("\x1bO{letter}"),
+                (1, false) => format!("\x1b[{letter}"),
+                _ => format!("\x1b[1;{code}{letter}"),
+            }
+            .into_bytes(),
+        )
     };
     let tilde = |n: u8| {
-        Some(match code {
-            1 => format!("\x1b[{n}~"),
-            _ => format!("\x1b[{n};{code}~"),
-        }
-        .into_bytes())
+        Some(
+            match code {
+                1 => format!("\x1b[{n}~"),
+                _ => format!("\x1b[{n};{code}~"),
+            }
+            .into_bytes(),
+        )
     };
     let fkey = |letter: char| {
-        Some(match code {
-            1 => format!("\x1bO{letter}"),
-            _ => format!("\x1b[1;{code}{letter}"),
-        }
-        .into_bytes())
+        Some(
+            match code {
+                1 => format!("\x1bO{letter}"),
+                _ => format!("\x1b[1;{code}{letter}"),
+            }
+            .into_bytes(),
+        )
     };
 
     match name {

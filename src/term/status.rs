@@ -41,6 +41,19 @@ impl Tracker {
         }
     }
 
+    /// Mudar o tamanho só redesenha: uma pergunta aberta continua aberta.
+    pub fn resized(&mut self, now: Instant) {
+        self.last_input = Some(now);
+    }
+
+    /// Pergunta respondida pelo app: o agente volta ao trabalho; o silêncio
+    /// seguinte decide se terminou ou se perguntou outra vez.
+    pub fn answered(&mut self, now: Instant) {
+        self.input(now);
+        self.status = Status::Working;
+        self.last_output = Some(now);
+    }
+
     pub fn output(&mut self, now: Instant) {
         if matches!(self.status, Status::Exited(_)) {
             return;
@@ -88,6 +101,10 @@ impl Tracker {
 /// Reconhece menus de aprovação e perguntas de sim ou não no fim da tela. Uma
 /// pergunta já respondida continua visível mais acima e não conta.
 pub fn asks_for_reply(screen: &str) -> bool {
+    // O que ganha botões também não pode receber um Enter por engano.
+    if super::question::read(screen).is_some() {
+        return true;
+    }
     let numbered = |l: &str| {
         let rest = l.trim_start_matches(|c: char| c.is_ascii_digit());
         rest.len() < l.len() && rest.starts_with(['.', ')'])
@@ -106,9 +123,16 @@ pub fn asks_for_reply(screen: &str) -> bool {
             .is_some_and(|rest| numbered(rest.trim_start()));
         let low = l.to_lowercase();
         let asks = [
-            "(y/n)", "[y/n]", "(s/n)", "[s/n]", "(y/n/a)", "[y/n/t]",
+            "(y/n)",
+            "[y/n]",
+            "(s/n)",
+            "[s/n]",
+            "(y/n/a)",
+            "[y/n/t]",
             // Rodapé dos menus de escolha dos CLIs.
-            "enter to confirm", "enter to select", "enter to continue",
+            "enter to confirm",
+            "enter to select",
+            "enter to continue",
         ];
         if selected || asks.iter().any(|p| low.contains(p)) {
             return true;
@@ -174,7 +198,9 @@ mod tests {
         assert!(asks_for_reply("│ ❯ 1. Yes │"));
         assert!(asks_for_reply("› 1. Allow once"));
         assert!(asks_for_reply("Apply patch? [y/N]"));
-        assert!(asks_for_reply("╭──╮\n│ ❯ 1. Sim │\n│ 2. Não │\n│ 3. Sempre │\n╰──╯\n Esc to cancel"));
+        assert!(asks_for_reply(
+            "╭──╮\n│ ❯ 1. Sim │\n│ 2. Não │\n│ 3. Sempre │\n╰──╯\n Esc to cancel"
+        ));
         let answered = "❯ 1. Sim\n  2. Não\n✻ Pensando… 2s\n● Pronto.\n> \n";
         assert!(!asks_for_reply(answered), "pergunta já respondida");
         assert!(!asks_for_reply("❯ \n"));

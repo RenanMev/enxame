@@ -1,11 +1,15 @@
 //! Tela de agentes: comando, argumentos e uso só da assinatura.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, SharedString, Subscription,
+    Window,
+};
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     switch::Switch,
-    IconName,
 };
+
+use gpui_kit_assets::IconName as Lucide;
 
 use super::{theme::*, widgets::*, workspace::*};
 use crate::harness::{self, Harness};
@@ -92,8 +96,14 @@ impl Workspace {
     }
 
     fn remove_harness(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.tasks.iter().any(|t| t.harness == id) {
-            self.say("Há tarefas usando este agente. Remova-as antes.", false, cx);
+        let used = |flow: &crate::flow::model::Flow| flow.steps.iter().any(|s| s.harness == id);
+        if self.flows.iter().any(|f| used(&f.flow)) || self.runs.values().any(|r| used(&r.run.flow))
+        {
+            self.say("Há fluxos usando este agente. Troque-o neles antes.", false, cx);
+            return;
+        }
+        if self.tasks.iter().chain(&self.archive.list).any(|t| t.harness == id) {
+            self.say("Há terminais usando este agente. Remova-os antes.", false, cx);
             return;
         }
         self.harnesses.retain(|h| h.id != id);
@@ -102,10 +112,14 @@ impl Workspace {
     }
 
     pub fn render_harnesses(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.forms.iter().filter_map(|form| {
-            let h = self.harnesses.iter().find(|h| h.id == form.id)?;
-            Some(self.render_harness(form, h, cx))
-        }).collect::<Vec<_>>();
+        let rows = self
+            .forms
+            .iter()
+            .filter_map(|form| {
+                let h = self.harnesses.iter().find(|h| h.id == form.id)?;
+                Some(self.render_harness(form, h, cx))
+            })
+            .collect::<Vec<_>>();
         div()
             .id("agentes")
             .size_full()
@@ -125,8 +139,8 @@ impl Workspace {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .child("Agentes"),
                             )
                             .child(secondary(
@@ -165,7 +179,7 @@ impl Workspace {
         let (place, color): (SharedString, _) = match found {
             None => ("procurando…".into(), faint()),
             Some(Some(path)) => (path.to_string_lossy().into_owned().into(), faint()),
-            Some(None) if h.command.is_empty() => ("diga qual é o comando".into(), honey()),
+            Some(None) if h.command.is_empty() => ("diga qual é o comando".into(), text()),
             Some(None) => ("não instalado".into(), coral()),
         };
         let (id, id2) = (h.id.clone(), h.id.clone());
@@ -232,7 +246,7 @@ impl Workspace {
                             .when(form.name.is_some(), |d| {
                                 d.child(icon_button(
                                     key("apagar"),
-                                    IconName::Delete,
+                                    Lucide::Trash,
                                     "Remover agente",
                                     cx.listener(move |this, _, _, cx| {
                                         this.remove_harness(&id2, cx)

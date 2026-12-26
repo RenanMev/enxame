@@ -12,7 +12,7 @@ fn command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
-        .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+        .args(["-c", "core.quotepath=false", "-c", "color.ui=false", "-c", "color.diff=false"])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -31,28 +31,20 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub fn repo_root(path: &Path) -> Option<PathBuf> {
-    git(path, &["rev-parse", "--show-toplevel"]).ok().map(|s| PathBuf::from(s.trim_end()))
+    git(path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|s| PathBuf::from(s.trim_end_matches('\n')))
 }
 
 pub fn head_commit(path: &Path) -> Result<String> {
-    git(path, &["rev-parse", "--verify", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .map_err(|_| anyhow!("o repositório ainda não tem commits; faça o primeiro e tente de novo"))
+    git(path, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string()).map_err(|_| {
+        anyhow!("o repositório ainda não tem commits; faça o primeiro e tente de novo")
+    })
 }
 
 pub fn slug(title: &str) -> String {
     let mut out = String::new();
-    for c in title.to_lowercase().chars() {
-        let c = match c {
-            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            c => c,
-        };
+    for c in crate::text::fold(title).chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c);
         } else if !out.is_empty() && !out.ends_with('-') {
@@ -67,7 +59,11 @@ pub fn slug(title: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() { "tarefa".into() } else { out }
+    if out.is_empty() {
+        "tarefa".into()
+    } else {
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,9 +73,33 @@ pub struct Worktree {
     pub base_commit: String,
 }
 
-pub fn create_worktree(repo: &Path, parent: &Path, title: &str) -> Result<Worktree> {
-    let base_commit = head_commit(repo)?;
-    std::fs::create_dir_all(parent)?;
+/// Onde ficam as cópias de trabalho de um projeto.
+pub fn worktrees_of(project: &Path) -> PathBuf {
+    project.join(".enxame")
+}
+
+/// Cria a pasta do Enxame, que ignora a si mesma sem mexer no `.gitignore` do projeto.
+pub fn own_folder(dir: &Path) -> Result<PathBuf> {
+    let folder = worktrees_of(dir);
+    let ignore = folder.join(".gitignore");
+    // Um repositório pode trazer um link que levaria a escrita para fora dele.
+    for path in [&folder, &ignore] {
+        if path.is_symlink() {
+            bail!("{} é um link simbólico; apague-o para continuar", path.display());
+        }
+    }
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(ignore, "*\n")?;
+    Ok(folder)
+}
+
+pub fn create_worktree(repo: &Path, title: &str) -> Result<Worktree> {
+    create_worktree_at(repo, title, head_commit(repo)?)
+}
+
+/// Como `create_worktree`, mas partindo de um commit escolhido.
+pub fn create_worktree_at(repo: &Path, title: &str, base_commit: String) -> Result<Worktree> {
+    let parent = own_folder(repo)?;
     let base = slug(title);
     let taken = |name: &str| {
         parent.join(name).exists()
@@ -93,15 +113,31 @@ pub fn create_worktree(repo: &Path, parent: &Path, title: &str) -> Result<Worktr
     let path = parent.join(&name);
     let branch = format!("enxame/{name}");
     let path_str = path.to_str().context("caminho com caracteres inválidos")?;
-    git(repo, &["worktree", "add", "-b", &branch, "--", path_str, &base_commit])?;
+    if let Err(e) = git(repo, &["worktree", "add", "-b", &branch, "--", path_str, &base_commit]) {
+        // Um hook que falha deixa a pasta e a branch prontas para trás.
+        undo_worktree(repo, &path, &branch);
+        return Err(e);
+    }
     Ok(Worktree { path, branch, base_commit })
 }
 
-/// Remove a pasta do worktree. A branch, com os commits, sempre fica.
+/// Desfaz um worktree recém-criado, em que ninguém trabalhou.
+pub fn undo_worktree(repo: &Path, path: &Path, branch: &str) {
+    remove_worktree(repo, path, true).ok();
+    git(repo, &["branch", "-D", "--", branch]).ok();
+}
+
+/// A branch em que a pasta está; `None` com o HEAD solto.
+pub fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "-q", "--short", "HEAD"]).ok().map(|s| s.trim().to_string())
+}
+
+/// Remove a pasta do worktree. As branches sempre ficam.
 /// Sem `force`, o git recusa se houver algo não commitado.
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
-    if !path.exists() {
-        git(repo, &["worktree", "prune"])?;
+    if !path.try_exists()? {
+        // O projeto inteiro pode ter sido apagado; não há mais o que limpar.
+        git(repo, &["worktree", "prune"]).ok();
         return Ok(());
     }
     let path_str = path.to_str().context("caminho com caracteres inválidos")?;
@@ -114,10 +150,132 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Quantos arquivos seriam perdidos ao remover o worktree.
+/// O que some para sempre junto com a pasta de um worktree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Loss {
+    /// Arquivos não commitados.
+    pub files: usize,
+    /// Commits que nenhuma branch ou tag alcança.
+    pub commits: usize,
+    /// Arquivos e pastas que o git ignora, como `.env` e `node_modules/`.
+    pub ignored: Vec<String>,
+}
+
+impl Loss {
+    pub fn add(&mut self, other: Loss) {
+        self.files += other.files;
+        self.commits += other.commits;
+        self.ignored.extend(other.ignored);
+        self.ignored.sort();
+        self.ignored.dedup();
+    }
+
+    /// Trabalho perdido de verdade; o que é ignorado costuma ser refeito.
+    pub fn is_work(&self) -> bool {
+        self.files > 0 || self.commits > 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.is_work() && self.ignored.is_empty()
+    }
+}
+
+pub fn loss(path: &Path) -> Result<Loss> {
+    let trees = git(path, &["worktree", "list", "--porcelain", "-z"])?;
+    let inside = |p: &&str| Path::new(p) != path && Path::new(p).starts_with(path);
+    if let Some(tree) = trees.split('\0').filter_map(|l| l.strip_prefix("worktree ")).find(inside) {
+        bail!("há outro worktree dentro dele, em {tree}; remova esse primeiro");
+    }
+    let loose = ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"];
+    let status = git(path, &["status", "--porcelain", "-z", "--ignored", "--no-renames"])?;
+    let ignored = status
+        .split('\0')
+        .filter_map(|l| l.strip_prefix("!! "))
+        // Só os avisos dos fluxos.
+        .filter(|p| *p != ".enxame/")
+        .map(String::from)
+        .collect();
+    Ok(Loss {
+        files: uncommitted_count(path)?,
+        commits: git(path, &loose)?.trim().parse()?,
+        ignored,
+    })
+}
+
 pub fn uncommitted_count(path: &Path) -> Result<usize> {
     let out = git(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"])?;
     Ok(out.split('\0').filter(|s| !s.is_empty()).count())
+}
+
+/// Se os commits deste repositório têm autor definido. Sem isso, cada agente inventa um.
+pub fn has_identity(repo: &Path) -> bool {
+    let set = |key: &str, env: &str| {
+        std::env::var_os(env).is_some_and(|v| !v.is_empty())
+            || git(repo, &["config", key]).is_ok_and(|v| !v.trim().is_empty())
+    };
+    set("user.name", "GIT_AUTHOR_NAME") && set("user.email", "GIT_AUTHOR_EMAIL")
+}
+
+/// Vale só para este repositório.
+pub fn set_identity(repo: &Path, name: &str, email: &str) -> Result<()> {
+    git(repo, &["config", "--local", "user.name", name])?;
+    git(repo, &["config", "--local", "user.email", email])?;
+    Ok(())
+}
+
+/// Arquivos em conflito; vazio quando não há merge parado.
+pub fn conflicts(dir: &Path) -> Result<Vec<String>> {
+    let out = git(dir, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
+    Ok(out.split('\0').filter(|s| !s.is_empty()).map(String::from).collect())
+}
+
+fn merging(dir: &Path) -> bool {
+    git(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok()
+}
+
+/// Une a branch. Devolve os arquivos em conflito, com o merge aberto para alguém resolver.
+pub fn merge(dir: &Path, branch: &str, message: &str) -> Result<Vec<String>> {
+    // Um merge que já estava aberto é o que ficou no meio quando o app fechou.
+    if !merging(dir) {
+        let Err(error) = git(dir, &["merge", "--no-ff", "--no-edit", "-m", message, branch]) else {
+            return Ok(vec![]);
+        };
+        if !merging(dir) {
+            return Err(error);
+        }
+    }
+    if git(dir, &["merge-base", "--is-ancestor", "MERGE_HEAD", branch]).is_err() {
+        bail!("há outro merge aberto nesta pasta; termine ou cancele esse antes");
+    }
+    let files = conflicts(dir)?;
+    if files.is_empty() {
+        // Tudo resolvido, faltava só o commit.
+        git(dir, &["commit", "--no-edit"])?;
+    }
+    Ok(files)
+}
+
+/// O que ainda falta para o conflito com `branch` estar mesmo resolvido.
+pub fn merge_problem(dir: &Path, branch: &str) -> Result<Option<String>> {
+    let open = conflicts(dir)?;
+    if !open.is_empty() {
+        return Ok(Some(format!("Ainda há conflito em: {}.", open.join(", "))));
+    }
+    if merging(dir) {
+        return Ok(Some("O merge ainda está aberto. Termine com um commit.".into()));
+    }
+    if git(dir, &["merge-base", "--is-ancestor", branch, "HEAD"]).is_err() {
+        return Ok(Some(format!("Os commits de {branch} não estão nesta branch. Refaça o merge.")));
+    }
+    // `diff --check` sai com erro quando acha algo, então lê a saída de qualquer jeito.
+    let out = command(dir, &["diff", "--check", "HEAD^1", "HEAD"]).output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let marks: Vec<&str> = text
+        .lines()
+        .filter(|l| l.ends_with("leftover conflict marker"))
+        .filter_map(|l| l.split(':').next())
+        .collect();
+    Ok(marks.first().map(|f| format!("Sobraram marcas de conflito em {f}.")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,11 +342,19 @@ pub fn changes(dir: &Path, base: &str) -> Result<Vec<FileChange>> {
     Ok(files)
 }
 
+/// Só os trechos mudados desde `base`, sem contexto, para comparar tarefas.
+pub fn bare_diff(dir: &Path, base: &str, paths: &[String]) -> Result<String> {
+    let mut args = vec!["--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-ext-diff"];
+    args.extend(["--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base, "--"]);
+    args.extend(paths.iter().map(String::as_str));
+    git(dir, &args)
+}
+
 const MAX_COUNTED: u64 = 2 * 1024 * 1024;
 
 fn count_lines(path: &Path) -> (usize, bool) {
-    let regular = std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_file() && m.len() <= MAX_COUNTED);
+    let regular =
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_COUNTED);
     if !regular {
         return (0, true);
     }
@@ -227,7 +393,15 @@ pub fn file_diff(dir: &Path, base: &str, change: &FileChange) -> Result<Vec<Diff
     let args: Vec<&str> = if change.kind == ChangeKind::Untracked {
         vec!["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", &change.path]
     } else {
-        vec!["diff", "--no-ext-diff", "--no-renames", base, "--", &change.path]
+        vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            base,
+            "--",
+            &change.path,
+        ]
     };
     let out = command(&root, &args).output()?;
     // `--no-index` devolve 1 quando há diferença.
@@ -315,43 +489,106 @@ mod tests {
         assert_eq!(slug("Corrigir AÇÃO do botão!"), "corrigir-acao-do-botao");
         assert_eq!(slug("--"), "tarefa");
         assert_eq!(slug("../../etc"), "etc");
-        assert_eq!(slug("adicionar testes de integração ao módulo"), "adicionar-testes-de-integracao-ao");
+        assert_eq!(
+            slug("adicionar testes de integração ao módulo"),
+            "adicionar-testes-de-integracao-ao"
+        );
         assert_eq!(slug(&"a".repeat(90)).len(), 36);
     }
 
     #[test]
     fn worktree_lifecycle_keeps_commits_and_protects_work() {
         let dir = repo();
-        let (p, trees) = (dir.path().join("repo"), dir.path().join("trees"));
-        assert!(create_worktree(&p, &trees, "x").unwrap_err().to_string().contains("commits"));
+        let p = dir.path().join("repo");
+        assert!(create_worktree(&p, "x").unwrap_err().to_string().contains("commits"));
         commit(&p, "a.txt", "um\ndois\n");
 
-        let w = create_worktree(&p, &trees, "Tarefa").unwrap();
-        let w2 = create_worktree(&p, &trees, "Tarefa").unwrap();
+        let w = create_worktree(&p, "Tarefa").unwrap();
+        let w2 = create_worktree(&p, "Tarefa").unwrap();
         assert_eq!((w.branch.as_str(), w2.branch.as_str()), ("enxame/tarefa", "enxame/tarefa-2"));
+        assert_eq!(w.path, p.join(".enxame/tarefa"));
+        assert_eq!(uncommitted_count(&p).unwrap(), 0, "as cópias não sujam o projeto");
 
         commit(&w.path, "b.txt", "novo\n");
         std::fs::write(w.path.join("a.txt"), "um\nDOIS\n").unwrap();
         std::fs::write(w.path.join("ção nova.txt"), "x\ny").unwrap();
 
         let c = changes(&w.path, &w.base_commit).unwrap();
-        let got: Vec<_> =
-            c.iter().map(|f| (f.path.as_str(), f.kind, f.added, f.removed)).collect();
-        assert_eq!(got, vec![
-            ("a.txt", ChangeKind::Modified, 1, 1),
-            ("b.txt", ChangeKind::Added, 1, 0),
-            ("ção nova.txt", ChangeKind::Untracked, 2, 0),
-        ]);
+        let got: Vec<_> = c.iter().map(|f| (f.path.as_str(), f.kind, f.added, f.removed)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a.txt", ChangeKind::Modified, 1, 1),
+                ("b.txt", ChangeKind::Added, 1, 0),
+                ("ção nova.txt", ChangeKind::Untracked, 2, 0),
+            ]
+        );
         let d = file_diff(&w.path, &w.base_commit, &c[2]).unwrap();
         assert!(d.iter().any(|l| l.kind == LineKind::Added && l.text == "x"));
 
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "um\ndois\n");
         assert_eq!(uncommitted_count(&w.path).unwrap(), 2);
+
+        std::fs::write(w2.path.join(".gitignore"), ".env\n.gitignore\n").unwrap();
+        std::fs::write(w2.path.join(".env"), "x").unwrap();
+        git(&w2.path, &["checkout", "-q", "--detach"]).unwrap();
+        git(&w2.path, &["commit", "-q", "--allow-empty", "-m", "solto"]).unwrap();
+        let lost = loss(&w2.path).unwrap();
+        assert_eq!((lost.files, lost.commits), (0, 1));
+        assert_eq!(lost.ignored, [".env", ".gitignore"]);
+        assert!(loss(&p).unwrap_err().to_string().contains("outro worktree"));
         assert!(remove_worktree(&p, &w.path, false).is_err(), "não pode perder trabalho");
         assert!(w.path.exists());
         remove_worktree(&p, &w.path, true).unwrap();
         assert!(!w.path.exists());
         git(&p, &["cat-file", "-e", "enxame/tarefa:b.txt"]).unwrap();
+    }
+
+    #[test]
+    fn merging_lanes_stops_on_conflict_until_it_is_really_solved() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "a.txt", "um\n");
+        let root = create_worktree(&p, "frete").unwrap();
+        let lane = |n: u32| {
+            let at = head_commit(&root.path).unwrap();
+            create_worktree_at(&p, &format!("frete caminho {n}"), at).unwrap()
+        };
+        let (one, two, three) = (lane(1), lane(2), lane(3));
+        assert_eq!(one.branch, "enxame/frete-caminho-1");
+        commit(&one.path, "a.txt", "primeiro\n");
+        commit(&two.path, "b.txt", "outro arquivo\n");
+        commit(&three.path, "a.txt", "terceiro\n");
+
+        assert!(merge(&root.path, &one.branch, "junta 1").unwrap().is_empty());
+        assert!(merge(&root.path, &two.branch, "junta 2").unwrap().is_empty());
+        assert_eq!(merge(&root.path, &three.branch, "junta 3").unwrap(), ["a.txt"]);
+        assert_eq!(
+            merge(&root.path, &three.branch, "junta 3").unwrap(),
+            ["a.txt"],
+            "continua aberto"
+        );
+        let problem = || merge_problem(&root.path, &three.branch).unwrap();
+        assert!(problem().unwrap().contains("a.txt"));
+
+        // Commit com as marcas dentro não engana.
+        git(&root.path, &["add", "-A"]).unwrap();
+        assert!(problem().unwrap().contains("commit"));
+        git(&root.path, &["commit", "-qm", "ops"]).unwrap();
+        assert!(problem().unwrap().contains("marcas"));
+        commit(&root.path, "a.txt", "primeiro e terceiro\n");
+        git(&root.path, &["reset", "-q", "--soft", "HEAD~1"]).unwrap();
+        git(&root.path, &["commit", "-q", "--amend", "-m", "certo"]).unwrap();
+        assert_eq!(problem(), None);
+        assert!(root.path.join("b.txt").exists());
+
+        // Desistir do merge também não conta como resolvido.
+        let four = lane(4);
+        commit(&four.path, "a.txt", "quarto\n");
+        commit(&root.path, "a.txt", "raiz\n");
+        assert!(!merge(&root.path, &four.branch, "junta 4").unwrap().is_empty());
+        git(&root.path, &["merge", "--abort"]).unwrap();
+        assert!(merge_problem(&root.path, &four.branch).unwrap().unwrap().contains("Refaça"));
     }
 
     #[test]

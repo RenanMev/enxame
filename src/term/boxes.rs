@@ -55,8 +55,9 @@ fn block(c: char) -> Option<Vec<[f32; 4]>> {
         '▕' => vec![[7., 0., 1., 8.]],
         '▖'..='▟' => {
             // Bits: superior esquerdo, superior direito, inferior esquerdo, inferior direito.
-            let mask = [0b0010, 0b0001, 0b1000, 0b1011, 0b1001, 0b1110, 0b1101, 0b0100, 0b0110, 0b0111]
-                [(n - 0x2596) as usize];
+            let mask =
+                [0b0010, 0b0001, 0b1000, 0b1011, 0b1001, 0b1110, 0b1101, 0b0100, 0b0110, 0b0111]
+                    [(n - 0x2596) as usize];
             [(8, 0., 0.), (4, 4., 0.), (2, 0., 4.), (1, 4., 4.)]
                 .into_iter()
                 .filter(|(bit, ..)| mask & bit != 0)
@@ -151,7 +152,8 @@ mod tests {
 
     #[test]
     fn covers_what_agents_draw() {
-        for c in "─│╭╮╰╯├┤┼━┃▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟▁▏".chars() {
+        for c in "─│╭╮╰╯├┤┼━┃▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟▁▏".chars()
+        {
             assert!(is_drawn(c), "{c}");
         }
         assert!(!is_drawn('a') && !is_drawn('╱'));

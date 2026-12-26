@@ -11,18 +11,22 @@ use alacritty_terminal::{
 use anyhow::Result;
 use gpui::{
     actions, div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hitbox, KeyBinding, KeyDownEvent,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point,
-    ScrollDelta, ScrollEvent, Task, UTF16Selection, Window,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hitbox, KeyBinding,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction,
+    Pixels, Point, ScrollDelta, ScrollEvent, Task, UTF16Selection, Window,
 };
+use gpui_component::Icon;
+use gpui_kit_assets::IconName as Lucide;
 use parking_lot::FairMutex;
 
 use super::{
     element::{Metrics, TerminalElement},
     keys, palette,
     session::{Dims, Launch, Proxy, Session, SessionEvent},
-    status::{Status, Tracker},
+    status::{asks_for_reply, Status, Tracker},
 };
+
+use crate::ui::theme;
 
 actions!(terminal, [Copy, Paste, ScrollPageUp, ScrollPageDown, ZoomIn, ZoomOut, ZoomReset]);
 
@@ -47,11 +51,22 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction {}, ctx),
         KeyBinding::new("ctrl-c", NoAction {}, ctx),
     ]);
+    super::search::bind_keys(cx);
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TerminalEvent {
     StatusChanged(Status),
+}
+
+/// O que aconteceu com um texto que o app quis enviar no lugar da pessoa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Sent,
+    /// Há uma pergunta na tela: um Enter poderia aprovar algo por ela.
+    Asking,
+    /// A pessoa escreveu algo e não enviou; colar juntaria os dois textos.
+    Draft,
 }
 
 type Started = (Session, async_channel::Receiver<SessionEvent>);
@@ -60,17 +75,20 @@ pub struct TerminalView {
     pub focus: FocusHandle,
     pub font_size: f32,
     pub marked: Option<String>,
-    pub title: Option<String>,
     session: Session,
     metrics: Metrics,
     tracker: Tracker,
     ticker: Option<Task<()>>,
+    last_output: Instant,
+    /// Caracteres digitados e não enviados; `UNKNOWN` quando não dá para contar.
+    draft: usize,
     selecting: bool,
     /// Botão que o programa do terminal está acompanhando.
     reporting: Option<MouseButton>,
     last_cell: Option<(usize, usize)>,
     scroll_rest: f32,
     _events: Task<()>,
+    pub(super) search: Option<Box<super::search::SearchBar>>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -99,16 +117,18 @@ impl TerminalView {
             focus: cx.focus_handle(),
             font_size: FONT_SIZE,
             marked: None,
-            title: None,
             session,
             metrics: Metrics::default(),
             tracker: Tracker::default(),
             ticker: None,
+            last_output: Instant::now(),
+            draft: 0,
             selecting: false,
             reporting: None,
             last_cell: None,
             scroll_rest: 0.,
             _events: task,
+            search: None,
         }
     }
 
@@ -116,8 +136,51 @@ impl TerminalView {
         self.tracker.status
     }
 
-    pub fn term(&self) -> Option<Arc<FairMutex<Term<Proxy>>>> {
-        Some(self.session.term.clone())
+    pub fn term(&self) -> Arc<FairMutex<Term<Proxy>>> {
+        self.session.term.clone()
+    }
+
+    pub fn close(&mut self) {
+        self.session.close();
+    }
+
+    /// Há uma pergunta aberta. Olha a tela porque abrir a aba ou mexer nas setas já
+    /// tira o estado de pergunta, com o menu ainda esperando.
+    pub fn asking(&self) -> bool {
+        self.tracker.status == Status::NeedsReply || asks_for_reply(&self.session.screen_text())
+    }
+
+    /// Há quanto tempo o programa não escreve nada.
+    pub fn quiet_for(&self) -> std::time::Duration {
+        self.last_output.elapsed()
+    }
+
+    pub fn text(&self, above: usize) -> String {
+        self.session.text(above)
+    }
+
+    /// Cola e envia em nome do app. Nunca por cima de uma pergunta; por cima de um
+    /// rascunho, só com `force`.
+    pub fn deliver(&mut self, text: &str, force: bool, cx: &mut Context<Self>) -> Delivery {
+        if self.asking() {
+            return Delivery::Asking;
+        }
+        if self.draft > 0 && !force {
+            return Delivery::Draft;
+        }
+        // Sem colagem marcada, cada quebra de linha enviaria um pedaço do texto.
+        let text = if self.session.mode().contains(TermMode::BRACKETED_PASTE) {
+            text.to_string()
+        } else {
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        self.session.term.lock().scroll_display(Scroll::Bottom);
+        self.session.paste(&text);
+        self.session.write(vec![b'\r']);
+        self.draft = 0;
+        self.with_status(cx, |t| t.input(Instant::now()));
+        cx.notify();
+        Delivery::Sent
     }
 
     /// A pessoa está olhando para este terminal: "terminou" já foi visto.
@@ -138,15 +201,13 @@ impl TerminalView {
         match event {
             SessionEvent::Output => {
                 self.session.dirty.store(false, Ordering::Release);
+                self.last_output = Instant::now();
                 self.with_status(cx, |t| t.output(Instant::now()));
                 if self.ticker.is_none() {
                     self.start_ticker(cx);
                 }
+                self.update_search(cx);
             }
-            SessionEvent::Title(title) => {
-                self.title = title.map(|t| t.chars().take(80).collect());
-            }
-            SessionEvent::Bell => {}
             SessionEvent::CopyToClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
@@ -184,11 +245,39 @@ impl TerminalView {
     pub fn layout(&mut self, metrics: Metrics, dims: Dims) {
         self.metrics = metrics;
         if self.session.resize(dims, metrics.cell_width.into(), metrics.line_height.into()) {
-            self.tracker.input(Instant::now());
+            self.tracker.resized(Instant::now());
         }
     }
 
+    /// Resposta a uma pergunta escolhida fora do terminal. Quem chama já releu a tela.
+    pub fn answer(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.session.term.lock().scroll_display(Scroll::Bottom);
+        self.session.write(bytes);
+        self.with_status(cx, |t| t.answered(Instant::now()));
+        if self.ticker.is_none() {
+            self.start_ticker(cx);
+        }
+        cx.notify();
+    }
+
+    /// Uma seta, sem mexer no estado, na forma que o modo atual espera.
+    pub fn arrow(&mut self, down: bool) {
+        let app = self.session.mode().contains(TermMode::APP_CURSOR);
+        let key: &[u8] = match (down, app) {
+            (true, false) => b"\x1b[B",
+            (false, false) => b"\x1b[A",
+            (true, true) => b"\x1bOB",
+            (false, true) => b"\x1bOA",
+        };
+        self.session.write(key.to_vec());
+    }
+
+    pub fn has_draft(&self) -> bool {
+        self.draft > 0
+    }
+
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.draft = leaves_draft(self.draft, &bytes, || self.asking());
         {
             let mut term = self.session.term.lock();
             term.selection = None;
@@ -212,6 +301,7 @@ impl TerminalView {
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.session.term.lock().scroll_display(Scroll::Bottom);
         self.session.paste(text);
+        self.draft = UNKNOWN;
         self.with_status(cx, |t| t.input(Instant::now()));
         cx.notify();
     }
@@ -268,9 +358,7 @@ impl TerminalView {
             self.session.write(format!("\x1b[<{code};{};{}{end}", col + 1, row + 1));
         } else if col < 223 && row < 223 {
             let code = if pressed { code } else { 3 + (code & !3) };
-            self.session.write(vec![
-                0x1b, b'[', b'M', 32 + code, 33 + col as u8, 33 + row as u8,
-            ]);
+            self.session.write(vec![0x1b, b'[', b'M', 32 + code, 33 + col as u8, 33 + row as u8]);
         }
     }
 
@@ -315,7 +403,6 @@ impl TerminalView {
                 cx.notify();
             }
             MouseButton::Middle => {
-                #[cfg(target_os = "linux")]
                 if let Some(text) = cx.read_from_primary().and_then(|i| i.text()) {
                     self.paste_text(&text, cx);
                 }
@@ -332,8 +419,8 @@ impl TerminalView {
                 return;
             }
             // Arrastar para além da borda rola o histórico.
-            let bottom = self.metrics.origin.y
-                + self.metrics.line_height * self.session.dims.rows as f32;
+            let bottom =
+                self.metrics.origin.y + self.metrics.line_height * self.session.dims.rows as f32;
             if e.position.y < self.metrics.origin.y {
                 self.session.term.lock().scroll_display(Scroll::Delta(1));
             } else if e.position.y > bottom {
@@ -370,7 +457,6 @@ impl TerminalView {
             let mut term = self.session.term.lock();
             match term.selection_to_string().filter(|t| !t.is_empty()) {
                 Some(_text) => {
-                    #[cfg(target_os = "linux")]
                     cx.write_to_primary(ClipboardItem::new_string(_text));
                 }
                 None => term.selection = None,
@@ -455,6 +541,11 @@ impl TerminalView {
     }
 }
 
+/// Caminho pronto para colar num shell, com um espaço no fim para separar o próximo.
+fn quoted(path: &str) -> String {
+    crate::text::shell_quote(path) + " "
+}
+
 fn find_url(line: &str, col: usize) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
     let stop = |c: char| c.is_whitespace() || c == '\0' || "\"'<>`│".contains(c);
@@ -470,8 +561,13 @@ fn find_url(line: &str, col: usize) -> Option<String> {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // A barra de busca é irmã do terminal, não filha: as teclas dela não chegam ao programa.
+        let search = self.search_bar(cx);
+        // Lendo o histórico: a saída nova está abaixo da tela.
+        let above = self.session.term.lock().grid().display_offset() > 0;
+        let terminal = div()
             .id("terminal")
+            .relative()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .size_full()
@@ -479,13 +575,50 @@ impl Render for TerminalView {
             .bg(gpui::rgb(palette::BACKGROUND))
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::buscar))
             .on_action(cx.listener(Self::paste_action))
             .on_action(cx.listener(|t, _: &ScrollPageUp, _, cx| t.scroll(Scroll::PageUp, cx)))
             .on_action(cx.listener(|t, _: &ScrollPageDown, _, cx| t.scroll(Scroll::PageDown, cx)))
             .on_action(cx.listener(|t, _: &ZoomIn, _, cx| t.zoom(t.font_size + 1., cx)))
             .on_action(cx.listener(|t, _: &ZoomOut, _, cx| t.zoom(t.font_size - 1., cx)))
             .on_action(cx.listener(|t, _: &ZoomReset, _, cx| t.zoom(FONT_SIZE, cx)))
+            // Um arquivo solto aqui entra como caminho, pronto para o agente ler.
+            .on_drop(cx.listener(|t, files: &ExternalPaths, window, cx| {
+                let text: String =
+                    files.paths().iter().map(|p| quoted(&p.to_string_lossy())).collect();
+                window.focus(&t.focus, cx);
+                t.paste_text(&text, cx);
+            }))
             .child(TerminalElement { view: cx.entity() })
+            .when(above, |d| {
+                d.child(
+                    div()
+                        .id("voltar-ao-fim")
+                        .absolute()
+                        .bottom(px(14.))
+                        .right(px(18.))
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::raised())
+                        .shadow_md()
+                        .occlude()
+                        .cursor_pointer()
+                        .font_family(theme::UI_FONT)
+                        .text_size(px(12.5))
+                        .text_color(theme::muted())
+                        .hover(|s| s.bg(theme::selected()).text_color(theme::text()))
+                        .child(Icon::new(Lucide::ArrowDown).size(px(13.)))
+                        .child("Voltar ao fim")
+                        .on_click(cx.listener(|t, _, _, cx| t.scroll(Scroll::Bottom, cx))),
+                )
+            });
+        div().relative().size_full().child(terminal).children(search)
     }
 }
 
@@ -575,9 +708,33 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+const UNKNOWN: usize = usize::MAX;
+
+/// Quanto texto sobra por enviar depois destas teclas. A resposta a um menu não conta.
+fn leaves_draft(before: usize, bytes: &[u8], asking: impl Fn() -> bool) -> usize {
+    match bytes {
+        // Enter, Ctrl C e Ctrl U esvaziam a linha.
+        b"\r" | [0x03] | [0x15] => 0,
+        [0x7f] if before != UNKNOWN => before.saturating_sub(1),
+        // A seta para cima traz um pedido do histórico.
+        b"\x1b[A" | b"\x1bOA" if !asking() => UNKNOWN,
+        [first, ..] if *first >= 0x20 && *first != 0x7f && (before > 0 || !asking()) => {
+            before.saturating_add(String::from_utf8_lossy(bytes).chars().count())
+        }
+        _ => before,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::find_url;
+    use super::*;
+
+    #[test]
+    fn dropped_paths() {
+        assert_eq!(quoted("/tmp/ação.rs"), "/tmp/ação.rs ");
+        assert_eq!(quoted("/tmp/a b"), "'/tmp/a b' ");
+        assert_eq!(quoted("/tmp/$(x)'s"), r"'/tmp/$(x)'\''s' ");
+    }
 
     #[test]
     fn urls() {
@@ -585,5 +742,19 @@ mod tests {
         assert_eq!(find_url(line, 10).as_deref(), Some("https://a.dev/x?y=1"));
         assert_eq!(find_url(line, 1), None);
         assert_eq!(find_url(line, 4), None);
+    }
+
+    #[test]
+    fn drafts() {
+        let idle = || false;
+        assert_eq!(leaves_draft(0, "ã".as_bytes(), idle), 1);
+        assert_eq!(leaves_draft(1, b"\x7f", idle), 0, "apagou tudo");
+        assert_eq!(leaves_draft(2, b"\x1b[D", idle), 2, "mover o cursor não envia");
+        assert_eq!(leaves_draft(0, b"\x1b[D", idle), 0);
+        assert_eq!(leaves_draft(2, b"\r", idle), 0);
+        assert_eq!(leaves_draft(0, b"1", || true), 0, "resposta a um menu");
+        assert_eq!(leaves_draft(0, b"\x1b[A", idle), UNKNOWN, "pedido do histórico");
+        assert_eq!(leaves_draft(0, b"\x1b[A", || true), 0);
+        assert_eq!(leaves_draft(UNKNOWN, b"\x7f", idle), UNKNOWN);
     }
 }

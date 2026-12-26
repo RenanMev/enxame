@@ -1,0 +1,271 @@
+//! O trabalho demorado dos fluxos: worktrees, junção e conferência. Bloqueia; chame
+//! fora da thread da interface.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use anyhow::{bail, Context as _, Result};
+
+use super::{
+    engine::{Event, Place, Run},
+    model::{lane_label, Kind, Lane, StepId},
+};
+use crate::{git, harness, process};
+
+/// Instalar dependências pode demorar; travar para sempre, não.
+const SETUP: Duration = Duration::from_secs(1800);
+
+/// O que é preciso saber do projeto para criar cópias dele.
+#[derive(Clone, Debug)]
+pub struct Site {
+    pub repo: PathBuf,
+    pub setup: String,
+}
+
+impl Site {
+    /// Cria a cópia do tronco e a prepara. Se o preparo falhar, não deixa nada para trás.
+    pub fn root(&self, title: &str) -> Result<Place> {
+        self.place(title, git::head_commit(&self.repo)?)
+    }
+
+    fn place(&self, title: &str, commit: String) -> Result<Place> {
+        let tree = git::create_worktree_at(&self.repo, title, commit)?;
+        if let Err(e) = self.prepare(&tree.path) {
+            git::undo_worktree(&self.repo, &tree.path, &tree.branch);
+            return Err(e);
+        }
+        Ok(Place { dir: tree.path, branch: tree.branch, base: tree.base_commit })
+    }
+
+    fn prepare(&self, dir: &Path) -> Result<()> {
+        if self.setup.trim().is_empty() {
+            return Ok(());
+        }
+        let mut cmd = Command::new(harness::shell());
+        cmd.args(["-c", &self.setup])
+            .current_dir(dir)
+            .env("PATH", harness::login_path())
+            .env("PROJETO", &self.repo);
+        let out = process::run(cmd, SETUP).context("o preparo da cópia não terminou")?;
+        if !out.ok {
+            bail!("o preparo da cópia falhou: {}", tail(&out.all(), 6));
+        }
+        Ok(())
+    }
+
+    /// Um worktree por caminho. Se um falhar, os já criados são desfeitos.
+    pub fn split(&self, from: &Place, lanes: &[(Lane, StepId)]) -> Result<BTreeMap<Lane, Place>> {
+        let commit = git::head_commit(&from.dir)?;
+        let title = from.branch.trim_start_matches("enxame/");
+        let mut made: BTreeMap<Lane, Place> = BTreeMap::new();
+        for (lane, _) in lanes {
+            let number = lane.rsplit('.').next().unwrap_or("1");
+            match self.place(&format!("{title} caminho {number}"), commit.clone()) {
+                Ok(place) => made.insert(lane.clone(), place),
+                Err(e) => {
+                    self.undo(made.values());
+                    return Err(e);
+                }
+            };
+        }
+        Ok(made)
+    }
+
+    /// Desfaz caminhos em que nenhum agente chegou a trabalhar.
+    pub fn undo<'a>(&self, places: impl IntoIterator<Item = &'a Place>) {
+        for place in places {
+            git::undo_worktree(&self.repo, &place.dir, &place.branch);
+        }
+    }
+
+    /// Apaga as pastas; as branches ficam. Uma pasta com trabalho sem commit também fica.
+    pub fn discard(&self, places: &[Place]) -> Vec<PathBuf> {
+        places
+            .iter()
+            .filter(|p| git::remove_worktree(&self.repo, &p.dir, false).is_err())
+            .map(|p| p.dir.clone())
+            .collect()
+    }
+}
+
+/// Une os caminhos em ordem, a partir de `skip`, até o fim ou o primeiro conflito.
+pub fn merge(step: StepId, into: &Place, lanes: &[(Lane, Option<Place>)], skip: usize) -> Event {
+    let places = lanes.iter().skip(skip).filter_map(|(_, p)| p.as_ref()).filter(|p| p.dir.exists());
+    if let Some(why) = std::iter::once(into).chain(places).find_map(off_branch) {
+        return Event::Failed { step, why };
+    }
+    for (i, (lane, place)) in lanes.iter().enumerate().skip(skip) {
+        // Um caminho sem etapas não tem nada a unir.
+        let Some(place) = place else { continue };
+        let message = format!("Junta o {} ({})", lane_label(lane), place.branch);
+        match git::merge(&into.dir, &place.branch, &message) {
+            Ok(files) if files.is_empty() => {}
+            Ok(files) => return Event::Conflict { step, merged: i, files },
+            Err(e) => return Event::Failed { step, why: format!("Não consegui juntar: {e:#}") },
+        }
+    }
+    Event::Merged { step }
+}
+
+/// O fluxo junta a branch do caminho: commits feitos em outra ficariam de fora.
+fn off_branch(place: &Place) -> Option<String> {
+    let now = git::current_branch(&place.dir);
+    if now.as_ref() == Some(&place.branch) {
+        return None;
+    }
+    Some(format!(
+        "A pasta {} está em {}, e o fluxo espera a branch {}. Leve os commits para ela e volte.",
+        place.dir.display(),
+        now.map_or("HEAD solto".into(), |b| format!("outra branch ({b})")),
+        place.branch
+    ))
+}
+
+/// O que impede aceitar o aviso de um agente.
+pub fn problem(run: &Run, step: StepId) -> Result<Option<String>> {
+    let (Some(def), Some(place)) = (run.flow.step(step), run.place(step)) else { return Ok(None) };
+    if let Some(why) = off_branch(place) {
+        return Ok(Some(format!("Seu aviso não foi aceito. {why} Depois avise de novo.")));
+    }
+    let state = run.steps.get(&step);
+    if let Some(s) = state.filter(|s| def.kind == Kind::Join && s.resolving) {
+        let branch = s.arrived.keys().nth(s.merged).and_then(|l| run.places.get(l));
+        if let Some(branch) = branch {
+            if let Some(problem) = git::merge_problem(&place.dir, &branch.branch)? {
+                return Ok(Some(problem));
+            }
+        }
+    }
+    let lost = git::uncommitted_count(&place.dir)?;
+    if lost == 0 {
+        return Ok(None);
+    }
+    let files = if lost == 1 { "1 arquivo".into() } else { format!("{lost} arquivos") };
+    Ok(Some(if def.writes || def.kind == Kind::Join {
+        format!(
+            "Seu aviso não foi aceito: há {files} sem commit no worktree. Faça commit do que faz \
+             parte da tarefa, descarte o resto e avise de novo."
+        )
+    } else {
+        format!(
+            "Seu aviso não foi aceito: há {files} com mudanças sem commit, e esta etapa não deve \
+             mudar o projeto. Desfaça o que você mudou e avise de novo."
+        )
+    }))
+}
+
+/// As últimas linhas com algum texto.
+pub fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::{
+        model::{examples, Exit},
+        notice::{self, Notice, Outcome},
+    };
+
+    fn sh(dir: &Path, text: &str) {
+        let ok = Command::new("sh").args(["-ec", text]).current_dir(dir).status().unwrap();
+        assert!(ok.success(), "{text}");
+    }
+
+    fn site(setup: &str) -> (tempfile::TempDir, Site) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q -b main; git config user.name t; git config user.email t@example.com;
+                   git config commit.gpgsign false; echo .env > .gitignore; echo um > a; git add -A;
+                   git commit -qm i; echo segredo > .env",
+        );
+        let site = Site { repo, setup: setup.into() };
+        (dir, site)
+    }
+
+    #[test]
+    fn each_copy_is_prepared_or_undone() {
+        let (_dir, mut site) = site("cp \"$PROJETO/.env\" .");
+        let root = site.root("frete").unwrap();
+        assert!(root.dir.join(".env").exists());
+        site.setup = "echo sem rede; exit 3".into();
+        let error = format!("{:#}", site.root("outro").unwrap_err());
+        assert!(error.contains("sem rede"), "{error}");
+        assert!(!site.repo.join(".enxame/outro").exists());
+        sh(&site.repo, "! git rev-parse -q --verify enxame/outro");
+    }
+
+    /// Do pedido ao fim com git de verdade; no lugar dos agentes, comandos de shell.
+    #[test]
+    fn two_lanes_conflict_and_still_end_together() {
+        let (_dir, site) = site("");
+        let root = site.root("frete").unwrap();
+        let mut run = Run::new(examples().remove(2), "x".into(), root.clone());
+        run.start();
+        let lanes: Vec<_> = [2, 3].map(|s| (run.lane_of(s), s)).to_vec();
+        let places = site.split(&root, &lanes).unwrap();
+        assert_eq!(places[&lanes[1].0].branch, "enxame/frete-caminho-2");
+        run.on(Event::Lanes { steps: vec![2, 3], places });
+
+        let ok = Notice { outcome: Outcome::Ok, summary: "fiz".into() };
+        let tell = |run: &mut Run, step: StepId| {
+            let round = run.steps[&step].round;
+            let problem = problem(run, step).unwrap();
+            run.on(Event::Notice { step, round, notice: ok.clone(), problem })
+        };
+        for (step, word) in [(2, "api"), (3, "tela")] {
+            let dir = run.place(step).unwrap().dir.clone();
+            notice::prepare(&dir, step, 1).unwrap();
+            sh(&dir, &format!("echo {word} > a"));
+            assert!(problem(&run, step).unwrap().unwrap().contains("1 arquivo sem commit"));
+            sh(&dir, &format!("git add -A; git commit -qm {word}"));
+            assert_eq!(problem(&run, step).unwrap(), None, "o comando de aviso não conta");
+            sh(&dir, "git switch -q -c desvio-$$");
+            assert!(problem(&run, step).unwrap().unwrap().contains("outra branch"));
+            sh(&dir, "git switch -q -");
+            tell(&mut run, step);
+        }
+
+        let places = run.places.clone();
+        let all: Vec<_> = lanes.iter().map(|(l, _)| (l.clone(), places.get(l).cloned())).collect();
+        let event = merge(4, &root, &all, 0);
+        assert_eq!(event, Event::Conflict { step: 4, merged: 1, files: vec!["a".into()] });
+        run.on(event);
+        assert!(problem(&run, 4).unwrap().unwrap().contains("conflito em: a"));
+        sh(&root.dir, "echo api e tela > a; git add -A; git commit -qm uniu");
+        tell(&mut run, 4);
+        let end = merge(4, &root, &all, 2);
+        assert_eq!(end, Event::Merged { step: 4 });
+        run.on(end);
+
+        let gone: Vec<Place> = all.into_iter().filter_map(|(_, p)| p).collect();
+        assert!(site.discard(&gone).is_empty());
+        assert!(!gone[0].dir.exists() && root.dir.exists());
+        sh(&site.repo, "git rev-parse -q --verify enxame/frete-caminho-1 >/dev/null");
+        assert_eq!(std::fs::read_to_string(root.dir.join("a")).unwrap(), "api e tela\n");
+        assert_eq!(run.flow.step(4).unwrap().targets(Exit::Next), [5]);
+    }
+
+    #[test]
+    fn work_without_commit_is_never_thrown_away() {
+        let (_dir, site) = site("");
+        let root = site.root("frete").unwrap();
+        std::fs::write(root.dir.join("novo"), "x").unwrap();
+        assert_eq!(site.discard(&[root.clone()]), [root.dir.clone()]);
+        assert!(root.dir.join("novo").exists());
+    }
+
+    #[test]
+    fn tails() {
+        assert_eq!(tail("a\n\nb  \nc\n\n", 2), "b\nc");
+        assert_eq!(tail("", 2), "");
+    }
+}

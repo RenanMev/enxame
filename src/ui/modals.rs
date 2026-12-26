@@ -1,24 +1,48 @@
-//! Janelas sobrepostas: nova tarefa, abrir projeto e confirmações.
+//! Janelas sobrepostas: novo terminal, abrir projeto e confirmações.
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, MouseButton, PathPromptOptions,
-    SharedString, Subscription, Window,
+    div, prelude::*, px, AnimationExt as _, AnyElement, ClickEvent, Context, Entity, FontWeight,
+    KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Subscription, Window,
 };
 use gpui_component::{
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState},
     switch::Switch,
+    FocusTrapElement as _, Icon, IconName,
 };
+use gpui_kit_assets::IconName as Lucide;
 
-use super::{palette::Palette, theme::*, widgets::*, workspace::*};
-use crate::{git, harness};
+use super::{
+    commands::Panel,
+    compare::{compare_note, Extra},
+    motion,
+    palette::Palette,
+    prompts::PromptList,
+    theme::*,
+    widgets::*,
+    workspace::*,
+};
+use crate::{flow::model::Kind, git, harness};
 
 pub enum Modal {
     NewTask(NewTaskForm),
     AddProject(ProjectForm),
-    /// `lost` é `None` enquanto conta os arquivos não commitados.
-    RemoveTask { id: i64, lost: Option<usize>, busy: bool },
-    ConfirmQuit { working: usize },
+    /// `lost` é `None` enquanto confere o que se perderia.
+    RemoveTask {
+        id: i64,
+        lost: Option<git::Loss>,
+        busy: bool,
+    },
+    /// `back` é a janela que estava aberta; volta se a pessoa desistir de sair.
+    ConfirmQuit {
+        working: usize,
+        back: Option<Box<Modal>>,
+    },
+    RemoveFlow(i64),
     Palette(Palette),
+    /// Pedidos salvos, para enviar a um agente aberto.
+    Prompts(PromptList),
+    Comandos(Panel),
+    ConfirmArchive(i64),
 }
 
 pub struct NewTaskForm {
@@ -26,11 +50,26 @@ pub struct NewTaskForm {
     pub name: Entity<InputState>,
     pub project: i64,
     pub harness: String,
+    /// Em vez de um agente só, um fluxo inteiro.
+    pub flow: Option<i64>,
+    /// Comando que prepara cada cópia do projeto; só os fluxos usam.
+    pub setup: Entity<InputState>,
+    /// Pedidos só quando o git ainda não sabe quem assina os commits.
+    pub author_name: Entity<InputState>,
+    pub author_email: Entity<InputState>,
+    pub needs_author: bool,
+    /// Vazio: o padrão do agente. Os botões só preenchem este campo.
+    pub model: Entity<InputState>,
+    pub models: Vec<String>,
     pub worktree: bool,
     /// Sem repositório com commits não há de onde tirar um worktree.
     pub can_isolate: bool,
+    /// Ainda consultando o git do projeto: `can_isolate` pode ser do anterior.
+    pub checking: bool,
     pub busy: bool,
     pub error: Option<SharedString>,
+    pub extra: Extra,
+    _subs: [Subscription; 2],
 }
 
 pub struct ProjectForm {
@@ -47,7 +86,13 @@ impl Workspace {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.take().is_some() {
+        if self.back_out(window, cx) {
+            return;
+        }
+        let closed = self.modal.take();
+        if let Some(Modal::ConfirmQuit { back: Some(back), .. }) = closed {
+            self.open_modal(*back, window, cx);
+        } else if closed.is_some() {
             self.focus_terminal(window, cx);
             cx.notify();
         }
@@ -71,44 +116,125 @@ impl Workspace {
                 .placeholder("Ex.: corrigir o cálculo do frete quando o carrinho está vazio")
         });
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Opcional"));
-        // Repete o último agente usado; senão, o primeiro instalado.
+        let sub = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit(window, cx);
+            }
+        });
+        // Repete a última escolha; senão, o terminal puro.
         let harness = self
             .tasks
-            .last()
+            .iter()
+            .rev()
             .map(|t| t.harness.clone())
+            .find(|h| h != harness::FLOW)
             .filter(|h| self.is_installed(h))
-            .or_else(|| {
-                self.harnesses.iter().find(|h| self.is_installed(&h.id)).map(|h| h.id.clone())
-            })
-            .unwrap_or_else(|| "claude".into());
+            .unwrap_or_else(|| harness::TERMINAL.into());
+        let model = cx.new(|cx| InputState::new(window, cx).placeholder("Outro modelo"));
+        let model_sub = cx.subscribe_in(
+            &model,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
+        let mut plain = |hint: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+        };
+        let setup = plain("cp \"$PROJETO/.env\" . && npm install", cx);
+        let author_name = plain("Seu nome", cx);
+        let author_email = plain("Seu e-mail", cx);
         let form = NewTaskForm {
-            prompt: prompt.clone(),
-            name,
+            flow: None,
+            setup,
+            author_name,
+            author_email,
+            needs_author: false,
+            prompt,
+            name: name.clone(),
             project,
-            harness,
+            harness: harness.clone(),
+            model,
+            models: vec![],
             worktree: true,
             can_isolate: true,
+            checking: false,
             busy: false,
             error: None,
+            extra: Extra::default(),
+            _subs: [sub, model_sub],
         };
+        self.load_prompts(cx);
         self.open_modal(Modal::NewTask(form), window, cx);
-        self.choose_project(project, cx);
-        prompt.update(cx, |p, cx| p.focus(window, cx));
+        self.choose_harness(harness, window, cx);
+        self.choose_project(project, window, cx);
+        name.update(cx, |n, cx| n.focus(window, cx));
     }
 
-    fn choose_project(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(path) = self.project(id).map(|p| p.path.clone()) else { return };
+    pub fn open_new_task_with_flow(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_task(None, window, cx);
+        self.choose_flow(id, window, cx);
+    }
+
+    fn choose_flow(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Modal::NewTask(form)) = &mut self.modal {
+            form.flow = Some(id);
+            form.extra.compare = false;
+            form.extra.agents.clear();
+            form.error = None;
+            // Num fluxo o pedido é obrigatório: já deixa o cursor nele.
+            form.prompt.update(cx, |p, cx| p.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn choose_harness(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Volta ao modelo usado da última vez com este agente.
+        let last = self.tasks.iter().rev().find(|t| t.harness == id);
+        let model = last.and_then(|t| t.model.clone()).unwrap_or_default();
+        let models = self.harness(&id).models();
+        if let Some(Modal::NewTask(form)) = &mut self.modal {
+            form.harness = id;
+            form.flow = None;
+            form.error = None;
+            form.models = models;
+            form.model.update(cx, |m, cx| m.set_value(model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn choose_project(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project(id).cloned() else { return };
+        let path = project.path;
         if let Some(Modal::NewTask(form)) = &mut self.modal {
             form.project = id;
+            form.checking = true;
+            form.setup.update(cx, |s, cx| s.set_value(project.setup, window, cx));
         }
-        let work = cx.background_spawn(async move { git::head_commit(&path).is_ok() });
+        let work = cx.background_spawn(async move {
+            (git::head_commit(&path).is_ok(), git::has_identity(&path))
+        });
         cx.spawn(async move |this, cx| {
-            let ok = work.await;
+            let (ok, signed) = work.await;
             this.update(cx, |this, cx| {
                 if let Some(Modal::NewTask(form)) = &mut this.modal {
                     if form.project == id {
+                        form.checking = false;
                         form.can_isolate = ok;
                         form.worktree = ok;
+                        form.needs_author = ok && !signed;
                         cx.notify();
                     }
                 }
@@ -179,14 +305,19 @@ impl Workspace {
     }
 
     pub fn ask_remove_task(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(task) = self.task(id).cloned() else { return };
-        let lost = if task.branch.is_some() { None } else { Some(0) };
+        let Some(task) = self.any_task(id).cloned() else { return };
+        let lost = if task.branch.is_some() { None } else { Some(git::Loss::default()) };
         self.open_modal(Modal::RemoveTask { id, lost, busy: false }, window, cx);
         if task.branch.is_none() {
             return;
         }
+        let dirs = self.task_dirs(id);
         let work = cx.background_spawn(async move {
-            if task.dir.exists() { git::uncommitted_count(&task.dir) } else { Ok(0) }
+            let mut lost = git::Loss::default();
+            for dir in dirs.iter().filter(|d| d.exists()) {
+                lost.add(git::loss(dir)?);
+            }
+            anyhow::Ok(lost)
         });
         cx.spawn_in(window, async move |this, cx| {
             let count = work.await;
@@ -198,7 +329,7 @@ impl Workspace {
                     return;
                 }
                 match count {
-                    Ok(n) => *lost = Some(n),
+                    Ok(found) => *lost = Some(found),
                     // Sem saber o que se perderia, não oferece apagar.
                     Err(e) => {
                         this.close_modal(window, cx);
@@ -212,17 +343,51 @@ impl Workspace {
         .detach();
     }
 
+    /// Enter numa confirmação. Apagar algo que só existe no worktree exige o botão.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.modal {
+            Some(Modal::RemoveTask { id, lost: Some(lost), busy }) if lost.is_empty() => {
+                let id = *id;
+                if !std::mem::replace(busy, true) {
+                    self.remove_task(id, false, window, cx);
+                }
+            }
+            Some(Modal::ConfirmQuit { .. }) => self.shutdown(cx),
+            Some(Modal::Comandos(_)) => self.confirm_commands(window, cx),
+            Some(Modal::ConfirmArchive(id)) => {
+                let id = *id;
+                self.archive(id, window, cx)
+            }
+            Some(Modal::NewTask(_) | Modal::AddProject(_)) => self.submit(window, cx),
+            _ => {}
+        }
+    }
+
     /// Ctrl+Enter, ou Enter num campo de uma linha.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submit_extra(window, cx) {
+            return;
+        }
+        if matches!(&self.modal, Some(Modal::NewTask(f)) if f.flow.is_some()) {
+            self.submit_flow(window, cx);
+            return;
+        }
         match &mut self.modal {
-            Some(Modal::NewTask(form)) if !form.busy => {
+            Some(Modal::NewTask(form)) if !form.busy && !form.checking => {
                 form.busy = true;
                 form.error = None;
-                let prompt = form.prompt.read(cx).value().to_string();
+                // O texto de um agente não pode ir parar no shell se a escolha mudou.
+                let prompt = if form.harness == harness::TERMINAL {
+                    String::new()
+                } else {
+                    form.prompt.read(cx).value().to_string()
+                };
                 let name = form.name.read(cx).value().to_string();
                 let (project, harness) = (form.project, form.harness.clone());
+                let model =
+                    Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty());
                 let isolate = form.worktree && form.can_isolate;
-                self.create_task(project, harness, prompt, name, isolate, window, cx);
+                self.create_task(project, harness, model, prompt, name, isolate, window, cx);
                 cx.notify();
             }
             Some(Modal::AddProject(form)) => {
@@ -235,193 +400,391 @@ impl Workspace {
         }
     }
 
+    fn submit_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::NewTask(form)) = &self.modal else { return };
+        let Some(id) = form.flow.filter(|_| !form.busy && !form.checking) else { return };
+        let Some(flow) = self.flows.iter().find(|f| f.id == id).map(|f| f.flow.clone()) else {
+            return;
+        };
+        let read = |i: &Entity<InputState>| i.read(cx).value().trim().to_string();
+        let request = form.prompt.read(cx).value().trim().to_string();
+        let (name, setup, project) = (read(&form.name), read(&form.setup), form.project);
+        let author = (read(&form.author_name), read(&form.author_email));
+        let reached = flow.analyze().lanes;
+        // Quem o fluxo vai chamar e não está instalado.
+        let missing = flow
+            .steps
+            .iter()
+            .filter(|s| reached.contains_key(&s.id))
+            .filter(|s| matches!(s.kind, Kind::Agent | Kind::Join))
+            .find(|s| !self.is_installed(&s.harness))
+            .map(|s| self.harness(&s.harness).name);
+        let error = if request.is_empty() {
+            Some("Escreva a tarefa: é o pedido que todas as etapas recebem.".to_string())
+        } else if !form.can_isolate {
+            Some("Um fluxo precisa de um projeto com git e pelo menos um commit.".into())
+        } else if let Some(problem) = flow.blocker() {
+            Some(format!("{} Corrija em Fluxos.", problem.text(&flow)))
+        } else if let Some(name) = missing {
+            Some(format!("{name} não está instalado, e este fluxo usa ele."))
+        } else if form.needs_author && (author.0.is_empty() || !author.1.contains('@')) {
+            Some("Diga o nome e o e-mail que assinam os commits.".into())
+        } else {
+            None
+        };
+        let needs_author = form.needs_author;
+        if let Some(Modal::NewTask(form)) = &mut self.modal {
+            form.busy = error.is_none();
+            form.error = error.clone().map(Into::into);
+        }
+        cx.notify();
+        if error.is_some() {
+            return;
+        }
+        if let Err(e) = self.store.set_setup(project, &setup) {
+            self.new_task_failed(format!("Não consegui salvar: {e:#}"), cx);
+            return;
+        }
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project) {
+            p.setup = setup;
+        }
+        let author = needs_author.then_some(author);
+        self.create_flow_task(project, id, request, name, author, window, cx);
+    }
+
     pub fn render_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (width, top, body) = match self.modal.as_ref()? {
-            Modal::NewTask(form) => (580., 96., self.render_new_task(form, cx)),
+            Modal::NewTask(form) => (560., 96., self.render_new_task(form, cx)),
             Modal::AddProject(form) => (480., 160., self.render_add_project(form, cx)),
             Modal::RemoveTask { id, lost, busy } => {
-                (440., 200., self.render_remove_task(*id, *lost, *busy, cx))
+                (440., 200., self.render_remove_task(*id, lost.as_ref(), *busy, cx))
             }
-            Modal::ConfirmQuit { working } => (420., 200., self.render_quit(*working, cx)),
+            Modal::ConfirmQuit { working, .. } => (420., 200., self.render_quit(*working, cx)),
+            Modal::RemoveFlow(id) => (420., 200., self.render_remove_flow(*id, cx)),
             Modal::Palette(p) => (560., 96., self.render_palette(p, cx)),
+            Modal::Prompts(list) => (560., 96., self.render_prompts(list, cx)),
+            Modal::Comandos(p) => (560., 96., self.render_commands(p, cx)),
+            Modal::ConfirmArchive(id) => (440., 200., self.render_archive_confirm(*id, cx)),
         };
         Some(
             div()
-                .id("fundo")
                 .key_context("Modal")
-                .track_focus(&self.modal_focus)
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(gpui::rgba(0x0a0a0999))
+                .bg(gpui::rgba(0x000000a6))
                 .flex()
                 .justify_center()
                 .items_start()
                 .pt(px(top))
+                .pb(px(24.))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
                 )
+                // Num formulário, Tab anda entre os campos também a partir do texto longo.
+                .capture_action(|_: &IndentInline, window, cx| {
+                    window.focus_next(cx);
+                    cx.stop_propagation();
+                })
+                .capture_action(|_: &OutdentInline, window, cx| {
+                    window.focus_prev(cx);
+                    cx.stop_propagation();
+                })
+                // Enter confirma, a não ser que um botão esteja em foco ou algo se perca.
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    let plain = e.keystroke.key == "enter" && !e.keystroke.modifiers.modified();
+                    if plain && !e.is_held && this.modal_focus.is_focused(window) {
+                        this.confirm(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
                     div()
                         .id("janela")
+                        .relative()
                         .w(px(width))
-                        .rounded(px(10.))
+                        .rounded(px(12.))
                         .border_1()
                         .border_color(line_strong())
-                        .bg(side())
+                        .bg(raised())
                         .shadow_xl()
-                        .overflow_hidden()
+                        // Em janela baixa o conteúdo rola em vez de esconder os botões.
+                        .max_h(gpui::relative(1.))
+                        .overflow_y_scroll()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(body),
+                        .child(body)
+                        .with_spring("chegada", motion::arrive(true), |d, t| {
+                            d.top(px(-8. * (1. - t))).opacity(t.clamp(0., 1.))
+                        }),
                 )
+                .focus_trap("fundo", &self.modal_focus)
                 .into_any_element(),
         )
     }
 
     fn render_new_task(&self, form: &NewTaskForm, cx: &mut Context<Self>) -> AnyElement {
-        let harnesses = self.harnesses.iter().map(|h| {
-            let (on, installed) = (h.id == form.harness, self.is_installed(&h.id));
-            let id = h.id.clone();
-            div()
-                .id(SharedString::from(format!("agente-{}", h.id)))
-                .h(px(34.))
-                .pl(px(6.))
-                .pr(px(11.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if on { honey() } else { line() })
-                .when(on, |d| d.bg(selected()))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(13.))
-                .child(harness_tile(h, 20.))
-                .child(h.name.clone())
-                .map(|d| {
-                    if installed {
-                        d.cursor_pointer().hover(|s| s.bg(hover())).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Some(Modal::NewTask(f)) = &mut this.modal {
-                                    f.harness = id.clone();
-                                    cx.notify();
-                                }
-                            },
-                        ))
+        if let Some(picker) = &form.extra.issues {
+            return self.render_issues(form, picker, cx);
+        }
+        if let Some(list) = &form.extra.list {
+            return self.render_prompts(list, cx);
+        }
+        let compare = form.extra.compare && !form.flow.is_some();
+        let many = form.extra.count() > 1;
+        let plain = harness::terminal();
+        let on_plain = form.harness == plain.id;
+        let on_flow = form.flow.is_some();
+        // Só o que dá para usar; os outros ficam na página Agentes.
+        let mut harnesses = std::iter::once(&plain)
+            .filter(|_| !compare)
+            .chain(&self.harnesses)
+            .filter(|h| h.id == form.harness || self.is_installed(&h.id))
+            .map(|h| {
+                let id = h.id.clone();
+                let on = match compare {
+                    true => form.extra.agents.contains(&h.id),
+                    false => h.id == form.harness && !on_flow,
+                };
+                chip(SharedString::from(format!("agente-{}", h.id)), on)
+                    .gap(px(6.))
+                    .map(|d| match compare && on {
+                        true => d.child(Icon::new(IconName::Check).size(px(13.))),
+                        false => d.children(task_icon(&h.id).map(|i| i.size(px(13.)))),
+                    })
+                    .child(h.name.clone())
+                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        if compare || e.modifiers().control {
+                            this.toggle_agent(id.clone(), window, cx)
+                        } else {
+                            this.choose_harness(id.clone(), window, cx)
+                        }
+                    }))
+            })
+            .collect::<Vec<_>>();
+        if self.harnesses.iter().filter(|h| self.is_installed(&h.id)).count() > 1 {
+            harnesses.push(
+                chip("comparar-agentes", false)
+                    .gap(px(6.))
+                    .text_color(if compare { text() } else { faint() })
+                    .child(Icon::new(Lucide::Columns3).size(px(13.)))
+                    .child(if compare { "Um só" } else { "Comparar agentes" })
+                    .tooltip(tip(if compare {
+                        "Voltar a escolher um agente"
                     } else {
-                        d.opacity(0.42)
-                    }
-                })
-        });
-        let missing = self.harnesses.iter().any(|h| !self.is_installed(&h.id));
-        let projects = self.projects.iter().map(|p| {
-            let (id, on) = (p.id, p.id == form.project);
-            div()
-                .id(("projeto", id as u64))
-                .h(px(30.))
-                .px(px(11.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if on { honey() } else { line() })
-                .when(on, |d| d.bg(selected()))
-                .flex()
-                .items_center()
-                .text_size(px(13.))
-                .cursor_pointer()
-                .hover(|s| s.bg(hover()))
-                .child(p.name.clone())
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_project(id, cx)))
-        });
-        let isolation = if !form.can_isolate {
-            "Este projeto não tem commits no git, então o agente trabalha direto na pasta."
+                        "O mesmo pedido em vários agentes (ou Ctrl clique)"
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_compare(window, cx))),
+            );
+        }
+        let flows: Vec<_> = self
+            .flows
+            .iter()
+            .map(|f| {
+                let id = f.id;
+                chip(("usar-fluxo", id as u64), form.flow == Some(id))
+                    .child(f.flow.name.clone())
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.choose_flow(id, window, cx)),
+                    )
+            })
+            .collect();
+        let projects = self
+            .projects
+            .iter()
+            .map(|p| {
+                let id = p.id;
+                chip(("projeto", id as u64), id == form.project).child(p.name.clone()).on_click(
+                    cx.listener(move |this, _, window, cx| this.choose_project(id, window, cx)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let takes_model = self.harness(&form.harness).takes_model();
+        let current = form.model.read(cx).value().trim().to_string();
+        let models = std::iter::once(String::new())
+            .chain(form.models.iter().cloned())
+            .map(|m| {
+                let label = if m.is_empty() { "Padrão".to_string() } else { m.clone() };
+                chip(SharedString::from(format!("modelo-{m}")), m == current).child(label).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(Modal::NewTask(f)) = &this.modal {
+                            f.model.update(cx, |i, cx| i.set_value(m.clone(), window, cx));
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let isolated = (form.worktree || many) && form.can_isolate;
+        let isolation = if many {
+            compare_note(form)
+        } else if !form.can_isolate {
+            "Este projeto não tem commits no git, então abre direto na pasta."
         } else if form.worktree {
-            "O agente trabalha numa cópia com branch própria. Sua pasta não muda."
+            "Abre numa cópia com branch própria. Sua pasta não muda."
         } else {
-            "O agente altera a pasta do projeto diretamente."
+            "Abre na própria pasta do projeto."
         };
 
         div()
-            .p(px(20.))
+            .p(px(24.))
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(heading("Nova tarefa"))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field_label("O que o agente deve fazer"))
-                    .child(Textarea::new(&form.prompt).h(px(104.))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(field_label("Agente"))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(harnesses))
-                    .when(missing, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(faint())
-                                .child("Os apagados não estão instalados nesta máquina."),
-                        )
-                    }),
-            )
-            .when(self.projects.len() > 1, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(field_label("Projeto"))
-                        .child(div().flex().flex_wrap().gap(px(6.)).children(projects)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field_label("Nome da tarefa"))
-                    .child(Input::new(&form.name)),
-            )
+            .gap(px(18.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(16.))
+                    .child(heading("Novo terminal"))
                     .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().text_size(px(13.)).child("Worktree próprio"))
-                            .child(
-                                div().text_size(px(12.)).text_color(faint()).child(isolation),
-                            ),
-                    )
-                    .child(
-                        Switch::new("isolar")
-                            .checked(form.worktree && form.can_isolate)
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                if let Some(Modal::NewTask(f)) = &mut this.modal {
-                                    f.worktree = *on;
-                                    cx.notify();
-                                }
-                            })),
+                        quiet(
+                            "de-uma-issue",
+                            "De uma issue",
+                            cx.listener(|this, _, window, cx| this.open_issues(window, cx)),
+                        )
+                        .h(px(28.))
+                        .child(Icon::new(Lucide::CircleDot).size(px(14.)))
+                        .flex_row_reverse()
+                        .tooltip(tip("Começar de uma issue (Ctrl Shift I)")),
                     ),
             )
+            .child(line_of(
+                "Abrir",
+                "",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(options(harnesses))
+                    .when(many, |d| d.child(hint("Cada agente consome a própria assinatura."))),
+            ))
+            .when(!flows.is_empty(), |d| d.child(line_of("Fluxo", "", options(flows))))
+            .when(takes_model && !on_flow && !many, |d| {
+                d.child(line_of(
+                    "Modelo",
+                    "",
+                    options(models).child(div().w(px(118.)).child(Input::new(&form.model))),
+                ))
+            })
+            .when(self.projects.len() > 1, |d| d.child(line_of("Projeto", "", options(projects))))
+            .child(line_of("Nome", "", Input::new(&form.name)))
+            .when_some(form.extra.branch.as_ref().filter(|_| !on_flow && isolated), |d, branch| {
+                d.child(line_of(
+                    "Branch",
+                    "",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(faint())
+                                .child("enxame/"),
+                        )
+                        .child(div().flex_1().min_w_0().child(Input::new(branch)))
+                        .when(many, |d| {
+                            d.child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(12.))
+                                    .text_color(faint())
+                                    .child("-agente"),
+                            )
+                        }),
+                ))
+            })
+            .when(!on_plain || on_flow, |d| {
+                let (label, note) = match (on_flow, many) {
+                    (true, _) => ("Tarefa", ""),
+                    (_, true) => ("Pedido", "obrigatório"),
+                    _ => ("Pedido", "opcional"),
+                };
+                d.child(line_of(
+                    label,
+                    note,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(Textarea::new(&form.prompt).h(px(76.)))
+                        .child(self.render_prompt_row(form, cx)),
+                ))
+            })
+            .when(on_flow, |d| {
+                d.child(line_of(
+                    "Preparo",
+                    "opcional",
+                    div().flex().flex_col().gap(px(6.)).child(Input::new(&form.setup)).child(hint(
+                        "Comando que roda em cada worktree que o fluxo cria. $PROJETO é a pasta \
+                         original.",
+                    )),
+                ))
+                .when(form.needs_author, |d| {
+                    d.child(line_of(
+                        "Commits",
+                        "",
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(div().flex_1().child(Input::new(&form.author_name)))
+                                    .child(div().flex_1().child(Input::new(&form.author_email))),
+                            )
+                            .child(hint("Quem assina os commits neste projeto.")),
+                    ))
+                })
+            })
+            .when(!on_flow, |d| {
+                d.child(
+                    line_of(
+                        "Worktree",
+                        "",
+                        div()
+                            .min_h(px(FIELD))
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .text_color(muted())
+                                    .child(isolation),
+                            )
+                            // Só mostra o estado; quem recebe o clique é a linha.
+                            .when(!many, |d| {
+                                d.child(
+                                    Switch::new("isolar-estado").checked(isolated).tab_stop(false),
+                                )
+                            }),
+                    )
+                    .id("isolar")
+                    .rounded(px(7.))
+                    .when(form.can_isolate && !many, |d| {
+                        d.cursor_pointer().tab_index(0).focus_visible(ring).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(Modal::NewTask(f)) = &mut this.modal {
+                                    f.worktree = !f.worktree;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
+                )
+            })
             .children(form.error.clone().map(error_line))
             .child(
                 footer()
-                    .child(keycap("Ctrl Enter"))
-                    .child(div().flex_1())
-                    .child(secondary(
+                    .justify_end()
+                    .child(quiet(
                         "cancelar",
                         "Cancelar",
                         cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -429,9 +792,17 @@ impl Workspace {
                     .child(
                         primary(
                             "criar",
-                            if form.busy { "Criando…" } else { "Criar tarefa" },
+                            match (form.busy, on_flow) {
+                                (true, _) => SharedString::from("Abrindo…"),
+                                (_, true) => "Começar fluxo".into(),
+                                _ if many => {
+                                    format!("Abrir {} terminais", form.extra.count()).into()
+                                }
+                                _ => "Abrir terminal".into(),
+                            },
                             cx.listener(|this, _, window, cx| this.submit(window, cx)),
                         )
+                        .tooltip(tip("Abrir (Ctrl Enter)"))
                         .when(form.busy, |d| d.opacity(0.6)),
                     ),
             )
@@ -446,28 +817,23 @@ impl Workspace {
             .gap(px(14.))
             .child(heading("Abrir projeto"))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field_label("Pasta do projeto"))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(div().flex_1().child(Input::new(&form.path)))
-                            .child(secondary(
-                                "procurar",
-                                "Procurar…",
-                                cx.listener(|this, _, window, cx| this.browse(window, cx)),
-                            )),
-                    ),
+                div().flex().flex_col().gap(px(6.)).child(field_label("Pasta do projeto")).child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(Input::new(&form.path)))
+                        .child(secondary(
+                            "procurar",
+                            "Procurar…",
+                            cx.listener(|this, _, window, cx| this.browse(window, cx)),
+                        )),
+                ),
             )
             .children(form.error.clone().map(error_line))
             .child(
                 footer()
                     .justify_end()
-                    .child(secondary(
+                    .child(quiet(
                         "cancelar",
                         "Cancelar",
                         cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -484,32 +850,20 @@ impl Workspace {
     fn render_remove_task(
         &self,
         id: i64,
-        lost: Option<usize>,
+        lost: Option<&git::Loss>,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let task = self.task(id);
+        let task = self.any_task(id);
         let title = task.map(|t| t.title.clone()).unwrap_or_default();
         let branch = task.and_then(|t| t.branch.clone());
         let text: SharedString = match (&branch, lost) {
-            (None, _) => "Ela sai da lista. A pasta do projeto não é alterada.".into(),
-            (Some(_), None) => "Verificando se há algo não commitado…".into(),
-            (Some(b), Some(0)) => {
-                format!("A pasta do worktree será apagada. Os commits continuam na branch {b}.")
-                    .into()
-            }
-            (Some(b), Some(n)) => {
-                let files = if n == 1 {
-                    "1 arquivo não commitado será perdido".to_string()
-                } else {
-                    format!("{n} arquivos não commitados serão perdidos")
-                };
-                format!("{files} para sempre. Só o que já foi commitado continua, na branch {b}.")
-                    .into()
-            }
+            (None, _) => "Ele sai da lista. A pasta do projeto não é alterada.".into(),
+            (Some(_), None) => "Verificando o que se perderia…".into(),
+            (Some(b), Some(lost)) => removal_text(b, lost).into(),
         };
-        let dirty = lost.unwrap_or(0) > 0;
-        let label = if dirty { "Apagar mesmo assim" } else { "Remover tarefa" };
+        let dirty = lost.is_some_and(git::Loss::is_work);
+        let label = if dirty { "Apagar mesmo assim" } else { "Remover terminal" };
         let go = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
             if let Some(Modal::RemoveTask { busy, .. }) = &mut this.modal {
                 if !std::mem::replace(busy, true) {
@@ -533,7 +887,7 @@ impl Workspace {
             .child(
                 footer()
                     .justify_end()
-                    .child(secondary(
+                    .child(quiet(
                         "cancelar",
                         "Cancelar",
                         cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -545,11 +899,39 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_remove_flow(&self, id: i64, cx: &mut Context<Self>) -> AnyElement {
+        let name = self.flows.iter().find(|f| f.id == id).map(|f| f.flow.name.clone());
+        div()
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(heading(format!("Remover o fluxo “{}”?", name.unwrap_or_default())))
+            .child(div().text_size(px(13.)).line_height(px(20.)).text_color(muted()).child(
+                "O desenho é apagado e não dá para desfazer. O que já está rodando com ele continua.",
+            ))
+            .child(
+                footer()
+                    .justify_end()
+                    .child(secondary(
+                        "cancelar",
+                        "Cancelar",
+                        cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                    ))
+                    .child(danger(
+                        "remover",
+                        "Remover fluxo",
+                        cx.listener(move |this, _, window, cx| this.remove_flow(id, window, cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn render_quit(&self, working: usize, cx: &mut Context<Self>) -> AnyElement {
         let text = if working == 1 {
-            "1 agente está trabalhando e será interrompido.".to_string()
+            "1 terminal está trabalhando e será interrompido.".to_string()
         } else {
-            format!("{working} agentes estão trabalhando e serão interrompidos.")
+            format!("{working} terminais estão trabalhando e serão interrompidos.")
         };
         div()
             .p(px(20.))
@@ -559,13 +941,13 @@ impl Workspace {
             .child(heading("Sair do Enxame?"))
             .child(
                 div().text_size(px(13.)).line_height(px(20.)).text_color(muted()).child(format!(
-                    "{text} As tarefas ficam salvas e dá para retomar a conversa depois."
+                    "{text} Eles continuam na lista, e dá para retomar a conversa dos agentes depois."
                 )),
             )
             .child(
                 footer()
                     .justify_end()
-                    .child(secondary(
+                    .child(quiet(
                         "cancelar",
                         "Continuar aqui",
                         cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -576,8 +958,36 @@ impl Workspace {
     }
 }
 
+const FIELD: f32 = 30.;
+
+/// Uma linha do formulário: o rótulo numa coluna estreita, o campo ao lado.
+fn line_of(label: &'static str, note: &'static str, field: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .gap(px(16.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(68.))
+                .pt(px(4.))
+                .child(field_label(label))
+                .when(!note.is_empty(), |d| {
+                    d.child(div().text_size(px(11.5)).text_color(faint()).child(note))
+                }),
+        )
+        .child(div().flex_1().min_w_0().child(field))
+}
+
+fn options(items: Vec<gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    div().flex().flex_wrap().items_center().gap(px(4.)).children(items)
+}
+
+fn hint(text: &'static str) -> gpui::Div {
+    div().text_size(px(12.)).line_height(px(18.)).text_color(faint()).child(text)
+}
+
 fn heading(text: impl Into<SharedString>) -> gpui::Div {
-    div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(text.into())
+    div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(text.into())
 }
 
 fn footer() -> gpui::Div {
@@ -586,4 +996,31 @@ fn footer() -> gpui::Div {
 
 fn error_line(text: SharedString) -> gpui::Div {
     div().text_size(px(13.)).line_height(px(19.)).text_color(coral()).child(text)
+}
+fn removal_text(branch: &str, lost: &git::Loss) -> String {
+    let mut gone = vec![];
+    match lost.files {
+        0 => {}
+        1 => gone.push("1 arquivo não commitado".to_string()),
+        n => gone.push(format!("{n} arquivos não commitados")),
+    }
+    match lost.commits {
+        0 => {}
+        1 => gone.push("1 commit fora de qualquer branch".to_string()),
+        n => gone.push(format!("{n} commits fora de qualquer branch")),
+    }
+    let mut text = if gone.is_empty() {
+        "A pasta do worktree será apagada.".to_string()
+    } else {
+        format!("Isto se perde para sempre: {}.", gone.join(" e "))
+    };
+    if !lost.ignored.is_empty() {
+        let shown = lost.ignored.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+        let more = match lost.ignored.len().saturating_sub(4) {
+            0 => String::new(),
+            n => format!(" e mais {n}"),
+        };
+        text += &format!(" Os arquivos ignorados pelo git também são apagados: {shown}{more}.");
+    }
+    text + &format!(" A branch {branch} continua no projeto.")
 }

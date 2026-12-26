@@ -9,14 +9,14 @@ use alacritty_terminal::{
 use gpui::{
     fill, font, outline, point, px, relative, size, App, BorderStyle, Bounds, ContentMask,
     CursorStyle, Element, ElementId, ElementInputHandler, Entity, FontFeatures, FontStyle,
-    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    LayoutId, Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
+    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
     UnderlineStyle, Window,
 };
 
 use super::{boxes, palette, session::Dims, view::TerminalView};
+use crate::ui::theme;
 
-pub const MONO: &str = "JetBrains Mono";
 const PAD_X: f32 = 14.;
 const PAD_Y: f32 = 10.;
 
@@ -94,14 +94,12 @@ impl Element for TerminalElement {
     ) -> Frame {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let font_size = px(self.view.read(cx).font_size);
-        let mut base = font(MONO);
+        let mut base = font(theme::MONO);
         base.features = FontFeatures::disable_ligatures();
         let scale = window.scale_factor();
         let font_id = window.text_system().resolve_font(&base);
-        let cell_width = window
-            .text_system()
-            .ch_advance(font_id, font_size)
-            .unwrap_or(font_size * 0.6);
+        let cell_width =
+            window.text_system().ch_advance(font_id, font_size).unwrap_or(font_size * 0.6);
         let line_height = px((f32::from(font_size) * 1.42 * scale).round() / scale);
         let origin = bounds.origin + point(px(PAD_X), px(PAD_Y));
         let metrics = Metrics { origin, cell_width, line_height };
@@ -112,7 +110,10 @@ impl Element for TerminalElement {
 
         let focused = self.view.read(cx).focus.is_focused(window) && window.is_window_active();
         let marked_text = self.view.read(cx).marked.clone();
-        self.view.update(cx, |view, _| view.layout(metrics, dims));
+        self.view.update(cx, |view, cx| {
+            view.layout(metrics, dims);
+            view.check_search((dims.cols, dims.rows), cx);
+        });
 
         let mut frame = Frame {
             metrics,
@@ -128,7 +129,7 @@ impl Element for TerminalElement {
         let mut batches: Vec<Batch> = Vec::new();
         let mut current: Option<Batch> = None;
 
-        let Some(term) = self.view.read(cx).term() else { return frame };
+        let term = self.view.read(cx).term();
         {
             let term = term.lock();
             let history = term.grid().history_size();
@@ -160,6 +161,7 @@ impl Element for TerminalElement {
                 content.colors,
             );
             let mut cursor_cells = 1;
+            let marks = self.view.read(cx).marks(&term);
 
             for indexed in content.display_iter {
                 let GridPoint { line, column } = indexed.point;
@@ -181,7 +183,16 @@ impl Element for TerminalElement {
                     has_bg = true;
                 }
                 if content.selection.is_some_and(|s| s.contains(indexed.point)) {
-                    bg = gpui::rgb(0x4a4128).into();
+                    bg = gpui::rgb(0x303034).into();
+                    has_bg = true;
+                }
+                // Os resultados da busca: o atual claro, os outros num cinza que ainda lê bem.
+                if let Some(&current) = marks.get(&(row, col)) {
+                    (fg, bg) = if current {
+                        (theme::on_accent(), theme::accent())
+                    } else {
+                        (theme::text(), gpui::rgb(0x45454b).into())
+                    };
                     has_bg = true;
                 }
                 let wide = flags.contains(Flags::WIDE_CHAR);

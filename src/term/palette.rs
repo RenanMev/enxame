@@ -6,13 +6,13 @@ use alacritty_terminal::{
 };
 use gpui::{rgb, Hsla};
 
-pub const FOREGROUND: u32 = 0xd8d5cc;
-pub const BACKGROUND: u32 = 0x141513;
-pub const CURSOR: u32 = 0xe9b44c;
+pub const FOREGROUND: u32 = 0xd6d6d8;
+pub const BACKGROUND: u32 = 0x0b0b0c;
+pub const CURSOR: u32 = 0xdededf;
 
 const ANSI: [u32; 16] = [
-    0x2a2c28, 0xe8756a, 0x8fc78a, 0xe5b95c, 0x7fa9d9, 0xc795cf, 0x74c0b5, 0xc9c6bc,
-    0x6d7069, 0xf5938a, 0xa9dba4, 0xf3cd7d, 0x9fc1ea, 0xdab0e0, 0x94d6cc, 0xf3f0e7,
+    0x202022, 0xd98880, 0x8db89a, 0xcdb27c, 0x8ba6cb, 0xb39bc6, 0x84b3b5, 0xcfcfd4, 0x7e7e85,
+    0xe8a29a, 0xa8cdb3, 0xdcc698, 0xa8bfde, 0xc8b4d8, 0xa2cbcc, 0xf2f2f4,
 ];
 
 pub fn default_rgb(index: usize) -> u32 {
@@ -27,7 +27,7 @@ pub fn default_rgb(index: usize) -> u32 {
             let v = 8 + 10 * (index as u32 - 232);
             (v << 16) | (v << 8) | v
         }
-        257 | 268 => BACKGROUND,
+        257 => BACKGROUND,
         258 => CURSOR,
         // Variantes "dim": a opacidade é aplicada na hora de desenhar.
         259..=266 => ANSI[index - 259],
