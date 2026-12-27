@@ -22,6 +22,7 @@ use super::{
     flows::{Drag, Editor},
     guests::Guests,
     harnesses::HarnessForm,
+    kanban::Kanban,
     modals::{Modal, NewTaskForm},
     panels::Panels,
     prefs::{self, Prefs},
@@ -122,6 +123,8 @@ pub enum Page {
     Flows,
     /// As tentativas de um mesmo pedido, lado a lado.
     Compare,
+    /// O quadro de tarefas de um projeto.
+    Kanban,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,6 +233,7 @@ pub struct Workspace {
     pub archive: Arquivo,
     pub radar: Radar,
     pub guests: Guests,
+    pub kanban: Kanban,
     pub commands: Comandos,
     pub panels: Panels,
     /// O que já está gravado, para só escrever quando algo mudar.
@@ -314,6 +318,7 @@ impl Workspace {
             archive,
             radar: Radar::default(),
             guests: Guests::default(),
+            kanban: Kanban::default(),
             commands: Comandos::default(),
             panels: Panels::new(cx),
             saved: prefs,
@@ -328,6 +333,7 @@ impl Workspace {
         };
         this.detect(cx);
         this.watch_guests(cx);
+        this.load_boards(cx);
         this.load_totals(cx);
         if this.changes_open {
             this.refresh_changes(cx);
@@ -1107,6 +1113,7 @@ impl Workspace {
                     Ok(task) => {
                         let id = task.id;
                         this.tasks.push(task);
+                        this.link_started(id, cx);
                         this.close_busy_modal();
                         this.select_task(id, window, cx);
                         if !this.terminals.contains_key(&id) {
@@ -1243,6 +1250,7 @@ impl Workspace {
         match self.store.remove_project(id) {
             Ok(()) => {
                 self.projects.retain(|p| p.id != id);
+                self.kanban.boards.remove(&id);
                 self.collapsed.remove(&id);
             }
             Err(e) => self.say(format!("Não removi o projeto: {e:#}"), true, cx),

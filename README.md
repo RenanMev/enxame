@@ -121,6 +121,28 @@ Num terminal aberto pelo Enxame, o comando `enxame` fala com o app. Diga ao agen
 - Os pedidos passam por arquivos em `.enxame/`, na pasta do terminal, porque o isolamento do Codex e o do Claude Code não deixam usar um socket. Com o agente em modo somente leitura, o controle não funciona.
 - O agente pode pedir a sua permissão para rodar `enxame`, como para qualquer comando.
 
+## Quadro de tarefas
+
+Cada projeto pode ter um quadro, para você e os agentes saberem o que falta, quem está com o quê e o que já se descobriu. Ele vem desligado: passe o mouse no projeto, na barra lateral, e clique no ícone de colunas.
+
+- Uma tarefa tem descrição, critérios de pronto, dependências e anotações. Ela também pode nascer de uma issue do GitHub; o quadro não escreve de volta no GitHub.
+- O botão de play da tarefa abre o formulário de novo terminal já preenchido. O terminal criado fica com a tarefa, que vai para Fazendo.
+- Arraste para mudar de coluna. De volta para A fazer, a tarefa fica livre para outro agente.
+- Em **Configurar** você renomeia, reordena e cria colunas. As quatro de fábrica não podem ser apagadas, porque os comandos dos agentes dependem delas.
+- O quadro é um só para todos os worktrees do projeto. Desligar guarda as tarefas.
+
+| Comando | O que faz |
+| --- | --- |
+| `enxame quadro` | As tarefas, por coluna, e quais estão livres |
+| `enxame tarefa` ou `enxame tarefa 12` | A do próprio terminal, ou a de número 12, com as anotações |
+| `enxame tarefa pegar 12` | Fica com ela, se estiver livre e sem dependência aberta |
+| `enxame tarefa anotar 'texto'` | Deixa uma anotação para quem continuar |
+| `enxame tarefa pronta 'resumo'` | Manda para Revisão |
+| `enxame tarefa soltar 'motivo'` | Devolve para A fazer |
+| `enxame tarefa criar 'título'` | Sugere uma tarefa, que só vale depois que você aceitar |
+
+Um agente trabalha numa tarefa por vez e nunca dá uma por feita: isso é com você. Quem é aberto pelo play já recebe essas instruções. Para os outros, ponha no `AGENTS.md` do projeto: "antes de começar, veja `enxame quadro`".
+
 ## Conflitos, comandos e arquivo
 
 - Quando dois terminais do mesmo projeto mudam o mesmo arquivo, cada linha da barra lateral ganha um sinal, e o painel de alterações diz quem mais mexe nele. O triângulo coral quer dizer que os trechos se sobrepõem, ou que um dos dois criou, apagou ou trocou o arquivo inteiro. Só se compara quando os dois partiram do mesmo commit. Terminais na mesma pasta não contam.
@@ -129,7 +151,7 @@ Num terminal aberto pelo Enxame, o comando `enxame` fala com o app. Diga ao agen
 
 ## Onde ficam as coisas
 
-- `~/.local/share/enxame/enxame.db`: projetos, terminais, fluxos e seu andamento, comandos, filas e pedidos salvos
+- `~/.local/share/enxame/enxame.db`: projetos, terminais, fluxos e seu andamento, comandos, filas, quadros e pedidos salvos
 - `~/.local/share/enxame/janela.json`: tamanho da janela e preferências
 - `~/.local/share/enxame/bashrc.sh`: carrega o seu `~/.bashrc` e mostra a pasta do projeto no prompt do bash
 - `<projeto>/.enxame/`: as cópias de trabalho e os pedidos entre terminais, fora do git do projeto

@@ -38,6 +38,8 @@ pub struct Extra {
     pub issues: Option<IssuePicker>,
     pub list: Option<PromptList>,
     pub naming: Option<Naming>,
+    /// A tarefa do quadro, com o projeto dela, que este terminal vai levar.
+    pub card: Option<(i64, i64)>,
 }
 
 impl Extra {
@@ -171,6 +173,12 @@ impl Workspace {
             self.submit_list(window, cx);
             return true;
         }
+        match &self.modal {
+            Some(Modal::Card(_)) => self.submit_card(window, cx),
+            Some(Modal::Columns(_)) => self.submit_columns(window, cx),
+            Some(Modal::CardIssues(_)) => self.pick_issue(None, window, cx),
+            _ => {}
+        }
         let Some(Modal::NewTask(form)) = &self.modal else { return false };
         if form.extra.issues.is_some() {
             self.pick_issue(None, window, cx);
@@ -302,6 +310,7 @@ impl Workspace {
                     }
                 }
                 this.load_groups(cx);
+                this.link_started(first, cx);
                 this.close_busy_modal();
                 this.select_task(first, window, cx);
                 for id in ids {
@@ -435,6 +444,8 @@ impl Workspace {
     /// Chamado quando um terminal sai: o número dele pode ser reaproveitado.
     pub fn after_removal(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.load_groups(cx);
+        // A tarefa do quadro que estava com ele ficou sem dono.
+        self.load_boards(cx);
         self.start.compare.columns.remove(&id);
         if self.start.compare.queue.first() != Some(&id) {
             return;

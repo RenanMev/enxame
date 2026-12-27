@@ -11,6 +11,7 @@ use crate::flow::{
 };
 
 mod extras;
+mod kanban;
 mod opened;
 pub use extras::*;
 
@@ -109,6 +110,7 @@ impl Store {
         extras::init(&db)?;
         queue::prepare(&db)?;
         opened::prepare(&db)?;
+        kanban::prepare(&db)?;
         let store = Self { db };
         // Tudo ou nada: pela metade, a próxima abertura pularia o que faltou.
         let tx = store.db.unchecked_transaction()?;

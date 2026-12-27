@@ -44,6 +44,7 @@ impl Render for Workspace {
             Page::Harnesses => self.render_harnesses(cx),
             Page::Flows => self.render_flows(cx),
             Page::Compare => self.render_compare(cx),
+            Page::Kanban => self.render_board(window.is_window_active(), cx),
             Page::Task => self.render_task(cx),
         };
         let show_changes =
@@ -275,6 +276,7 @@ impl Workspace {
                     }))
                     .when(self.page == Page::Flows, |d| d.child(self.render_flow_list(cx)))
                     .when(self.page == Page::Compare, |d| d.child(self.compare_title(cx)))
+                    .when(self.page == Page::Kanban, |d| d.child(self.board_title(cx)))
                     .child(div().flex_1())
                     .when(!self.sidebar_open, |d| {
                         let n = self.waiting(cx);
@@ -494,6 +496,9 @@ impl Workspace {
                     }))
                     .into_any_element()]
             };
+        let board = self.render_board_row(id, cx);
+        let lines = count.max(1) + board.is_some() as usize;
+        let rows: Vec<_> = board.into_iter().chain(rows).collect();
         // Os botões só aparecem com o mouse em cima, no lugar da contagem.
         let actions = div()
             .absolute()
@@ -515,6 +520,7 @@ impl Workspace {
                     }),
                 ))
             })
+            .children(self.board_switch(id, cx))
             .child(icon_button(
                 ("nova-em", id as u64),
                 IconName::Plus,
@@ -563,7 +569,7 @@ impl Workspace {
             )
             .child(motion::reveal(
                 ("conteudo", id as u64),
-                rows_height(count.max(1)),
+                rows_height(lines),
                 open,
                 row_list(rows),
             ))
@@ -1123,7 +1129,7 @@ fn divider(which: Divider, cx: &mut Context<Workspace>) -> impl IntoElement {
 
 pub const TOP: f32 = 46.;
 /// Alturas fixas: o recolher precisa saber até onde abrir.
-const ROW: f32 = 34.;
+pub const ROW: f32 = 34.;
 const GAP: f32 = 2.;
 const SECTION: f32 = 32.;
 

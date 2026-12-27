@@ -379,7 +379,7 @@ impl Workspace {
         match self.page {
             Page::Flows => self.editor.as_mut().map(|e| &mut e.board),
             Page::Task => self.active.and_then(|id| self.runs.get_mut(&id)).map(|r| &mut r.board),
-            Page::Harnesses | Page::Compare => None,
+            Page::Harnesses | Page::Compare | Page::Kanban => None,
         }
     }
 

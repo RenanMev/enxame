@@ -20,6 +20,20 @@ pub enum Request {
     Send { terminal: i64, text: String },
     State { terminal: i64 },
     Open { agent: Option<String>, model: Option<String>, name: Option<String>, prompt: String },
+    Board,
+    Card(CardAsk),
+}
+
+/// O que um agente faz com as tarefas do quadro. Sem número, é a que está com ele.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardAsk {
+    Show { number: Option<i64> },
+    Take { number: i64 },
+    Note { number: Option<i64>, text: String },
+    Ready { note: Option<String> },
+    Drop { note: Option<String> },
+    Suggest { text: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,6 +55,8 @@ pub enum Reply {
     Opened {
         terminal: i64,
     },
+    /// Um texto pronto para o agente ler.
+    Said(String),
     Refused(String),
 }
 

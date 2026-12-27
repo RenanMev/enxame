@@ -191,6 +191,7 @@ impl Workspace {
                         let actions = run.start();
                         this.tasks.push(task);
                         this.runs.insert(id, LiveRun::new(run, window, cx));
+                        this.link_started(id, cx);
                         this.close_busy_modal();
                         this.act(id, actions, window, cx);
                         this.select_task(id, window, cx);

@@ -239,6 +239,8 @@ impl Workspace {
                 cx.notify();
                 Reply::Queued { position, paused }
             }
+            Request::Board => Reply::Said(self.read_board(&caller)?.summary(caller.id)),
+            Request::Card(ask) => Reply::Said(self.answer_card(&caller, ask, cx)?),
             Request::Open { agent, model, name, prompt } => {
                 let (harness, model) = self.may_open(&caller, agent, model)?;
                 let prompt = rules::check_text(&prompt)?;

@@ -1003,7 +1003,7 @@ fn small_button(id: impl Into<gpui::ElementId>, label: &'static str) -> Stateful
 }
 
 /// “agora”, “3 min”, “1 h 20”.
-fn elapsed(d: Duration) -> String {
+pub fn elapsed(d: Duration) -> String {
     let min = d.as_secs() / 60;
     match (min / 60, min % 60) {
         (0, 0) => "agora".into(),

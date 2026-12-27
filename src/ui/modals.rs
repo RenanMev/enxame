@@ -14,6 +14,8 @@ use gpui_kit_assets::IconName as Lucide;
 use super::{
     commands::Panel,
     compare::{compare_note, Extra},
+    issues::IssuePicker,
+    kanban_forms::{CardForm, ColumnsForm},
     motion,
     palette::Palette,
     prompts::PromptList,
@@ -43,6 +45,10 @@ pub enum Modal {
     Prompts(PromptList),
     Comandos(Panel),
     ConfirmArchive(i64),
+    /// Uma tarefa do quadro.
+    Card(CardForm),
+    CardIssues(IssuePicker),
+    Columns(ColumnsForm),
 }
 
 pub struct NewTaskForm {
@@ -358,13 +364,20 @@ impl Workspace {
                 let id = *id;
                 self.archive(id, window, cx)
             }
-            Some(Modal::NewTask(_) | Modal::AddProject(_)) => self.submit(window, cx),
+            Some(Modal::NewTask(_) | Modal::AddProject(_) | Modal::Card(_) | Modal::Columns(_)) => {
+                self.submit(window, cx)
+            }
             _ => {}
         }
     }
 
     /// Ctrl+Enter, ou Enter num campo de uma linha.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Modal::NewTask(form)) = self.modal.as_ref() {
+            if !form.busy {
+                self.kanban.starting = form.extra.card;
+            }
+        }
         if self.submit_extra(window, cx) {
             return;
         }
@@ -465,6 +478,11 @@ impl Workspace {
             Modal::Prompts(list) => (560., 96., self.render_prompts(list, cx)),
             Modal::Comandos(p) => (560., 96., self.render_commands(p, cx)),
             Modal::ConfirmArchive(id) => (440., 200., self.render_archive_confirm(*id, cx)),
+            Modal::Card(form) => (520., 72., self.render_card_form(form, cx)),
+            Modal::CardIssues(picker) => {
+                (560., 96., self.render_issues(self.kanban.project, false, picker, cx))
+            }
+            Modal::Columns(form) => (460., 120., self.render_columns(form, cx)),
         };
         Some(
             div()
@@ -525,7 +543,7 @@ impl Workspace {
 
     fn render_new_task(&self, form: &NewTaskForm, cx: &mut Context<Self>) -> AnyElement {
         if let Some(picker) = &form.extra.issues {
-            return self.render_issues(form, picker, cx);
+            return self.render_issues(form.project, true, picker, cx);
         }
         if let Some(list) = &form.extra.list {
             return self.render_prompts(list, cx);

@@ -6,6 +6,7 @@ mod flow;
 mod git;
 mod harness;
 mod issues;
+mod kanban;
 mod process;
 mod queue;
 mod store;

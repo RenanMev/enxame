@@ -11,6 +11,8 @@ pub mod flows;
 mod guests;
 mod harnesses;
 mod issues;
+mod kanban;
+mod kanban_forms;
 mod modals;
 pub mod motion;
 mod palette;
