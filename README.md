@@ -4,6 +4,10 @@ Vários agentes de código em paralelo, cada um num terminal real e no seu próp
 
 O Enxame abre o programa oficial de cada agente, com o login que você já fez nele. Ele não lê nem guarda credenciais.
 
+## Licença
+
+O Enxame é gratuito para fins não comerciais. Você pode usar, modificar e compartilhar o programa gratuitamente sob os termos da [Licença de Uso Não Comercial do Enxame](LICENSE). A licença proíbe vender o programa, cobrar pelo acesso a ele ou usá-lo para desenvolver, operar ou comercializar produtos ou serviços com finalidade comercial.
+
 ## Instalar
 
 ```sh

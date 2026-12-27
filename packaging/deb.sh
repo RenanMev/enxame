@@ -10,7 +10,12 @@ install -Dm755 target/release/enxame "$root/usr/bin/enxame"
 install -Dm644 packaging/enxame.desktop "$root/usr/share/applications/enxame.desktop"
 install -Dm644 packaging/enxame.svg "$root/usr/share/icons/hicolor/scalable/apps/enxame.svg"
 mkdir -p "$root/usr/share/doc/enxame" "$root/DEBIAN" "$root/debian"
-cat assets/fonts/LICENSE-*.txt > "$root/usr/share/doc/enxame/copyright"
+{
+  printf 'Upstream-Name: Enxame\nSource: https://github.com/RenanMev/enxame\n\n'
+  cat LICENSE
+  printf '\nLicenças das fontes incluídas\n\n'
+  cat assets/fonts/LICENSE-*.txt
+} > "$root/usr/share/doc/enxame/copyright"
 chmod 755 "$root"
 printf 'Source: enxame\n\nPackage: enxame\nArchitecture: any\n' > "$root/debian/control"
 libs=$(cd "$root" && dpkg-shlibdeps -O usr/bin/enxame | sed 's/^shlibs:Depends=//')
