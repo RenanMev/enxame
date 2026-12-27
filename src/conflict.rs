@@ -1,7 +1,7 @@
 //! Quem mais mexe nos mesmos arquivos. Lógica pura: recebe o que cada tarefa mudou.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
@@ -29,6 +29,9 @@ pub struct Clash {
 /// Arquivo por arquivo, quem mais mexe nele.
 pub type Clashes = BTreeMap<String, Vec<Clash>>;
 
+/// `(a, b)`: os commits de `a` já estão em `b`. Guarda o que `a` ainda não commitou.
+pub type Joined = HashMap<(i64, i64), HashSet<String>>;
+
 pub struct Side<'a> {
     pub task: i64,
     pub project: i64,
@@ -53,7 +56,7 @@ fn whole(f: &FileChange) -> bool {
     f.kind != ChangeKind::Modified || f.binary
 }
 
-pub fn find(sides: &[Side]) -> HashMap<i64, Clashes> {
+pub fn find(sides: &[Side], joined: &Joined) -> HashMap<i64, Clashes> {
     let mut out: HashMap<i64, Clashes> = HashMap::new();
     for (i, a) in sides.iter().enumerate() {
         for b in &sides[i + 1..] {
@@ -64,6 +67,12 @@ pub fn find(sides: &[Side]) -> HashMap<i64, Clashes> {
                 b.files.iter().map(|f| (f.path.as_str(), f)).collect();
             for mine in a.files {
                 let Some(other) = theirs.get(mine.path.as_str()) else { continue };
+                let settled = [(a.task, b.task), (b.task, a.task)]
+                    .iter()
+                    .any(|pair| joined.get(pair).is_some_and(|open| !open.contains(&mine.path)));
+                if settled {
+                    continue;
+                }
                 let level = if same_base(a, b) && overlapping(a, mine, b, other) {
                     Level::Lines
                 } else {
@@ -160,7 +169,7 @@ mod tests {
             side(a.task, a.dir.to_str().unwrap(), a.base, a.files, a.spans),
             side(b.task, b.dir.to_str().unwrap(), b.base, b.files, b.spans),
         ];
-        find(&sides).get(&a.task)?.values().next().map(|c| c[0].level)
+        find(&sides, &Joined::new()).get(&a.task)?.values().next().map(|c| c[0].level)
     }
 
     #[test]
@@ -193,7 +202,19 @@ mod tests {
         assert_eq!(level(&a, &deleted), Some(Level::Lines));
         let mut elsewhere = side(2, "/w/b", Some("c1"), &f, Some(&mid));
         elsewhere.project = 2;
-        assert!(find(&[a, elsewhere]).is_empty());
+        assert!(find(&[a, elsewhere], &Joined::new()).is_empty());
+    }
+
+    #[test]
+    fn joined_work_only_clashes_in_what_is_still_open() {
+        let f = [file("a.rs", ChangeKind::Modified), file("b.rs", ChangeKind::Modified)];
+        let sides = [side(1, "/a", Some("c"), &f, None), side(2, "/b", Some("c"), &f, None)];
+        for pair in [(1, 2), (2, 1)] {
+            assert!(find(&sides, &Joined::from([(pair, HashSet::new())])).is_empty());
+            let open = Joined::from([(pair, HashSet::from(["b.rs".to_string()]))]);
+            let found = find(&sides, &open);
+            assert_eq!(found[&1].keys().collect::<Vec<_>>(), ["b.rs"]);
+        }
     }
 
     #[test]

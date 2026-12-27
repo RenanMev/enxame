@@ -8,7 +8,7 @@ use gpui_kit_assets::IconName as Lucide;
 
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
-    conflict::{self, Clashes, Level, Side, Spans},
+    conflict::{self, Clashes, Joined, Level, Side, Spans},
     git::{self, FileChange},
 };
 
@@ -20,6 +20,9 @@ pub struct Radar {
     /// Leitura de trechos em andamento; só a resposta mais nova vale.
     asking: HashMap<i64, u64>,
     sent: u64,
+    /// Quem já juntou o trabalho de quem.
+    joined: Joined,
+    joined_sent: u64,
     found: HashMap<i64, Clashes>,
 }
 
@@ -41,7 +44,7 @@ impl Workspace {
     }
 
     fn recompute_clashes(&mut self, cx: &mut Context<Self>) {
-        let found = conflict::find(&self.sides());
+        let found = conflict::find(&self.sides(), &self.radar.joined);
         if found != self.radar.found {
             self.radar.found = found;
             cx.notify();
@@ -71,6 +74,9 @@ impl Workspace {
             self.radar.asking.remove(&id);
         }
         self.recompute_clashes(cx);
+        if changed || reread {
+            self.read_joined(cx);
+        }
         for (task, paths) in wanted {
             let fresh = task == id && (changed || reread);
             let read = self.radar.spans.get(&task);
@@ -79,6 +85,43 @@ impl Workspace {
                 self.read_spans(task, paths, cx);
             }
         }
+    }
+
+    /// Depois de um merge, os dois lados continuam diferentes da base nos mesmos trechos,
+    /// mas não há mais o que conflitar.
+    fn read_joined(&mut self, cx: &mut Context<Self>) {
+        let mut pairs = vec![];
+        for (task, clashes) in conflict::find(&self.sides(), &Joined::new()) {
+            for clash in clashes.values().flatten() {
+                pairs.push((task, clash.other));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        let work: Vec<_> = pairs
+            .into_iter()
+            .filter_map(|(a, b)| {
+                Some(((a, b), self.task(a)?.dir.clone(), self.task(b)?.dir.clone()))
+            })
+            .collect();
+        self.radar.joined_sent += 1;
+        let ticket = self.radar.joined_sent;
+        let work = cx.background_spawn(async move {
+            work.into_iter()
+                .filter_map(|(pair, a, b)| Some((pair, git::joined(&a, &b)?)))
+                .collect::<Joined>()
+        });
+        cx.spawn(async move |this, cx| {
+            let joined = work.await;
+            this.update(cx, |this, cx| {
+                if this.radar.joined_sent == ticket {
+                    this.radar.joined = joined;
+                    this.recompute_clashes(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn read_spans(&mut self, id: i64, paths: Vec<String>, cx: &mut Context<Self>) {
@@ -118,6 +161,7 @@ impl Workspace {
         self.radar.files.remove(&id);
         self.radar.spans.remove(&id);
         self.radar.asking.remove(&id);
+        self.radar.joined.retain(|(a, b), _| *a != id && *b != id);
         self.recompute_clashes(cx);
     }
 

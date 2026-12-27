@@ -2,6 +2,7 @@
 //! a pessoa já usa. As funções bloqueiam; chame-as fora da thread da interface.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -403,6 +404,15 @@ pub fn bare_diff(dir: &Path, base: &str, paths: &[String]) -> Result<String> {
     git(dir, &args)
 }
 
+/// Se os commits de `dir` já estão em `other`, os arquivos que `dir` ainda não commitou.
+pub fn joined(dir: &Path, other: &Path) -> Option<HashSet<String>> {
+    let head = git(other, &["rev-parse", "HEAD"]).ok()?;
+    git(dir, &["merge-base", "--is-ancestor", "HEAD", head.trim()]).ok()?;
+    let args = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"];
+    let status = git(dir, &args).ok()?;
+    Some(status.split('\0').filter_map(|l| l.get(3..)).map(Into::into).collect())
+}
+
 const MAX_COUNTED: u64 = 2 * 1024 * 1024;
 
 fn count_lines(path: &Path) -> (usize, bool) {
@@ -547,6 +557,23 @@ mod tests {
             "adicionar-testes-de-integracao-ao"
         );
         assert_eq!(slug(&"a".repeat(90)).len(), 36);
+    }
+
+    #[test]
+    fn joined_after_the_merge_and_not_before() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "a.txt", "um\n");
+        let base = head_commit(&p).unwrap();
+        let [a, b] = ["a", "b"].map(|n| create_worktree_at(&p, n, base.clone()).unwrap());
+        commit(&a.path, "a.txt", "dois\n");
+        commit(&b.path, "b.txt", "outro\n");
+        assert_eq!(joined(&a.path, &b.path), None);
+        git(&b.path, &["merge", "-q", "--no-edit", &a.branch]).unwrap();
+        assert_eq!(joined(&a.path, &b.path), Some(HashSet::new()));
+        assert_eq!(joined(&b.path, &a.path), None);
+        std::fs::write(a.path.join("a.txt"), "três\n").unwrap();
+        assert_eq!(joined(&a.path, &b.path), Some(HashSet::from(["a.txt".into()])));
     }
 
     #[test]
