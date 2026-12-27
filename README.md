@@ -145,4 +145,6 @@ Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo
 
 ## Licença
 
-[MIT](LICENSE). As fontes Inter e JetBrains Mono seguem a SIL Open Font License, em `assets/fonts/`. Os logos em `assets/agentes/` são marcas dos seus donos e servem só para identificar cada agente.
+O Enxame é gratuito para fins não comerciais. Você pode usar, modificar e compartilhar o programa gratuitamente sob os termos da [Licença de Uso Não Comercial do Enxame](LICENSE). A licença proíbe vender o programa, cobrar pelo acesso a ele ou usá-lo para desenvolver, operar ou comercializar produtos ou serviços com finalidade comercial.
+
+As fontes Inter e JetBrains Mono seguem a SIL Open Font License, em `assets/fonts/`. Os logos em `assets/agentes/` são marcas dos seus donos e servem só para identificar cada agente.
