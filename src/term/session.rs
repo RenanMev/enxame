@@ -263,6 +263,17 @@ impl Session {
         true
     }
 
+    /// A linha de comando do programa em primeiro plano; `None` se for o próprio shell.
+    pub fn foreground(&self) -> Option<Vec<String>> {
+        let group = self.master.process_group_leader()?;
+        if self.exited.load(Ordering::Acquire) || Some(group as u32) == self.pid {
+            return None;
+        }
+        let line = std::fs::read(format!("/proc/{group}/cmdline")).ok()?;
+        let args = line.split(|b| *b == 0).filter(|a| !a.is_empty());
+        Some(args.map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+    }
+
     /// Texto visível na parte ativa da tela, uma linha por linha.
     pub fn screen_text(&self) -> String {
         self.text(0)
@@ -435,6 +446,20 @@ mod tests {
         wait_closed();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(alive_in_group(pid), 0);
+    }
+
+    #[test]
+    fn the_program_in_front_is_seen_until_it_leaves() {
+        let (s, _rx) = sh("set -m; sleep 1; read x");
+        let until = |want: Option<&str>| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while s.foreground().as_ref().map(|a| a[0].as_str()) != want {
+                assert!(Instant::now() < end, "esperava {want:?}: {:?}", s.foreground());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until(Some("sleep"));
+        until(None);
     }
 
     #[test]

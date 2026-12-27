@@ -78,6 +78,21 @@ pub fn worktrees_of(project: &Path) -> PathBuf {
     project.join(".enxame")
 }
 
+/// Reconhece só a regra que o Enxame escreve, sem esperar por um FIFO.
+pub fn ignores_all(path: &Path) -> std::io::Result<bool> {
+    use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut rule = Vec::new();
+    if file.metadata()?.is_file() {
+        file.take(3).read_to_end(&mut rule)?;
+    }
+    Ok(rule == b"*\n" || rule == b"*")
+}
+
 /// Cria a pasta do Enxame, que ignora a si mesma sem mexer no `.gitignore` do projeto.
 pub fn own_folder(dir: &Path) -> Result<PathBuf> {
     let folder = worktrees_of(dir);
@@ -99,6 +114,9 @@ pub fn create_worktree(repo: &Path, title: &str) -> Result<Worktree> {
 
 /// Como `create_worktree`, mas partindo de um commit escolhido.
 pub fn create_worktree_at(repo: &Path, title: &str, base_commit: String) -> Result<Worktree> {
+    // Quem perde a disputa pelo nome poderia desfazer a criação de quem ganhou.
+    static CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = CREATE.lock();
     let parent = own_folder(repo)?;
     let base = slug(title);
     let taken = |name: &str| {
@@ -187,19 +205,54 @@ pub fn loss(path: &Path) -> Result<Loss> {
         bail!("há outro worktree dentro dele, em {tree}; remova esse primeiro");
     }
     let loose = ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"];
-    let status = git(path, &["status", "--porcelain", "-z", "--ignored", "--no-renames"])?;
-    let ignored = status
-        .split('\0')
-        .filter_map(|l| l.strip_prefix("!! "))
-        // Só os avisos dos fluxos.
-        .filter(|p| *p != ".enxame/")
-        .map(String::from)
-        .collect();
+    // O git agrupa outros arquivos ignorados junto com a caixa em `.enxame/`.
+    const SKIP_CONTROL: &str = ":(exclude).enxame/.controle/";
+    let status = git(
+        path,
+        &["status", "--porcelain", "-z", "--ignored", "--no-renames", "--", SKIP_CONTROL],
+    )?;
+    let mut ignored = vec![];
+    for name in status.split('\0').filter_map(|l| l.strip_prefix("!! ")) {
+        if name == ".enxame/" {
+            // Os avisos de um fluxo podem dividir a pasta com arquivos da pessoa.
+            let files = git(
+                path,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    ".enxame/",
+                    SKIP_CONTROL,
+                ],
+            )?;
+            ignored.extend(
+                files.split_terminator('\0').filter(|f| !flow_file(path, f)).map(String::from),
+            );
+        } else if !flow_file(path, name) {
+            ignored.push(name.to_string());
+        }
+    }
     Ok(Loss {
         files: uncommitted_count(path)?,
         commits: git(path, &loose)?.trim().parse()?,
         ignored,
     })
+}
+
+fn flow_file(path: &Path, name: &str) -> bool {
+    if name == ".enxame/.gitignore" {
+        return ignores_all(&path.join(name)).unwrap_or(false);
+    }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(".enxame/avisar-").is_some_and(number)
+        || name
+            .strip_prefix(".enxame/aviso-")
+            .and_then(|s| s.strip_suffix(".json"))
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(step, round)| number(step) && number(round))
 }
 
 pub fn uncommitted_count(path: &Path) -> Result<usize> {
@@ -494,6 +547,51 @@ mod tests {
             "adicionar-testes-de-integracao-ao"
         );
         assert_eq!(slug(&"a".repeat(90)).len(), 36);
+    }
+
+    #[test]
+    fn simultaneous_worktrees_get_distinct_names() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "a.txt", "um\n");
+        let start = std::sync::Barrier::new(4);
+        let base = head_commit(&p).unwrap();
+        let mut trees = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        create_worktree_at(&p, "Tarefa", base.clone()).unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
+        });
+        trees.sort_by(|a, b| a.branch.cmp(&b.branch));
+        for (tree, name) in trees.iter().zip(["tarefa", "tarefa-2", "tarefa-3", "tarefa-4"]) {
+            assert_eq!(tree.path, p.join(".enxame").join(name));
+            assert_eq!(tree.branch, format!("enxame/{name}"));
+            assert_eq!(current_branch(&tree.path).as_ref(), Some(&tree.branch));
+        }
+    }
+
+    #[test]
+    fn loss_reports_other_ignored_files_beside_control_and_flow_files() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "a.txt", "um\n");
+        let folder = crate::control::mailbox::prepare(&p, 1).unwrap();
+        std::fs::write(folder.join("a.pedido"), "x").unwrap();
+        assert!(loss(&p).unwrap().is_empty());
+        let own = own_folder(&p).unwrap();
+        std::fs::write(own.join("avisar-1"), "x").unwrap();
+        std::fs::write(own.join("aviso-1-2.json"), "x").unwrap();
+        assert!(loss(&p).unwrap().is_empty());
+        std::fs::write(own.join(".env"), "x").unwrap();
+        std::fs::write(own.join("avisar-1.bak"), "x").unwrap();
+        assert_eq!(loss(&p).unwrap().ignored, [".enxame/.env", ".enxame/avisar-1.bak"]);
+        std::fs::write(own.join(".gitignore"), "*\n# pessoal\n").unwrap();
+        assert!(loss(&p).unwrap().ignored.contains(&".enxame/.gitignore".into()));
     }
 
     #[test]

@@ -436,6 +436,23 @@ fn query_shell_path() -> Option<String> {
     result
 }
 
+/// O agente que uma linha de comando está rodando. Os feitos em Node aparecem como
+/// `node /pasta/agente`.
+pub fn running<'a>(args: &[String], known: &'a [Harness]) -> Option<&'a Harness> {
+    fn name(arg: &str) -> &str {
+        let last = arg.rsplit('/').next().unwrap_or(arg);
+        last.split_whitespace().next().unwrap_or("")
+    }
+    let find = |arg: &String| known.iter().find(|h| name(arg) == name(&h.command));
+    let program = args.first().filter(|a| !name(a).is_empty())?;
+    let script = || {
+        ["node", "bun", "deno", "python3", "bash", "sh"]
+            .contains(&name(program))
+            .then(|| args[1..].iter().find(|a| !a.starts_with('-')))?
+    };
+    find(program).or_else(|| find(script()?))
+}
+
 pub fn find_program(command: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
     let runnable =
@@ -468,6 +485,21 @@ pub fn shorten_home(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_opened_by_hand_are_recognized() {
+        let known = builtin();
+        let run = |line: &str| {
+            let args: Vec<String> = line.split('|').map(Into::into).collect();
+            running(&args, &known).map(|h| h.id.clone())
+        };
+        assert_eq!(run("claude").as_deref(), Some("claude"));
+        assert_eq!(run("/usr/bin/codex|resume|--last").as_deref(), Some("codex"));
+        assert_eq!(run("node|--no-warnings|/opt/bin/gemini").as_deref(), Some("gemini"));
+        assert_eq!(run("vim|claude"), None);
+        assert_eq!(run("bash"), None);
+        assert_eq!(run(""), None);
+    }
 
     #[test]
     fn bash_prompt_shows_the_project() {

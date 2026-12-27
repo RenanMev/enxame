@@ -227,6 +227,7 @@ impl Render for Workspace {
                             ),
                     ),
             )
+            .children(self.render_open_ask(cx))
             .children(self.render_modal(cx))
             .children(self.render_toast(cx))
     }
@@ -648,18 +649,18 @@ impl Workspace {
                     div().max_w(px(90.)).truncate().text_size(px(12.)).text_color(faint()).child(p)
                 }))
             })
-            // Dentro do projeto o sinal fica no recuo: os botões do hover cobrem a direita.
-            // Sem sinal, o recuo mostra o logo do agente.
-            .children(match self.render_clash_mark(id, place) {
-                mark if in_active => mark,
-                mark => mark
-                    .or_else(|| {
-                        let icon = task_icon(&task.harness)?.size(px(13.));
-                        Some(icon.text_color(faint()).into_any_element())
-                    })
-                    .map(|m| {
-                        div().absolute().left(px(12.)).top(px(11.)).child(m).into_any_element()
-                    }),
+            .children(self.render_clash_mark(id, place).map(|m| {
+                // Com o mouse em cima, quem aparece é o que vem com os botões.
+                div()
+                    .flex_none()
+                    .child(m)
+                    .when(!in_active, |d| d.group_hover(group.clone(), |s| s.opacity(0.)))
+            }))
+            .when(!in_active, |d| {
+                d.children(task_icon(&self.shown_harness(task)).map(|icon| {
+                    let icon = icon.size(px(13.)).text_color(faint());
+                    div().absolute().left(px(12.)).top(px(11.)).child(icon)
+                }))
             })
             .when(!in_active, |d| {
                 d.child(div().flex_none().group_hover(group.clone(), |s| s.opacity(0.)).map(|d| {
@@ -680,6 +681,11 @@ impl Workspace {
                         .opacity(0.)
                         .group_hover(group, |s| s.opacity(1.))
                         .flex()
+                        .items_center()
+                        // Os botões cobrem o sinal de conflito da linha: ele vem junto.
+                        .children(
+                            self.render_clash_mark(id, "botoes").map(|m| div().px(px(6.)).child(m)),
+                        )
                         .children(self.compare_row_button(id, cx))
                         .child(
                             icon_button(
@@ -745,14 +751,10 @@ impl Workspace {
             .flat_map(|s| s.tabs.iter().enumerate())
             .map(|(i, tab)| {
                 let on = set.is_some_and(|s| s.active == i);
-                let label: SharedString = if tab.agent {
-                    let name = self.harness(&task.harness).name;
-                    match &task.model {
-                        Some(model) => format!("{name} · {model}").into(),
-                        None => name.into(),
-                    }
-                } else {
-                    tab.label.clone()
+                let name = self.tab_name(task, tab);
+                let label: SharedString = match &task.model {
+                    Some(model) if tab.agent => format!("{name} · {model}").into(),
+                    _ => name,
                 };
                 let group = SharedString::from(format!("aba-{i}"));
                 div()
@@ -778,8 +780,8 @@ impl Workspace {
                     ))
                     .children(self.render_command_mark(&tab.view, cx))
                     .children(
-                        agent_icon(&task.harness)
-                            .filter(|_| tab.agent)
+                        self.tab_harness(task, tab)
+                            .and_then(|id| agent_icon(&id))
                             .map(|i| div().mr(px(3.)).child(i.size(px(13.)))),
                     )
                     .child(label)
@@ -1033,7 +1035,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(px(14.))
-                        .child(toast.text)
+                        .child(div().min_w_0().child(toast.text))
                         .children(toast.action.map(|(label, run)| {
                             secondary(
                                 "aviso-acao",

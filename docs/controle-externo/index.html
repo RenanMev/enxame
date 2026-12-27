@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enxame: CLI ou MCP?</title>
+<style>
+@font-face { font-family: Inter; src: local("Inter"), url(../../assets/fonts/Inter-Regular.otf); font-weight: 400; }
+@font-face { font-family: Inter; src: local("Inter Medium"), url(../../assets/fonts/Inter-Medium.otf); font-weight: 500 700; }
+@font-face { font-family: "JetBrains Mono"; src: local("JetBrains Mono"), url(../../assets/fonts/JetBrainsMono-Regular.ttf); }
+:root {
+  color-scheme: dark;
+  --base: #0b0b0c; --raised: #131314; --selected: #202022; --line: #1c1c1e; --strong: #2d2d30;
+  --text: #dededf; --muted: #97979c; --green: #8db89a; --coral: #d99a88;
+  --mono: "JetBrains Mono", ui-monospace, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--base); color: var(--text); font: 16px/1.6 Inter, system-ui, sans-serif; accent-color: var(--text); }
+main { max-width: 1080px; margin: 0 auto; padding: 72px 28px 96px; }
+h1 { font-size: clamp(2rem, 5vw, 3.25rem); line-height: 1.1; letter-spacing: -.03em; font-weight: 500; margin: 0 0 20px; max-width: 17ch; text-wrap: balance; }
+h2 { font-size: 1.5rem; line-height: 1.25; letter-spacing: -.015em; font-weight: 500; margin: 0 0 8px; text-wrap: balance; }
+h3 { font-size: 1rem; font-weight: 500; margin: 0 0 6px; }
+p { margin: 0 0 14px; max-width: 68ch; text-wrap: pretty; }
+section { margin-top: 80px; }
+.sub { color: var(--muted); margin-bottom: 28px; }
+.lead { font-size: 1.125rem; }
+code, pre { font-family: var(--mono); font-size: .8125rem; }
+p code, li code, td code { background: var(--raised); padding: 2px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { padding: 0; font-weight: 500; margin-bottom: 10px; }
+
+.try { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 28px; }
+.pick label { display: flex; gap: 10px; align-items: center; min-height: 44px; padding: 0 12px; border-radius: 6px; cursor: pointer; color: var(--muted); }
+.pick label:hover { background: var(--raised); }
+.pick label:has(:checked) { background: var(--selected); color: var(--text); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--strong); border-radius: 10px; overflow: hidden; }
+.pair > div { padding: 18px 20px; min-width: 0; min-height: 250px; }
+.pair > div + div { border-left: 1px solid var(--strong); }
+.pair h3 { color: var(--muted); font-size: .875rem; margin-bottom: 12px; }
+.out { color: var(--green); margin-top: 14px; }
+.after { margin-top: 20px; min-height: 110px; }
+
+.weigh { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 48px; align-items: start; }
+.crit { display: grid; grid-template-columns: minmax(0, 1fr) 150px 20px; gap: 4px 16px; align-items: center; padding: 14px 0; border-top: 1px solid var(--line); }
+.crit input { width: 100%; }
+.crit output { font-variant-numeric: tabular-nums; text-align: right; }
+.crit small { grid-column: 1 / -1; color: var(--muted); font-size: .875rem; line-height: 1.5; }
+.score { position: sticky; top: 24px; background: var(--raised); border-radius: 10px; padding: 22px; }
+.bar { margin: 16px 0; }
+.bar div { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.bar i { display: block; height: 8px; border-radius: 4px; background: var(--muted); margin-top: 6px; transform-origin: left; transition: transform .2s ease-out; }
+.bar.win i { background: var(--green); }
+.score p { font-size: .9375rem; min-height: 6.4em; }
+.btns { display: flex; flex-wrap: wrap; gap: 8px; }
+button { font: inherit; font-size: .875rem; min-height: 40px; color: var(--text); background: var(--selected); border: 1px solid var(--strong); border-radius: 6px; padding: 0 14px; cursor: pointer; }
+button:hover { background: var(--strong); }
+button.main { background: var(--text); color: var(--base); border-color: var(--text); font-weight: 500; }
+button.main:hover { background: #c4c4c8; }
+
+.map { display: grid; grid-template-columns: 1fr 32px 1fr 32px 1.1fr 32px 1.1fr; align-items: center; }
+.col { display: grid; gap: 12px; }
+.box { border: 1px solid var(--strong); border-radius: 8px; padding: 14px; font-size: .875rem; line-height: 1.5; color: var(--muted); }
+.box b { display: block; color: var(--text); font-weight: 500; font-size: .9375rem; }
+.box.new { border-color: var(--green); }
+.arrow { text-align: center; color: var(--muted); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 560px; }
+th, td { text-align: left; vertical-align: top; padding: 12px 20px 12px 0; border-top: 1px solid var(--line); }
+th { font-weight: 500; }
+thead th { color: var(--muted); font-size: .875rem; border: 0; }
+.free { color: var(--green); } .ask, .never { color: var(--coral); }
+ol, ul { padding-left: 1.3em; margin: 0; max-width: 72ch; }
+li { margin-bottom: 16px; padding-left: 6px; }
+.decide { display: grid; grid-template-columns: 1fr 1fr; gap: 36px; }
+.decide label { display: flex; gap: 10px; padding: 8px 0; cursor: pointer; }
+.decide input { margin-top: 6px; flex: none; }
+#order { background: var(--raised); border-radius: 10px; padding: 18px 20px; margin: 24px 0 14px; }
+@supports not (accent-color: red) {
+  input[type=range] { appearance: none; height: 6px; border-radius: 3px; background: var(--strong); }
+}
+@media (max-width: 860px) {
+  main { padding: 44px 18px 72px; } section { margin-top: 60px; }
+  .try, .weigh, .decide, .pair { grid-template-columns: minmax(0, 1fr); }
+  .pair > div { min-height: 0; }
+  .pair > div + div { border-left: 0; border-top: 1px solid var(--strong); }
+  .score { position: static; }
+  .map { grid-template-columns: 1fr; gap: 8px; } .arrow { transform: rotate(90deg); }
+}
+@media (max-width: 480px) { .crit { grid-template-columns: minmax(0, 1fr) 100px 16px; } }
+@media (prefers-reduced-motion: reduce) { .bar i { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Comece pelo CLI. Ponha o MCP por cima depois.</h1>
+  <p class="lead">Os dois permitem que um agente abra terminais, mande pedidos a outro agente e leia o resultado. O CLI ganha como primeiro passo: serve a qualquer agente, ao seu shell e aos fluxos, e o Enxame já tem um embrião dele, o <code>enxame avisar</code>.</p>
+  <p>O MCP é melhor em dois pontos: o agente recebe os parâmetros já descritos, e o servidor costuma rodar fora do isolamento aplicado aos comandos. Como os dois usariam o mesmo núcleo, fazer o CLI primeiro não desperdiça trabalho.</p>
+</header>
+
+<section>
+  <h2>O mesmo pedido nos dois</h2>
+  <p class="sub">Escolha uma ação. Os comandos e as respostas são exemplos da proposta; ainda não existem.</p>
+  <div class="try">
+    <fieldset class="pick" id="actions"><legend>Um agente quer…</legend></fieldset>
+    <div aria-live="polite">
+      <div class="pair">
+        <div><h3>CLI</h3><pre id="cli"></pre><pre class="out" id="cliOut"></pre></div>
+        <div><h3>MCP</h3><pre id="mcp"></pre><pre class="out" id="mcpOut"></pre></div>
+      </div>
+      <div class="after"><h3>O que acontece no Enxame</h3><p id="effect"></p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Mude os pesos e veja se a resposta muda</h2>
+  <p class="sub">As notas, de 1 a 5, são a minha avaliação depois de ler o código, não medições. Os pesos, você decide: 0 ignora o critério.</p>
+  <div class="weigh">
+    <div id="criteria"></div>
+    <div class="score">
+      <h3 id="winner" aria-live="polite"></h3>
+      <div class="bar" id="barCli"><div><span>CLI</span><span></span></div><i></i></div>
+      <div class="bar" id="barMcp"><div><span>MCP</span><span></span></div><i></i></div>
+      <p id="why"></p>
+      <div class="btns">
+        <button type="button" data-preset="mine">Pesos sugeridos</button>
+        <button type="button" data-preset="agents">Só agentes usam</button>
+        <button type="button" data-preset="equal">Tudo igual</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Como se encaixa no código</h2>
+  <p class="sub">Em verde, o que seria novo. As regras ficam no núcleo, para valerem igual nos dois caminhos.</p>
+  <div class="map">
+    <div class="col">
+      <div class="box"><b>Agentes</b>Claude, Codex, Cursor, Gemini…</div>
+      <div class="box"><b>Você e scripts</b>Shell, etapas de comando</div>
+    </div>
+    <div class="arrow" aria-hidden="true">→</div>
+    <div class="col">
+      <div class="box new"><b>CLI</b><code>enxame enviar</code></div>
+      <div class="box new"><b>MCP</b><code>enxame mcp</code>, por stdio</div>
+    </div>
+    <div class="arrow" aria-hidden="true">→</div>
+    <div class="box new"><b>Núcleo de controle</b>Troca arquivos em <code>.enxame/</code>. Identifica o terminal, confere permissão e limites.</div>
+    <div class="arrow" aria-hidden="true">→</div>
+    <div class="box"><b>O que já existe</b><code>create_task</code>, a fila, <code>TerminalView::deliver</code>, <code>git::changes</code></div>
+  </div>
+</section>
+
+<section>
+  <h2>O que um agente poderia fazer</h2>
+  <p class="sub">O risco maior não está no CLI nem no MCP: está em um agente dar ordens a outro. Um texto malicioso lido por um deles poderia se espalhar.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Ação</th><th>Regra proposta</th><th>Motivo</th></tr></thead>
+    <tbody>
+      <tr><th>Listar, ler, ver mudanças</th><td class="free">Livre no mesmo projeto</td><td>Não altera nada. Outros projetos ficam invisíveis.</td></tr>
+      <tr><th>Mandar pedido</th><td class="free">Livre no mesmo projeto, pela fila</td><td>A fila já espera o agente terminar e não envia por cima de pergunta ou rascunho. O pedido chega com o nome de quem mandou.</td></tr>
+      <tr><th>Abrir terminal</th><td class="ask">Você confirma</td><td>Gasta sua assinatura. Também precisa de um limite de terminais por agente, e um terminal aberto por agente não abre outros.</td></tr>
+      <tr><th>Responder permissão de outro agente</th><td class="never">Nunca</td><td>Seria um agente aprovando o outro no seu lugar.</td></tr>
+      <tr><th>Remover terminal, push, PR</th><td class="never">Fora do controle externo</td><td>Continua no seu clique, como hoje.</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section>
+  <h2>Ordem de construção</h2>
+  <p class="sub">Cada passo já serve sozinho; dá para parar em qualquer um.</p>
+  <ol>
+    <li><b>Núcleo e leitura.</b> A troca de arquivos, a identificação por terminal e os comandos <code>listar</code>, <code>ler</code> e <code>mudancas</code>. Já mostra se o caminho funciona em cada agente, sem risco.</li>
+    <li><b>Enviar e esperar.</b> <code>enviar</code> usa a fila atual. <code>esperar</code> tem prazo e avisa se o agente parou numa pergunta.</li>
+    <li><b>Abrir terminal.</b> Com a sua confirmação. Hoje <code>create_task</code> troca a tela para o terminal novo; aqui ele precisa abrir em segundo plano.</li>
+    <li><b>MCP.</b> <code>enxame mcp</code> expõe as mesmas ações. Vale fazer se os agentes errarem os comandos ou se precisarem dele em modo somente leitura.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>O que pode mudar esta recomendação</h2>
+  <p class="sub">O isolamento já foi testado; os outros dois continuam valendo.</p>
+  <ul>
+    <li><b>Isolamento dos agentes.</b> Testado no Codex, no Cursor e no Claude Code. O socket é bloqueado no Codex e no Claude; arquivos em <code>.enxame/</code> funcionam nos três, menos em modo somente leitura. Por isso o núcleo usa arquivos.</li>
+    <li><b>Configuração do MCP.</b> Cada agente registra servidores do seu jeito. O Enxame teria de tratar os sete agentes que já traz, e os que você criar ficariam por sua conta.</li>
+    <li><b>Estado deduzido da tela.</b> O Enxame adivinha se um agente terminou, e pode errar. <code>esperar</code> herda esse limite nos dois caminhos.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Decida e me mande</h2>
+  <p class="sub">O texto abaixo muda com as suas escolhas. Copie e cole no terminal.</p>
+  <form class="decide" id="decide">
+    <fieldset><legend>Caminho</legend>
+      <label><input type="radio" name="path" value="both" checked><span>CLI primeiro, MCP depois (recomendado)</span></label>
+      <label><input type="radio" name="path" value="cli"><span>Só o CLI</span></label>
+      <label><input type="radio" name="path" value="mcp"><span>MCP primeiro</span></label>
+    </fieldset>
+    <fieldset><legend>Agentes podem</legend>
+      <label><input type="checkbox" name="send" checked><span>Mandar pedidos a outros agentes do projeto</span></label>
+      <label><input type="checkbox" name="open" checked><span>Abrir terminais, com a minha confirmação</span></label>
+    </fieldset>
+  </form>
+  <pre id="order"></pre>
+  <div class="btns"><button type="button" class="main" id="copy">Copiar pedido</button><span id="copied" role="status"></span></div>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+const actions = [
+  { name: "Ver quem está aberto",
+    cli: "enxame listar", cliOut: "3  Login     claude  trabalhando\n4  Testes    codex   terminou\n5  Revisão   claude  precisa de você",
+    mcp: ["listar_terminais", {}], mcpOut: [{ id: 3, nome: "Login", agente: "claude", estado: "trabalhando" }, "…"],
+    effect: "Nada muda na tela. A lista traz só os terminais do projeto de quem perguntou." },
+  { name: "Mandar um pedido",
+    cli: "enxame enviar 4 \\\n  'Cubra o login com testes'", cliOut: "Na fila do terminal 4, posição 1.",
+    mcp: ["enviar_pedido", { terminal: 4, texto: "Cubra o login com testes" }], mcpOut: { fila: 1 },
+    effect: "O pedido entra na fila que já existe (Ctrl Shift L), marcado com quem mandou. Sai quando o agente 4 estiver livre, e você pode editar ou apagar antes." },
+  { name: "Esperar terminar",
+    cli: "enxame esperar 4 --ate 5m", cliOut: "O terminal 4 terminou.",
+    mcp: ["esperar_terminal", { terminal: 4, ate_segundos: 300 }], mcpOut: { estado: "terminou" },
+    effect: "Quem pediu fica parado até o prazo. Se o agente 4 fizer uma pergunta, a espera acaba com esse aviso, e a resposta continua sendo sua." },
+  { name: "Ler o resultado",
+    cli: "enxame ler 4 --linhas 40", cliOut: "12 testes passaram.\nFalta cobrir a senha expirada.",
+    mcp: ["ler_terminal", { terminal: 4, linhas: 40 }], mcpOut: { texto: "12 testes passaram.\nFalta cobrir a senha expirada." },
+    effect: "Devolve o fim do texto do terminal. Vai marcado como conteúdo de outro agente, para ser lido como informação e não como ordem." },
+  { name: "Ver o que mudou",
+    cli: "enxame mudancas 4", cliOut: "M  src/login.rs        +12 -3\nA  tests/login.rs      +88",
+    mcp: ["ver_mudancas", { terminal: 4 }], mcpOut: [{ arquivo: "src/login.rs", mais: 12, menos: 3 }, "…"],
+    effect: "Usa a mesma comparação do painel Alterações, a partir do commit em que o worktree nasceu." },
+  { name: "Abrir outro agente",
+    cli: "enxame abrir --agente codex \\\n  --nome Testes 'Cubra o login'", cliOut: "Confirmado. Terminal 6 aberto.",
+    mcp: ["abrir_terminal", { agente: "codex", nome: "Testes", pedido: "Cubra o login" }], mcpOut: { terminal: 6 },
+    effect: "O Enxame mostra o pedido e espera você confirmar. Depois cria o worktree e abre o agente em segundo plano, sem tirar você do terminal atual." },
+];
+
+actions.forEach((a, i) => {
+  const label = document.createElement("label");
+  const input = Object.assign(document.createElement("input"), { type: "radio", name: "action", value: i, checked: i === 1 });
+  label.append(input, a.name);
+  $("actions").append(label);
+});
+function showAction() {
+  const a = actions[document.querySelector("[name=action]:checked").value];
+  $("cli").textContent = "$ " + a.cli;
+  $("cliOut").textContent = a.cliOut;
+  $("mcp").textContent = a.mcp[0] + "\n" + JSON.stringify(a.mcp[1], null, 2);
+  $("mcpOut").textContent = JSON.stringify(a.mcpOut, null, 2);
+  $("effect").textContent = a.effect;
+}
+$("actions").addEventListener("change", showAction);
+
+// nome, nota do CLI, nota do MCP, motivo, pesos: sugeridos / só agentes
+const criteria = [
+  ["Alcance", 5, 3, "O CLI serve a qualquer agente com shell, a você e a scripts. O MCP depende de cada agente aceitar e ser configurado.", 5, 2],
+  ["Esforço para fazer e manter", 4, 3, "O binário já trata um subcomando. O MCP soma o protocolo e a configuração de cada agente.", 3, 2],
+  ["Funcionar no isolamento", 2, 4, "Comandos do agente podem rodar isolados. O servidor MCP costuma rodar fora disso.", 3, 5],
+  ["Agente acertar a chamada", 3, 5, "O MCP descreve cada parâmetro. No CLI, o agente precisa ler a ajuda e cuidar das aspas.", 3, 5],
+  ["Permissão por ação", 3, 4, "No MCP, cada ação é uma ferramenta separada. No CLI, depende de regras sobre o texto do comando.", 3, 5],
+  ["Pouco contexto gasto", 5, 3, "O CLI só ocupa contexto quando é usado. As ferramentas MCP podem ocupar desde o início, conforme o agente.", 2, 2],
+  ["Você usar e depurar", 5, 1, "O CLI roda direto no seu shell. O MCP precisa de um cliente.", 3, 0],
+];
+criteria.forEach(([name, cli, mcp, why, weight], i) => {
+  const row = document.createElement("div");
+  row.className = "crit";
+  row.innerHTML = `<label for="w${i}">${name}</label><input type="range" id="w${i}" min="0" max="5" value="${weight}" aria-describedby="d${i}"><output for="w${i}"></output><small id="d${i}">CLI ${cli}, MCP ${mcp}. ${why}</small>`;
+  $("criteria").append(row);
+});
+const fmt = n => n.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+function weigh() {
+  let cli = 0, mcp = 0, total = 0, gaps = [];
+  criteria.forEach(([name, c, m], i) => {
+    const w = +$("w" + i).value;
+    $("w" + i).nextElementSibling.value = w;
+    cli += c * w; mcp += m * w; total += w;
+    gaps.push([name, (c - m) * w]);
+  });
+  const a = total ? cli / total : 0, b = total ? mcp / total : 0, diff = cli - mcp;
+  for (const [id, v, win] of [["barCli", a, diff > 0], ["barMcp", b, diff < 0]]) {
+    $(id).classList.toggle("win", win);
+    $(id).querySelector("span:last-child").textContent = fmt(v);
+    $(id).querySelector("i").style.transform = `scaleX(${v / 5})`;
+  }
+  if (!diff) {
+    $("winner").textContent = total ? "Empate" : "Sem pesos";
+    $("why").textContent = total ? "Com estes pesos, os dois se equivalem. O CLI desempata por já ter um começo no código." : "Dê peso a pelo menos um critério.";
+    return;
+  }
+  const side = Math.sign(diff);
+  const top = gaps.filter(g => g[1] * side > 0).sort((x, y) => (y[1] - x[1]) * side).slice(0, 2).map(g => g[0].toLowerCase());
+  $("winner").textContent = (diff > 0 ? "CLI" : "MCP") + (Math.abs(a - b) < .3 ? " por pouco" : " na frente");
+  $("why").textContent = `O que mais pesou: ${top.join(" e ")}.` + (diff < 0 ? " Se é este o seu caso, comece pelo MCP; o núcleo é o mesmo." : "");
+}
+$("criteria").addEventListener("input", weigh);
+document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => {
+  criteria.forEach((c, i) => $("w" + i).value = { mine: c[4], agents: c[5], equal: 3 }[b.dataset.preset]);
+  weigh();
+}));
+
+function order() {
+  const f = $("decide").elements;
+  const path = {
+    both: "Implemente o controle externo do Enxame começando pelo CLI, com o núcleo pronto para receber o MCP depois.",
+    cli: "Implemente o controle externo do Enxame só pelo CLI.",
+    mcp: "Implemente o controle externo do Enxame começando pelo MCP, com o núcleo separado.",
+  }[f.path.value];
+  const can = ["listar, ler e ver mudanças"];
+  if (f.send.checked) can.push("mandar pedidos pela fila e esperar");
+  if (f.open.checked) can.push("abrir terminais com a minha confirmação");
+  $("order").textContent = `${path}\nAgentes podem: ${can.join("; ")}. Só no mesmo projeto.\nNunca: responder permissões de outro agente, remover terminais, fazer push ou abrir PR.\nAntes de tudo, teste se o acesso funciona dentro do isolamento de cada agente instalado.`;
+  $("copied").textContent = "";
+}
+$("decide").addEventListener("change", order);
+$("decide").addEventListener("submit", e => e.preventDefault());
+$("copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("order").textContent);
+    $("copied").textContent = "Copiado.";
+  } catch {
+    getSelection().selectAllChildren($("order"));
+    $("copied").textContent = "Texto selecionado. Use Ctrl C.";
+  }
+});
+showAction(); weigh(); order();
+</script>
+</body>
+</html>

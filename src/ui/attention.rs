@@ -18,6 +18,7 @@ use gpui_kit_assets::IconName as Lucide;
 
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
+    control::{rules, State},
     harness,
     queue::{Next, Queue, Request, Signals},
     store::Task,
@@ -33,6 +34,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-shift-l", ToggleQueue, Some("Workspace"))]);
 }
 
+/// Quanto esperar a colagem aparecer no campo do agente.
+const LANDING: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(15);
 const STALE: Duration = Duration::from_secs(5 * 60);
 
@@ -58,6 +61,8 @@ pub struct Attention {
     expanded: HashSet<i64>,
     /// Menus de setas com a escolha a caminho: um segundo clique não anda junto.
     moving: HashSet<i64>,
+    /// Pedidos de outro agente colados, à espera de aparecerem no campo.
+    landing: HashMap<i64, Request>,
     in_front: bool,
     /// Só existe com algo ativo e a janela à frente.
     clock: Option<Job<()>>,
@@ -98,7 +103,55 @@ impl Workspace {
         Some(self.terminals.get(&task)?.tabs.iter().find(|t| t.agent)?.view.clone())
     }
 
-    fn takes_queue(&self, task: i64) -> bool {
+    /// Como o terminal está para quem espera por ele, contando a fila.
+    pub fn control_state(&self, task: i64, cx: &App) -> State {
+        let now = Instant::now();
+        let open_for = self
+            .agent_view(task)
+            .and_then(|v| self.attention.opened_at.get(&v.entity_id()))
+            .map(|t| now.duration_since(*t));
+        let mut status = self.status(task, cx);
+        if self.attention.landing.contains_key(&task) && !matches!(status, Some(Status::Exited(_)))
+        {
+            return State::Working;
+        }
+        // Mexer nas setas tira o estado de pergunta, com o menu ainda aberto.
+        if matches!(status, Some(Status::Idle | Status::Done))
+            && self.agent_view(task).is_some_and(|v| v.read(cx).asking())
+        {
+            status = Some(Status::NeedsReply);
+        }
+        rules::state(status, self.attention.queues.get(&task), open_for, now)
+    }
+
+    /// A posição de um pedido igual que ainda não saiu. Quem não recebeu a resposta a
+    /// tempo repete o comando, e o agente não deve fazer o trabalho duas vezes.
+    pub fn already_queued(&self, task: i64, text: &str, cx: &App) -> Option<(usize, bool)> {
+        let queue = self.attention.queues.get(&task)?;
+        let at = queue.items.iter().position(|p| p.text == text)?;
+        Some((at + 1, queue.paused || !self.is_running(task, cx)))
+    }
+
+    /// A aba de um agente encerrado continua aberta, mostrando o fim.
+    fn is_running(&self, task: i64, cx: &App) -> bool {
+        !matches!(self.status(task, cx), None | Some(Status::Exited(_)))
+    }
+
+    pub fn waiting_in_queue(&self, task: i64) -> usize {
+        self.attention.queues.get(&task).map_or(0, |q| q.items.len())
+    }
+
+    /// Põe no fim da fila um pedido que não veio do campo. Diz a posição e se está pausada.
+    pub fn enqueue(&mut self, task: i64, text: String, cx: &App) -> anyhow::Result<(usize, bool)> {
+        let id = self.store.enqueue(task, &text)?;
+        let open = self.is_running(task, cx);
+        let queue = self.attention.queues.entry(task).or_default();
+        queue.items.push(Request { id, text });
+        queue.paused |= !open;
+        Ok((queue.items.len(), queue.paused))
+    }
+
+    pub fn takes_queue(&self, task: i64) -> bool {
         self.task(task)
             .is_some_and(|t| t.harness != harness::TERMINAL && t.harness != harness::FLOW)
     }
@@ -139,6 +192,9 @@ impl Workspace {
 
         let mut upcoming: Option<Duration> = None;
         for id in self.attention.queues.keys().copied().collect::<Vec<_>>() {
+            if self.attention.landing.contains_key(&id) {
+                continue;
+            }
             let view = self.agent_view(id);
             let signals = Signals {
                 status: view.as_ref().map(|v| v.read(cx).status()),
@@ -413,12 +469,119 @@ impl Workspace {
         view: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) {
+        if self.attention.landing.contains_key(&task) {
+            return;
+        }
+        if rules::is_signed(&request.text) {
+            self.land(task, request, view, cx);
+        } else {
+            self.send_as_person(task, request, view, cx);
+        }
+    }
+
+    fn send_as_person(
+        &mut self,
+        task: i64,
+        request: &Request,
+        view: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
         let result = view.update(cx, |v, cx| v.deliver(&request.text, false, cx));
+        self.note_delivery(task, request.id, result, cx);
+    }
+
+    /// O pedido de outro agente nunca pode responder uma pergunta. Cola a assinatura, sem
+    /// quebra de linha, que um menu tomaria por Enter; vendo-a no campo, cola o resto; e só
+    /// vendo o fim dele dá o Enter.
+    fn land(
+        &mut self,
+        task: i64,
+        request: &Request,
+        view: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        if !view.read(cx).takes_paste() {
+            return self.not_landed(task, request, Delivery::Unseen, cx);
+        }
+        let (head, rest) = request.text.split_once('\n').unwrap_or((&request.text, ""));
+        let mut rest = Some(rest.to_string()).filter(|r| !r.is_empty());
+        let mut pasted = match view.update(cx, |v, cx| v.paste_for_app(head, false, cx)) {
+            Ok(p) => p,
+            Err(refusal) => return self.note_delivery(task, request.id, refusal, cx),
+        };
+        self.attention.landing.insert(task, request.clone());
+        let (request, view) = (request.clone(), view.clone());
+        cx.spawn(async move |this, cx| {
+            let mut start = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let done = this.update(cx, |this, cx| {
+                    let seen = if this.still_wanted(task, &request, &view) {
+                        view.read(cx).landed(&pasted)
+                    } else {
+                        Some(Delivery::Draft)
+                    };
+                    let result = match (seen, rest.take()) {
+                        (Some(Delivery::Sent), Some(rest)) => {
+                            view.update(cx, |v, _| v.paste_rest(&mut pasted, &rest));
+                            start = Instant::now();
+                            return false;
+                        }
+                        (Some(Delivery::Sent), None) => view.update(cx, |v, cx| v.press_enter(cx)),
+                        (Some(refusal), _) => refusal,
+                        (None, _) if start.elapsed() > LANDING => Delivery::Unseen,
+                        (None, back) => {
+                            rest = back;
+                            return false;
+                        }
+                    };
+                    this.attention.landing.remove(&task);
+                    if result == Delivery::Sent {
+                        this.note_delivery(task, request.id, result, cx);
+                    } else {
+                        this.not_landed(task, &request, result, cx);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Enquanto o texto chegava, a pessoa pode ter apagado, editado ou pausado o pedido, ou
+    /// fechado o agente.
+    fn still_wanted(&self, task: i64, request: &Request, view: &Entity<TerminalView>) -> bool {
+        self.agent_view(task).as_ref() == Some(view)
+            && self.attention.queues.get(&task).is_some_and(|q| {
+                !q.paused && q.held != Some(request.id) && q.items.contains(request)
+            })
+    }
+
+    fn not_landed(&mut self, task: i64, request: &Request, why: Delivery, cx: &mut Context<Self>) {
+        // Tentar de novo sozinho poderia repetir o que ficou colado.
+        self.pause_queue(task);
+        let queued = self.attention.queues.get(&task).is_some_and(|q| q.items.contains(request));
+        if queued {
+            self.note_delivery(task, request.id, why, cx);
+        }
+        self.say(
+            "Não confirmei a entrega do pedido de outro agente. Se ele já chegou, apague-o da \
+             fila; senão, limpe o campo do agente e envie de novo.",
+            true,
+            cx,
+        );
+    }
+
+    fn note_delivery(&mut self, task: i64, id: i64, result: Delivery, cx: &mut Context<Self>) {
         let Some(queue) = self.attention.queues.get_mut(&task) else { return };
         let changed = queue.refusal != Some(result);
-        queue.result(request.id, result, Instant::now());
+        queue.result(id, result, Instant::now());
         if result == Delivery::Sent {
-            if let Err(e) = self.store.dequeue(request.id) {
+            if let Err(e) = self.store.dequeue(id) {
                 self.say(format!("Enviei, mas não tirei da fila gravada: {e:#}"), true, cx);
             }
         }
@@ -446,7 +609,11 @@ impl Workspace {
             self.say("O agente foi encerrado. Reabra para enviar.", false, cx);
             return;
         }
-        self.send_queued(task, &request, &view, cx);
+        if self.attention.landing.contains_key(&task) {
+            return;
+        }
+        // Foi a pessoa que mandou, olhando para o terminal.
+        self.send_as_person(task, &request, &view, cx);
         match self.attention.queues.get(&task).and_then(|f| f.refusal) {
             Some(Delivery::Asking) => {
                 self.say("O agente fez uma pergunta. Responda antes de enviar.", false, cx)
@@ -652,6 +819,9 @@ impl Workspace {
 
         let state = match queue {
             _ if n == 0 => "",
+            Some(f) if f.paused && f.refusal == Some(Delivery::Unseen) => {
+                "pausada: o pedido não apareceu no agente; confira antes de retomar"
+            }
             Some(f) if f.paused => "pausada: retome para enviar",
             Some(f) if f.refusal == Some(Delivery::Draft) => {
                 "esperando: há texto digitado no terminal"

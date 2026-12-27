@@ -17,8 +17,10 @@ use super::{
     commands::Comandos,
     compare::Launcher,
     conflict::Radar,
+    control::Control,
     delivery::Entrega,
     flows::{Drag, Editor},
+    guests::Guests,
     harnesses::HarnessForm,
     modals::{Modal, NewTaskForm},
     panels::Panels,
@@ -227,6 +229,7 @@ pub struct Workspace {
     pub start: Launcher,
     pub archive: Arquivo,
     pub radar: Radar,
+    pub guests: Guests,
     pub commands: Comandos,
     pub panels: Panels,
     /// O que já está gravado, para só escrever quando algo mudar.
@@ -239,6 +242,7 @@ pub struct Workspace {
     _poll: Job<()>,
     pub attention: super::attention::Attention,
     pub usage: super::usage::Usage,
+    pub control: Control,
 }
 
 impl Workspace {
@@ -309,6 +313,7 @@ impl Workspace {
             start: Launcher::default(),
             archive,
             radar: Radar::default(),
+            guests: Guests::default(),
             commands: Comandos::default(),
             panels: Panels::new(cx),
             saved: prefs,
@@ -319,8 +324,10 @@ impl Workspace {
             _poll: poll,
             attention: Default::default(),
             usage: Default::default(),
+            control: Default::default(),
         };
         this.detect(cx);
+        this.watch_guests(cx);
         this.load_totals(cx);
         if this.changes_open {
             this.refresh_changes(cx);
@@ -330,6 +337,7 @@ impl Workspace {
         this.load_prompts(cx);
         this.start_attention(window, cx);
         this.start_usage(window, cx);
+        this.start_control(window, cx);
         if let Some(w) = warning {
             this.say(w, true, cx);
         }
@@ -581,7 +589,7 @@ impl Workspace {
     pub fn open_terminal(
         &mut self,
         task: i64,
-        launch: Launch,
+        mut launch: Launch,
         role: Role,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -589,6 +597,7 @@ impl Workspace {
         if !launch.cwd.is_dir() {
             anyhow::bail!("a pasta {} não existe mais", launch.cwd.display());
         }
+        self.give_control(task, &mut launch);
         let parts = TerminalView::prepare(&launch)?;
         let view = cx.new(|cx| TerminalView::new(parts, cx));
         let sub = cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
@@ -606,8 +615,10 @@ impl Workspace {
         };
         let step = if let Role::Step(id, _) = role { Some(id) } else { None };
         let tab = Tab { view, agent: role == Role::Agent, step, label, _sub: sub };
+        // Um agente aberto a pedido de outro começa ao fundo.
+        let behind = role == Role::Agent && self.active != Some(task);
         // Uma aba pedida pela pessoa entra no painel em foco.
-        self.panels.request |= !matches!(role, Role::Step(..));
+        self.panels.request |= !behind && !matches!(role, Role::Step(..));
         match role {
             Role::Agent => {
                 set.tabs.retain(|t| !t.agent);
@@ -638,7 +649,9 @@ impl Workspace {
                 return Ok(());
             }
         }
-        self.focus_terminal(window, cx);
+        if !behind {
+            self.focus_terminal(window, cx);
+        }
         cx.notify();
         Ok(())
     }

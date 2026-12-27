@@ -101,6 +101,26 @@ Um fluxo encadeia agentes: um faz, outro revisa, outro abre o PR. Desenhe em **F
 
 Fluxos exigem um projeto git com pelo menos um commit.
 
+## Controle pelos agentes
+
+Num terminal aberto pelo Enxame, o comando `enxame` fala com o app. Diga ao agente que ele existe, por exemplo no `AGENTS.md` do projeto: "use `enxame ajuda` para trabalhar com os outros agentes".
+
+| Comando | O que faz |
+| --- | --- |
+| `enxame listar` | Os terminais do projeto e como cada um está |
+| `enxame ler 4 --linhas 40` | O fim do texto de um terminal |
+| `enxame mudancas 4` | Os arquivos que ele mudou |
+| `enxame enviar 4 'pedido'` | Põe um pedido na fila do agente, com o nome de quem mandou |
+| `enxame esperar 4 --ate 5m` | Espera o agente ficar livre |
+| `enxame abrir --agente codex 'pedido'` | Abre outro agente, se você confirmar |
+
+- Cada terminal só alcança os do mesmo projeto. Responder perguntas, remover terminais, fazer push e abrir PR ficam de fora.
+- Um terminal manda até 30 pedidos por hora e mantém até 3 abertos por ele. Quem foi aberto por um agente não abre outros.
+- Um pedido de outro agente só ganha o Enter depois que o texto aparece no campo. Se não aparecer, a fila para e chama você. Um agente que não aceita colagem marcada só recebe pelo seu clique em enviar.
+- `ler` mostra tudo o que está no terminal, inclusive no seu shell. Não deixe senhas na tela.
+- Os pedidos passam por arquivos em `.enxame/`, na pasta do terminal, porque o isolamento do Codex e o do Claude Code não deixam usar um socket. Com o agente em modo somente leitura, o controle não funciona.
+- O agente pode pedir a sua permissão para rodar `enxame`, como para qualquer comando.
+
 ## Conflitos, comandos e arquivo
 
 - Quando dois terminais do mesmo projeto mudam o mesmo arquivo, cada linha da barra lateral ganha um sinal, e o painel de alterações diz quem mais mexe nele. O triângulo coral quer dizer que os trechos se sobrepõem, ou que um dos dois criou, apagou ou trocou o arquivo inteiro. Só se compara quando os dois partiram do mesmo commit. Terminais na mesma pasta não contam.
@@ -112,7 +132,7 @@ Fluxos exigem um projeto git com pelo menos um commit.
 - `~/.local/share/enxame/enxame.db`: projetos, terminais, fluxos e seu andamento, comandos, filas e pedidos salvos
 - `~/.local/share/enxame/janela.json`: tamanho da janela e preferências
 - `~/.local/share/enxame/bashrc.sh`: carrega o seu `~/.bashrc` e mostra a pasta do projeto no prompt do bash
-- `<projeto>/.enxame/`: as cópias de trabalho, fora do git do projeto
+- `<projeto>/.enxame/`: as cópias de trabalho e os pedidos entre terminais, fora do git do projeto
 - `~/.config/enxame/harnesses.json`: agentes que você mudou ou criou
 
 Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo git, mas a branch `enxame/...` e os commits ficam no repositório. Apagar a pasta do projeto, ou rodar `git clean -ffdx` nela, apaga também as cópias.

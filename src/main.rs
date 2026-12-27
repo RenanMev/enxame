@@ -1,5 +1,6 @@
 mod commands;
 mod conflict;
+mod control;
 mod delivery;
 mod flow;
 mod git;
@@ -94,7 +95,8 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    // Só na frente: o texto de um pedido também pode ter "-V".
+    if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("enxame {}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -109,6 +111,14 @@ fn main() {
             }
         }
         return;
+    }
+    if let Some(code) = control::cli::run(&args) {
+        std::process::exit(code);
+    }
+    // Um comando errado não pode abrir outra janela.
+    if let Some(unknown) = args.first() {
+        eprintln!("Não conheço “{unknown}”. Veja: enxame ajuda");
+        std::process::exit(2);
     }
     gpui_platform::application().with_assets(AppAssets).run(|cx| {
         gpui_component::init(cx);

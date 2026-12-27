@@ -676,7 +676,7 @@ impl Workspace {
                         "O agente está fazendo uma pergunta. Responda no terminal e envie de novo.",
                         cx,
                     ),
-                    Delivery::Closed => {
+                    Delivery::Closed | Delivery::Unseen => {
                         this.fail(id, "O agente foi encerrado. Reabra e envie de novo.", cx)
                     }
                     Delivery::Draft => this.fail(

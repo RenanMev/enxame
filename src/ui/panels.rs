@@ -422,11 +422,7 @@ impl Workspace {
                 item(None, "parado");
             }
             for tab in tabs_here {
-                let name = if tab.agent {
-                    self.harness(&task.harness).name
-                } else {
-                    tab.label.to_string()
-                };
+                let name = self.tab_name(task, tab);
                 item(Some(Self::key_of(tab)), &name);
             }
         }
@@ -584,11 +580,7 @@ impl Workspace {
                 let task = self.task(task);
                 let title = task.map_or(String::new(), |t| t.title.clone());
                 let tab_key = self.tab_of(c).map(|tab| {
-                    let name = if tab.agent {
-                        task.map_or(String::new(), |t| self.harness(&t.harness).name)
-                    } else {
-                        tab.label.to_string()
-                    };
+                    let name = task.map_or(tab.label.clone(), |t| self.tab_name(t, tab));
                     (name, tab.view.read(cx).status())
                 });
                 match tab_key {
