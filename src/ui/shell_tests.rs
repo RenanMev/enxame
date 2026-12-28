@@ -446,7 +446,8 @@ fn a_terminal_in_a_flow_copy_receives_its_port(cx: &mut TestAppContext) {
     let home = Home::new();
     let project = home.folder("loja");
     repo(&project);
-    let site = Site { repo: project.clone(), setup: String::new(), approved: None };
+    let projects = vec![];
+    let site = Site { repo: project.clone(), setup: String::new(), approved: None, projects };
     let place = site.root_from("frete", &project).unwrap();
     let port = work::port_of(&place.dir).unwrap();
     home.terminal(&project, &place.dir);
@@ -462,7 +463,8 @@ fn the_header_tells_the_port_of_a_flow_task_and_offers_another(cx: &mut TestAppC
     let home = Home::new();
     let project = home.folder("loja");
     repo(&project);
-    let site = Site { repo: project.clone(), setup: String::new(), approved: None };
+    let projects = vec![];
+    let site = Site { repo: project.clone(), setup: String::new(), approved: None, projects };
     let place = site.root_from("frete", &project).unwrap();
     home.task(&project, &place.dir, harness::FLOW);
     let store = home.store();

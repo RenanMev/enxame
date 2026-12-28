@@ -29,6 +29,8 @@ pub struct Site {
     pub setup: String,
     /// A receita que a pessoa revisou, como `digest` a resume.
     pub approved: Option<String>,
+    /// As pastas de todos os projetos do app: uma porta sugerida não se repete entre eles.
+    pub projects: Vec<PathBuf>,
 }
 
 /// Resume o que a pessoa aprovou: o projeto, de onde ele veio e o texto da receita. O que
@@ -117,32 +119,6 @@ fn bindable(port: u16) -> bool {
             .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
-/// Dá à cópia a primeira porta livre que nenhuma outra cópia do projeto recebeu, e que
-/// não seja a que ela já tinha.
-fn give_port(repo: &Path, dir: &Path, record: &mut Record) -> Result<u16> {
-    // Duas criações ao mesmo tempo não podem ler a mesma lista.
-    static GIVE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _guard = GIVE.lock();
-    let taken: BTreeSet<u16> = std::fs::read_dir(git::worktrees_of(repo))?
-        .flatten()
-        .filter(|e| e.path() != dir)
-        .filter_map(|e| port_of(&e.path()))
-        .chain(record.port)
-        .collect();
-    let port = (PORTS..=u16::MAX)
-        .find(|p| !taken.contains(p) && bindable(*p))
-        .context("não há porta livre para sugerir")?;
-    record.port = Some(port);
-    save(dir, record)?;
-    Ok(port)
-}
-
-/// Troca a porta sugerida. Quem ocupa a antiga continua lá.
-pub fn change_port(repo: &Path, dir: &Path) -> Result<u16> {
-    let mut found = record(dir).context("esta pasta não é uma cópia de fluxo")?;
-    give_port(repo, dir, &mut found)
-}
-
 /// O que se constata na porta de uma cópia.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Server {
@@ -228,6 +204,35 @@ impl Site {
         None
     }
 
+    /// Dá à cópia a primeira porta livre que nenhuma outra cópia recebeu, neste projeto ou
+    /// em outro, e que não seja a que ela já tinha.
+    fn give_port(&self, dir: &Path, record: &mut Record) -> Result<u16> {
+        // Duas criações ao mesmo tempo não podem ler a mesma lista.
+        static GIVE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = GIVE.lock();
+        let taken: BTreeSet<u16> = std::iter::once(&self.repo)
+            .chain(&self.projects)
+            // Um projeto sem cópias, ou cuja pasta sumiu, não ocupa porta nenhuma.
+            .filter_map(|repo| std::fs::read_dir(git::worktrees_of(repo)).ok())
+            .flat_map(|copies| copies.flatten())
+            .filter(|e| e.path() != dir)
+            .filter_map(|e| port_of(&e.path()))
+            .chain(record.port)
+            .collect();
+        let port = (PORTS..=u16::MAX)
+            .find(|p| !taken.contains(p) && bindable(*p))
+            .context("não há porta livre para sugerir")?;
+        record.port = Some(port);
+        save(dir, record)?;
+        Ok(port)
+    }
+
+    /// Troca a porta sugerida. Quem ocupa a antiga continua lá.
+    pub fn change_port(&self, dir: &Path) -> Result<u16> {
+        let mut found = record(dir).context("esta pasta não é uma cópia de fluxo")?;
+        self.give_port(dir, &mut found)
+    }
+
     /// Recusa uma receita sem aprovação antes de criar ou rodar qualquer coisa.
     fn allowed(&self) -> Result<()> {
         if self.setup.trim().is_empty() {
@@ -274,7 +279,7 @@ impl Site {
         let ready = save(&tree.path, &record)
             .and_then(|_| match record.port {
                 Some(_) => Ok(()),
-                None => give_port(&self.repo, &tree.path, &mut record).map(drop),
+                None => self.give_port(&tree.path, &mut record).map(drop),
             })
             .and_then(|_| cancel.check())
             .and_then(|_| self.prepare(&tree.path, &mut record, cancel))
@@ -493,7 +498,8 @@ mod tests {
                    git config commit.gpgsign false; echo .env > .gitignore; echo um > a; git add -A;
                    git commit -qm i; echo segredo > .env",
         );
-        let mut site = Site { repo, setup: String::new(), approved: None };
+        let projects = vec![];
+        let mut site = Site { repo, setup: String::new(), approved: None, projects };
         approve(&mut site, setup);
         (dir, site)
     }
@@ -539,12 +545,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{first}\n{second}\n"));
         assert_eq!(port_of(&site.repo), None);
 
-        let new = change_port(&site.repo, &one.dir).unwrap();
+        let new = site.change_port(&one.dir).unwrap();
         assert!(new != first && new != second && new != busy);
         assert_eq!(port_of(&one.dir), Some(new));
         let client = std::net::TcpStream::connect(("127.0.0.1", busy)).unwrap();
         assert!(other.accept().is_ok(), "quem ocupava a porta continua atendendo");
         drop(client);
+    }
+
+    #[test]
+    fn copies_of_different_projects_are_offered_different_ports() {
+        let (_one, mut shop) = site("");
+        let (_two, mut blog) = site("");
+        let known = vec![shop.repo.clone(), blog.repo.clone(), "/nao/existe".into()];
+        (shop.projects, blog.projects) = (known.clone(), known);
+        let first = shop.root("frete", &head(&shop), &go()).unwrap();
+        let second = blog.root("post", &head(&blog), &go()).unwrap();
+        let taken = port_of(&first.dir).unwrap();
+        assert_ne!(port_of(&second.dir).unwrap(), taken);
+        // Na troca também: nem a do outro projeto, nem a que já tinha.
+        let old = port_of(&second.dir).unwrap();
+        let new = blog.change_port(&second.dir).unwrap();
+        assert!(new != taken && new != old);
     }
 
     #[test]

@@ -184,7 +184,8 @@ impl Workspace {
         let p = self.project(project)?;
         // Sem conseguir ler a aprovação, o preparo não roda.
         let approved = self.store.setup_approval(project).ok().flatten();
-        Some(Site { repo: p.path.clone(), setup: p.setup.clone(), approved })
+        let projects = self.projects.iter().map(|p| p.path.clone()).collect();
+        Some(Site { repo: p.path.clone(), setup: p.setup.clone(), approved, projects })
     }
 
     /// “Ativo” só quando um processo da cópia foi visto escutando na porta.
@@ -221,10 +222,8 @@ impl Workspace {
 
     fn change_port(&mut self, task: i64, cx: &mut Context<Self>) {
         let Some(owner) = self.any_task(task) else { return };
-        let (Some(project), dir) = (self.project(owner.project_id), owner.dir.clone()) else {
-            return;
-        };
-        match work::change_port(&project.path, &dir) {
+        let (Some(site), dir) = (self.site(owner.project_id), owner.dir.clone()) else { return };
+        match site.change_port(&dir) {
             Ok(port) => {
                 self.port = None;
                 let said = format!(
