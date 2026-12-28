@@ -1,6 +1,6 @@
 //! Comandos do projeto: a lista do Ctrl Shift M e as abas em que eles rodam.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Entity, EntityId, FontWeight, ScrollHandle,
@@ -15,7 +15,8 @@ use gpui_kit_assets::IconName as Lucide;
 use super::{modals::Modal, theme::*, widgets::*, workspace::*};
 use crate::{
     commands::{self, Command, Suggestion},
-    harness,
+    git, harness,
+    store::Task,
     term::{Launch, Status, TerminalView},
 };
 
@@ -23,6 +24,17 @@ use crate::{
 pub struct Comandos {
     /// Que comando roda em cada aba. A aba fica depois que ele termina.
     tabs: HashMap<EntityId, i64>,
+    /// Verificações que ainda rodam, pela aba.
+    proofs: HashMap<EntityId, LiveProof>,
+    /// Terminal e comando de uma verificação pedida, enquanto o código é lido: um segundo
+    /// clique não abre outra.
+    starting: HashSet<(i64, i64)>,
+}
+
+struct LiveProof {
+    run: i64,
+    /// O terminal de origem, que pode já não ser o que está à frente.
+    task: Task,
 }
 
 impl Comandos {
@@ -298,7 +310,11 @@ impl Workspace {
 
     /// A aba da tarefa ativa em que este comando roda ou rodou.
     fn command_tab(&self, command: i64) -> Option<(usize, Entity<TerminalView>)> {
-        let set = self.terminals.get(&self.active?)?;
+        self.command_tab_of(self.active?, command)
+    }
+
+    fn command_tab_of(&self, task: i64, command: i64) -> Option<(usize, Entity<TerminalView>)> {
+        let set = self.terminals.get(&task)?;
         set.tabs
             .iter()
             .enumerate()
@@ -337,8 +353,10 @@ impl Workspace {
             Ok(None) => return self.say("Esse comando foi apagado.", false, cx),
             Err(e) => return self.say(format!("Não li o comando: {e:#}"), true, cx),
         };
-        let old = self.command_tab(id);
-        if !restart && old.as_ref().is_some_and(|(_, v)| running(v, cx)) {
+        if self.commands.starting.contains(&(task.id, id)) {
+            return;
+        }
+        if !restart && self.command_tab(id).is_some_and(|(_, v)| running(&v, cx)) {
             if !matches!(self.modal, Some(Modal::Comandos(_))) {
                 self.open_commands(window, cx);
             }
@@ -347,17 +365,65 @@ impl Workspace {
         }
         self.modal = None;
         self.page = Page::Task;
+        if !command.verify {
+            self.open_command(task, command, None, window, cx);
+            return;
+        }
+        // O código é lido antes de o comando começar, para o resultado dizer o que examinou.
+        self.commands.starting.insert((task.id, id));
+        let origin = task.clone();
+        let work = cx.background_spawn(async move {
+            git::repo_root(&origin.dir).map(|_| read_version(&origin).ok())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let seen = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.commands.starting.remove(&(task.id, id));
+                // Enquanto isso o terminal ou o comando pode ter saído da lista.
+                if this.task(task.id).is_some() && matches!(this.store.command(id), Ok(Some(_))) {
+                    this.open_command(task, command, seen, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// `seen` é o código que o comando vai examinar, `Some(None)` se não deu para ler. Sem
+    /// `seen`, roda sem deixar prova.
+    fn open_command(
+        &mut self,
+        task: Task,
+        command: Command,
+        seen: Option<Option<git::Version>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = command.id;
+        let old = self.command_tab_of(task.id, id);
+        let start = |v: Option<git::Version>| {
+            self.store.start_proof(task.id, &command, &task.dir, v.as_ref())
+        };
+        let run = match seen.map(start).transpose() {
+            Ok(run) => run,
+            Err(e) => return self.say(format!("Não registrei a verificação: {e:#}"), true, cx),
+        };
         // Interativo e de login, para achar node, cargo e o que mais o shell configura.
         let launch = Launch {
             program: harness::shell(),
             args: vec!["-ilc".into(), command.line],
-            cwd: task.dir,
+            cwd: task.dir.clone(),
             path_env: Some(harness::login_path().into()),
             env: vec![],
             unset_env: vec![],
         };
         if let Err(e) = self.open_terminal(task.id, launch, Role::Command(command.name), window, cx)
         {
+            if let Some(run) = run {
+                self.interrupt_proof(run, cx);
+            }
             self.say(format!("O comando não abriu: {e:#}"), true, cx);
             return;
         }
@@ -373,8 +439,71 @@ impl Workspace {
                 self.panels.replace_tab(view.entity_id(), new);
             }
         }
-        self.focus_terminal(window, cx);
+        let front = self.active == Some(task.id) && self.page == Page::Task;
+        if let Some(run) = run {
+            self.commands.proofs.insert(new, LiveProof { run, task });
+        }
+        self.drop_proofs();
+        if front {
+            self.focus_terminal(window, cx);
+        }
         cx.notify();
+    }
+
+    /// O processo de uma aba saiu. O resultado só vale para o código que está lá agora, e
+    /// só se for o mesmo do começo.
+    pub fn command_ended(
+        &mut self,
+        view: &Entity<TerminalView>,
+        code: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(LiveProof { run, task }) = self.commands.proofs.remove(&view.entity_id()) else {
+            return;
+        };
+        if view.read(cx).cancelled(code) {
+            self.interrupt_proof(run, cx);
+            cx.notify();
+            return;
+        }
+        let id = task.id;
+        let work = cx.background_spawn(async move { read_version(&task).ok() });
+        cx.spawn(async move |this, cx| {
+            let now = work.await;
+            this.update(cx, |this, cx| {
+                if let Err(e) = this.store.finish_proof(run, code, now.as_ref()) {
+                    this.say(format!("Não gravei o resultado: {e:#}"), true, cx);
+                }
+                if this.active == Some(id) && this.changes_open {
+                    this.refresh_changes(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn interrupt_proof(&mut self, run: i64, cx: &mut Context<Self>) {
+        if let Err(e) = self.store.interrupt_proof(run) {
+            self.say(format!("Não gravei a interrupção: {e:#}"), true, cx);
+        }
+    }
+
+    /// Interrompe as verificações cuja aba já não existe.
+    pub fn drop_proofs(&mut self) {
+        let open: HashSet<EntityId> =
+            self.terminals.values().flat_map(|s| &s.tabs).map(|t| t.view.entity_id()).collect();
+        let store = &self.store;
+        self.commands.proofs.retain(|view, live| {
+            let alive = open.contains(view);
+            if !alive {
+                if let Err(e) = store.interrupt_proof(live.run) {
+                    eprintln!("enxame: não gravei a interrupção: {e:#}");
+                }
+            }
+            alive
+        });
     }
 
     /// Na aba: rodando, deu certo ou falhou.
@@ -743,3 +872,6 @@ fn question(
         .child(div().pt(px(4.)).flex().justify_end().gap(px(8.)).child(back).child(go))
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests;

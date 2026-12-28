@@ -95,6 +95,8 @@ pub struct TerminalView {
     draft: usize,
     /// Quantas vezes a pessoa mexeu no terminal.
     touches: u64,
+    /// A pessoa mandou parar pelo teclado.
+    asked_to_stop: bool,
     selecting: bool,
     /// Botão que o programa do terminal está acompanhando.
     reporting: Option<MouseButton>,
@@ -137,6 +139,7 @@ impl TerminalView {
             last_output: Instant::now(),
             draft: 0,
             touches: 0,
+            asked_to_stop: false,
             selecting: false,
             reporting: None,
             last_cell: None,
@@ -152,6 +155,13 @@ impl TerminalView {
 
     pub fn status(&self) -> Status {
         self.tracker.status
+    }
+
+    /// O programa saiu com `code` porque alguém o interrompeu. Há os que tratam o Ctrl C e
+    /// saem com 0, e o shell soma 128 ao número do sinal que encerrou um filho.
+    pub fn cancelled(&self, code: i32) -> bool {
+        let signals = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGKILL, libc::SIGTERM];
+        self.asked_to_stop || self.session.stopped() || signals.contains(&(code - 128))
     }
 
     /// Que sinal levou ao estado atual.
@@ -364,6 +374,7 @@ impl TerminalView {
 
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.draft = leaves_draft(self.draft, &bytes, || self.asking());
+        self.asked_to_stop |= stops(&bytes);
         self.touches += 1;
         {
             let mut term = self.session.term.lock();
@@ -802,6 +813,13 @@ impl EntityInputHandler for TerminalView {
 const UNKNOWN: usize = usize::MAX;
 
 /// Quanto texto sobra por enviar depois destas teclas. A resposta a um menu não conta.
+/// Ctrl C ou Ctrl \, também na forma do protocolo do kitty.
+fn stops(bytes: &[u8]) -> bool {
+    matches!(bytes, [3] | [0x1c])
+        || bytes.starts_with(b"\x1b[99;5")
+        || bytes.starts_with(b"\x1b[92;5")
+}
+
 fn leaves_draft(before: usize, bytes: &[u8], asking: impl Fn() -> bool) -> usize {
     match bytes {
         // Enter, Ctrl C e Ctrl U esvaziam a linha.

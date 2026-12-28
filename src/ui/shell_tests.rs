@@ -46,7 +46,7 @@ impl Home {
         path
     }
 
-    fn store(&self) -> Store {
+    pub fn store(&self) -> Store {
         Store::open(&self.root.join("dados/enxame.db")).unwrap()
     }
 
@@ -155,13 +155,13 @@ impl Window<'_> {
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
+pub fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn repo(path: &Path) {
+pub fn repo(path: &Path) {
     run_git(path, &["init", "-q", "-b", "main"]);
     let author = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
     let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"];
