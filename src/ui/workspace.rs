@@ -32,6 +32,7 @@ use super::{
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::{
+    commands::proof::Reading,
     flow::model::StepId,
     git::{self, DiffLine, FileChange},
     harness::{self, Harness, Start},
@@ -166,6 +167,8 @@ pub struct Changes {
     pub files: Option<Result<Vec<FileChange>, SharedString>>,
     pub selected: Option<String>,
     pub lines: std::rc::Rc<Vec<DiffLine>>,
+    /// O código de agora, para saber quais verificações ainda valem.
+    pub version: Reading,
 }
 
 #[derive(Clone)]
@@ -1420,6 +1423,8 @@ impl Workspace {
         if self.changes_open {
             self.changes_opened = Some(std::time::Instant::now());
             self.page = Page::Task;
+            // Fechado, o painel não acompanhava o código.
+            self.changes.version = Reading::Pending;
             self.refresh_changes(cx);
         }
         if self.modal.is_none() {
@@ -1459,8 +1464,15 @@ impl Workspace {
         let Some(task) = self.active_task().cloned() else { return };
         let id = task.id;
         let selected = self.changes.selected.clone();
+        // Sem verificação escolhida, não há o que conferir.
+        let checks = self.has_checks(task.project_id);
         let work = cx.background_spawn(async move {
             let files = read_changes(&task)?;
+            let version = match checks.then(|| read_version(&task)) {
+                Some(Ok(version)) => Reading::At(version),
+                Some(Err(_)) => Reading::Unreadable,
+                None => Reading::Pending,
+            };
             let file = files
                 .iter()
                 .find(|f| Some(&f.path) == selected.as_ref())
@@ -1470,7 +1482,7 @@ impl Workspace {
                 Some(f) => git::file_diff(&task.dir, &base_of(&task), f)?,
                 None => vec![],
             };
-            anyhow::Ok((files, file.map(|f| f.path), lines))
+            anyhow::Ok((files, file.map(|f| f.path), lines, version))
         });
         self.changes_job = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -1480,10 +1492,11 @@ impl Workspace {
                     return;
                 }
                 match result {
-                    Ok((files, selected, lines)) => {
+                    Ok((files, selected, lines, version)) => {
                         this.totals.insert(id, sum(&files));
                         this.note_files(id, &files, false, cx);
-                        let same = this.changes.selected == selected
+                        let same = this.changes.version == version
+                            && this.changes.selected == selected
                             && *this.changes.lines == lines
                             && matches!(&this.changes.files, Some(Ok(f)) if *f == files);
                         if same {
@@ -1492,10 +1505,12 @@ impl Workspace {
                         this.changes.files = Some(Ok(files));
                         this.changes.selected = selected;
                         this.changes.lines = lines.into();
+                        this.changes.version = version;
                     }
                     Err(e) => {
                         this.changes = Changes {
                             files: Some(Err(format!("{e:#}").into())),
+                            version: Reading::Unreadable,
                             ..Default::default()
                         }
                     }

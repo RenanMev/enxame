@@ -109,6 +109,23 @@ fn wait(w: &mut Window, task: i64, command: i64, want: Standing) {
     until(w, &format!("{want:?}"), |w| seen(w, task, command) == want);
 }
 
+/// A palavra que a faixa das Alterações mostra.
+#[track_caller]
+fn shows(w: &mut Window, command: i64, word: &'static str) {
+    let key: &'static str = format!("estado-{command}-{word}").leak();
+    until(w, key, |w| {
+        w.cx.update(|window, _| window.refresh());
+        w.cx.run_until_parked();
+        w.cx.debug_bounds(key).is_some()
+    });
+}
+
+/// O painel aberto lê o código a cada poucos segundos; aqui, na hora.
+fn refresh(w: &mut Window) {
+    let ws = w.ws.clone();
+    w.cx.update(|_, cx| ws.update(cx, |ws, cx| ws.refresh_changes(cx)));
+}
+
 fn started(path: &Path) -> impl FnMut(&mut Window) -> bool + '_ {
     move |_| path.exists()
 }
@@ -288,4 +305,79 @@ fn reopening_the_app_keeps_results(cx: &mut TestAppContext) {
     assert_eq!(seen(&mut w, two, test), Standing::Interrupted);
     p.write(0, "dois\n");
     assert_eq!(seen(&mut w, one, test), Standing::Stale);
+}
+
+#[gpui::test]
+fn the_changes_panel_shows_every_state(cx: &mut TestAppContext) {
+    let p = Place::new();
+    let (on, go) = (p.flag("começou"), p.flag("siga"));
+    let line = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; ! grep -q ruim a.txt",
+        on.display(),
+        go.display()
+    );
+    let test = p.command(&line);
+    let button: &'static str = format!("verificar-{test}").leak();
+    let mut w = p.home.open(cx);
+    let [one, two] = p.ids;
+    select(&mut w, one);
+    if !w.read(|ws, _| ws.changes_open) {
+        w.keys("ctrl-shift-d");
+    }
+    // Aparece mesmo sem nenhum arquivo mudado.
+    shows(&mut w, test, "ausente");
+    w.click(button);
+    until(&mut w, "o comando começar", started(&on));
+    shows(&mut w, test, "rodando");
+    select(&mut w, two);
+    shows(&mut w, test, "ausente");
+    std::fs::write(&go, "").unwrap();
+    wait(&mut w, one, test, Standing::Passed);
+    shows(&mut w, test, "ausente");
+    select(&mut w, one);
+    shows(&mut w, test, "passou");
+
+    // Mesma contagem de linhas: a lista de arquivos fica igual e o estado muda.
+    p.write(0, "dois\n");
+    refresh(&mut w);
+    shows(&mut w, test, "desatualizado");
+    w.click(button);
+    shows(&mut w, test, "passou");
+    let files = |w: &mut Window| w.read(|ws, _| ws.changes.files.clone().unwrap().unwrap());
+    let before = files(&mut w);
+    p.write(0, "ruim\n");
+    refresh(&mut w);
+    shows(&mut w, test, "desatualizado");
+    assert_eq!(files(&mut w), before);
+    w.click(button);
+    shows(&mut w, test, "falhou");
+
+    std::fs::remove_file(&go).unwrap();
+    std::fs::remove_file(&on).unwrap();
+    w.click(button);
+    until(&mut w, "o comando começar", started(&on));
+    w.keys("ctrl-c");
+    shows(&mut w, test, "interrompido");
+}
+
+#[gpui::test]
+fn the_form_marks_a_command_as_a_check(cx: &mut TestAppContext) {
+    let p = Place::new();
+    let test = p.home.store().save_command(p.project, None, "Testar", "true", false).unwrap();
+    let mut w = p.home.open(cx);
+    select(&mut w, p.ids[0]);
+    if !w.read(|ws, _| ws.changes_open) {
+        w.keys("ctrl-shift-d");
+    }
+    until(&mut w, "o convite", |w| w.cx.debug_bounds("escolher-verificacao").is_some());
+    w.click("escolher-verificacao");
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| ws.edit_command(Some(test), "Testar", "true", false, window, cx))
+    });
+    w.cx.run_until_parked();
+    w.click("verifica-o-codigo");
+    w.cx.update(|window, cx| ws.update(cx, |ws, cx| ws.save_command_form(false, window, cx)));
+    assert!(w.read(|ws, _| ws.store.command(test).unwrap().unwrap().verify));
+    shows(&mut w, test, "ausente");
 }

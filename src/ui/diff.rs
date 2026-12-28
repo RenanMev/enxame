@@ -238,6 +238,7 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.toggle_changes(window, cx)),
                     )),
             )
+            .children(self.render_checks(cx))
             // O rodapé fica embaixo mesmo quando não há lista para preencher o painel.
             .child(form.unwrap_or_else(|| {
                 div().flex_1().min_h_0().flex().flex_col().child(body).into_any_element()
