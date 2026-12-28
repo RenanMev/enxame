@@ -2,7 +2,12 @@
 //! funcionar com qualquer CLI: escrevendo sem parar é trabalho; silêncio depois
 //! disso é fim de vez, ou uma pergunta se a tela mostrar uma.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use super::question::{self, Key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -26,6 +31,35 @@ pub enum Origin {
     Exit(i32),
 }
 
+/// Algo que pede a pessoa: uma pergunta, um fim ou uma falha. O número não se repete em
+/// nenhum terminal; o mesmo pedido redesenhado continua com o mesmo número.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub id: u64,
+    pub since: Instant,
+}
+
+impl Event {
+    pub fn new(since: Instant) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), since }
+    }
+}
+
+/// A última pergunta vista.
+#[derive(Debug)]
+struct Asked {
+    key: Key,
+    event: Event,
+    /// A pessoa mexeu no terminal depois dela: se sair da tela, foi respondida.
+    touched: bool,
+    gone: Option<Instant>,
+}
+
+/// Fora da tela por mais tempo que isto, a pergunta que volta é outra.
+const BLINK: Duration = Duration::from_secs(10);
+/// Quanto o programa pode levar para redesenhar depois de mudar o tamanho.
+const REFLOW: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(1800);
 const WARMUP: Duration = Duration::from_millis(1000);
 const ECHO: Duration = Duration::from_millis(350);
@@ -38,6 +72,12 @@ pub struct Tracker {
     last_input: Option<Instant>,
     /// Desde quando a tela mostra uma pergunta sem ficar em silêncio.
     asking_since: Option<Instant>,
+    /// Outra pergunta no lugar da anunciada; pode estar só passando.
+    changing: Option<(Key, Instant)>,
+    asked: Option<Asked>,
+    /// O fim ou a saída ainda não vista.
+    ended: Option<Event>,
+    last_resize: Option<Instant>,
     /// A campainha tocou desde a última entrada. É só um detalhe da pausa.
     bell: bool,
 }
@@ -50,6 +90,10 @@ impl Default for Tracker {
             last_output: None,
             last_input: None,
             asking_since: None,
+            changing: None,
+            asked: None,
+            ended: None,
+            last_resize: None,
             bell: false,
         }
     }
@@ -67,6 +111,20 @@ impl Tracker {
         }
     }
 
+    /// O que espera a pessoa agora. Uma falha já vista não espera mais.
+    pub fn event(&self) -> Option<Event> {
+        match self.status {
+            Status::Idle | Status::Working => None,
+            Status::NeedsReply => self.question(),
+            Status::Done | Status::Exited(_) => self.ended,
+        }
+    }
+
+    /// A pergunta que ainda pode estar na tela, mesmo que uma seta tenha mudado o estado.
+    pub fn question(&self) -> Option<Event> {
+        self.asked.as_ref().map(|a| a.event)
+    }
+
     /// Qualquer programa toca a campainha por qualquer motivo: ela não muda o estado.
     pub fn bell(&mut self, now: Instant) {
         // Logo depois de uma tecla é o próprio shell reclamando dela.
@@ -81,15 +139,28 @@ impl Tracker {
     pub fn input(&mut self, now: Instant) {
         self.last_input = Some(now);
         self.asking_since = None;
+        self.changing = None;
         self.bell = false;
+        self.touched();
+        if !matches!(self.status, Status::Exited(_)) {
+            self.ended = None;
+        }
         if matches!(self.status, Status::NeedsReply | Status::Done) {
             self.status = Status::Idle;
+        }
+    }
+
+    /// A pessoa mexeu no terminal. Também vale para o mouse, que não muda o estado.
+    pub fn touched(&mut self) {
+        if let Some(asked) = &mut self.asked {
+            asked.touched = true;
         }
     }
 
     /// Mudar o tamanho só redesenha: uma pergunta aberta continua aberta.
     pub fn resized(&mut self, now: Instant) {
         self.last_input = Some(now);
+        self.last_resize = Some(now);
     }
 
     /// Pergunta respondida pelo app: o agente volta ao trabalho; o silêncio
@@ -100,6 +171,7 @@ impl Tracker {
             return;
         }
         self.input(now);
+        self.asked = None;
         self.status = Status::Working;
         self.last_output = Some(now);
     }
@@ -122,13 +194,18 @@ impl Tracker {
         }
     }
 
-    pub fn exit(&mut self, code: i32) {
+    pub fn exit(&mut self, code: i32, now: Instant) {
         if !matches!(self.status, Status::Exited(_)) {
             self.status = Status::Exited(code);
+            self.asked = None;
+            self.ended = (code != 0).then(|| Event::new(now));
         }
     }
 
     pub fn seen(&mut self) {
+        if self.status != Status::NeedsReply {
+            self.ended = None;
+        }
         if self.status == Status::Done {
             self.status = Status::Idle;
             self.bell = false;
@@ -147,23 +224,79 @@ impl Tracker {
         }
         if now - last < QUIET {
             // O Claude pisca um sinal acima da pergunta: o silêncio nunca chega.
-            if super::question::read(&screen()).is_none() {
+            let Some(key) = question::read(&screen()).map(|q| q.key()) else {
                 self.asking_since = None;
+                self.gone(now);
                 if self.status == Status::NeedsReply {
                     self.status = Status::Working;
                 }
-            } else if now - *self.asking_since.get_or_insert(now) >= QUIET {
-                self.status = Status::NeedsReply;
+                return;
+            };
+            let since = *self.asking_since.get_or_insert(now);
+            if self.status != Status::NeedsReply {
+                if now - since >= QUIET {
+                    self.status = Status::NeedsReply;
+                    self.ask(key, now);
+                }
+            } else if self.is_same(key, now) {
+                self.ask(key, now);
+            } else {
+                // Meio desenhada, ela parece outra: só vale a que parar quieta.
+                let since = self.changing.filter(|(k, _)| *k == key).map_or(now, |(_, t)| t);
+                self.changing = Some((key, since));
+                if now - since >= QUIET {
+                    self.ask(key, now);
+                }
             }
             return;
         }
         self.asking_since = None;
         self.last_output = None;
         self.burst_start = None;
-        if asks_for_reply(&screen()) {
+        let screen = screen();
+        if asks_for_reply(&screen) {
+            let key =
+                question::read(&screen).map_or_else(|| question::loose_key(&screen), |q| q.key());
             self.status = Status::NeedsReply;
-        } else if matches!(self.status, Status::Working | Status::NeedsReply) {
+            self.ask(key, now);
+            return;
+        }
+        self.gone(now);
+        if matches!(self.status, Status::Working | Status::NeedsReply) {
             self.status = Status::Done;
+            // Parar, voltar a escrever e parar outra vez é um fim só.
+            self.ended.get_or_insert_with(|| Event::new(now));
+        }
+    }
+
+    fn is_same(&self, key: Key, now: Instant) -> bool {
+        self.asked.as_ref().is_some_and(|a| {
+            let resized = self.last_resize.is_some_and(|t| now - t < REFLOW);
+            let back = a.gone.is_none_or(|t| now - t < BLINK);
+            back && (a.key == key || resized && !a.touched && a.key.ending == key.ending)
+        })
+    }
+
+    fn ask(&mut self, key: Key, now: Instant) {
+        self.changing = None;
+        let same = self.is_same(key, now);
+        match &mut self.asked {
+            Some(asked) if same => (asked.key, asked.gone) = (key, None),
+            _ => {
+                let event = Event::new(now);
+                self.asked = Some(Asked { key, event, touched: false, gone: None });
+            }
+        }
+    }
+
+    /// Não há pergunta na tela.
+    fn gone(&mut self, now: Instant) {
+        self.changing = None;
+        if let Some(asked) = &mut self.asked {
+            asked.gone.get_or_insert(now);
+        }
+        if self.asked.as_ref().is_some_and(|a| a.touched) {
+            self.asked = None;
         }
     }
 }
@@ -172,7 +305,7 @@ impl Tracker {
 /// pergunta já respondida continua visível mais acima e não conta.
 pub fn asks_for_reply(screen: &str) -> bool {
     // O que ganha botões também não pode receber um Enter por engano.
-    if super::question::read(screen).is_some() {
+    if question::read(screen).is_some() {
         return true;
     }
     let numbered = |l: &str| {
@@ -391,12 +524,117 @@ mod tests {
         assert_eq!(t.origin(), Some(Origin::Pause { bell: false }));
     }
 
+    /// Escreve e olha a tela de 400 em 400 ms, como no app.
+    fn blink(t: &mut Tracker, start: Instant, from: u64, to: u64, screen: &str) {
+        for ms in (from..to).step_by(400) {
+            t.output(at(start, ms));
+            t.tick(at(start, ms + 100), || screen.into());
+        }
+    }
+
+    /// Escreve uma vez e se cala.
+    fn draw(t: &mut Tracker, start: Instant, ms: u64, screen: &str) -> Option<u64> {
+        t.output(at(start, ms));
+        t.tick(at(start, ms + 100), || screen.into());
+        t.tick(at(start, ms + 2000), || screen.into());
+        t.event().map(|e| e.id)
+    }
+
+    #[test]
+    fn three_redraws_are_one_event() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        let first = draw(&mut t, s, 0, MENU);
+        let since = t.event().unwrap().since;
+        for i in 1..4 {
+            blink(&mut t, s, i * 5000, i * 5000 + 400, "");
+            assert_eq!(t.status, Status::Working, "sumiu por um instante");
+            assert_eq!(draw(&mut t, s, i * 5000 + 500, MENU), first);
+        }
+        assert_eq!(t.event().unwrap().since, since);
+        // Longe da tela por muito tempo, já é outro pedido.
+        blink(&mut t, s, 30_000, 45_000, "● Rodando");
+        assert_ne!(draw(&mut t, s, 46_000, MENU), first);
+    }
+
+    #[test]
+    fn another_question_in_the_same_place_is_another_event() {
+        let other = MENU.replace("proceed", "delete");
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        let first = draw(&mut t, s, 0, MENU).unwrap();
+        let second = draw(&mut t, s, 5000, &other).unwrap();
+        assert!(second > first);
+        // Com a tela piscando, só depois de ela parar quieta.
+        blink(&mut t, s, 10_000, 11_000, MENU);
+        assert_eq!(t.event().unwrap().id, second);
+        blink(&mut t, s, 11_000, 13_000, MENU);
+        assert!(t.event().unwrap().id > second);
+    }
+
+    #[test]
+    fn only_a_reply_makes_the_same_question_new() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        let first = draw(&mut t, s, 0, MENU);
+        // Mais estreita, a pergunta quebra em duas linhas.
+        t.resized(at(s, 2500));
+        assert_eq!(draw(&mut t, s, 2510, "Do you want to\nproceed?\n❯ 1. Yes\n  2. No\n"), first);
+        // Outra pergunta com as mesmas respostas não se confunde com a que quebrou.
+        let mut other = Tracker::default();
+        let id = draw(&mut other, s, 0, MENU);
+        other.resized(at(s, 2500));
+        assert_ne!(draw(&mut other, s, 2510, &MENU.replace("proceed", "delete")), id);
+        // As setas mexem no menu, mas ele continua aberto.
+        let moved = MENU.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+        t.input(at(s, 6000));
+        assert_eq!(t.question().map(|e| e.id), first);
+        assert_eq!(draw(&mut t, s, 6010, &moved), first);
+        // Respondida no terminal, e perguntada outra vez.
+        t.input(at(s, 9000));
+        blink(&mut t, s, 9010, 9400, "● Rodando");
+        let second = draw(&mut t, s, 9500, MENU);
+        assert_ne!(second, first);
+        // Respondida pelo app.
+        t.answered(at(s, 12_000));
+        assert_eq!(t.event(), None);
+        assert_ne!(draw(&mut t, s, 12_500, MENU), second);
+    }
+
+    #[test]
+    fn a_pause_that_resumes_alone_is_one_event() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        let turn = |t: &mut Tracker, from: u64| {
+            run(t, s, from, from + 2000);
+            t.tick(at(s, from + 4000), String::new);
+            assert_eq!(t.status, Status::Done);
+            t.event().unwrap().id
+        };
+        let first = turn(&mut t, 0);
+        assert_eq!(turn(&mut t, 5000), first);
+        t.input(at(s, 9500));
+        let second = turn(&mut t, 10_000);
+        assert_ne!(second, first);
+        t.seen();
+        assert_eq!(t.event(), None);
+        assert_ne!(turn(&mut t, 15_000), second);
+    }
+
+    #[test]
+    fn a_failure_waits_until_seen() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        t.exit(2, s);
+        assert!(t.event().is_some());
+        t.seen();
+        assert_eq!((t.status, t.event()), (Status::Exited(2), None));
+        let mut t = Tracker::default();
+        t.exit(0, s);
+        assert_eq!(t.event(), None);
+    }
+
     #[test]
     fn nothing_changes_after_the_exit() {
         let (mut t, s) = (Tracker::default(), Instant::now());
         run(&mut t, s, 0, 2000);
-        t.exit(3);
-        t.exit(0);
+        t.exit(3, at(s, 2050));
+        t.exit(0, at(s, 2060));
         t.answered(at(s, 2100));
         t.input(at(s, 2200));
         t.bell(at(s, 3000));

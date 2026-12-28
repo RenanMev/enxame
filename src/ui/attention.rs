@@ -8,7 +8,8 @@ use std::{
 
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EntityId,
-    FontWeight, KeyBinding, MouseButton, SharedString, Stateful, Subscription, Task as Job, Window,
+    FontWeight, KeyBinding, MouseButton, SharedString, Stateful, Subscription, SystemNotification,
+    Task as Job, Window,
 };
 use gpui_component::{
     input::{Escape, InputEvent, Textarea, TextareaState},
@@ -19,13 +20,15 @@ use gpui_kit_assets::IconName as Lucide;
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
     control::{rules, State},
+    flow::engine::Progress,
     harness,
     queue::{Next, Queue, Request, Signals},
     store::Task,
     term::{
         question::{self, Question, Reply},
-        Delivery, Status, TerminalView,
+        Delivery, Event, Status, TerminalView,
     },
+    waiting::{Item, Kind, Place, Turn},
 };
 
 actions!(attention, [ToggleQueue]);
@@ -45,6 +48,44 @@ const BUTTON_H: f32 = 24.;
 const GAP: f32 = 2.;
 const PADDING: f32 = 6.;
 
+/// Por que chamar a pessoa pela notificação do sistema. Só frases fixas: ela aparece fora do
+/// app, até na tela bloqueada, e o que o agente escreveu fica no terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    Question,
+    Ended,
+    StepQuestion,
+    StepDecision,
+    StepFailure,
+    FlowEnded,
+}
+
+impl Alert {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Question => "O terminal está esperando uma resposta.",
+            Self::Ended => "O terminal parou de escrever. Pode ter terminado.",
+            Self::StepQuestion => "Uma etapa do fluxo está esperando uma resposta.",
+            Self::StepDecision => "Uma etapa do fluxo precisa de uma decisão sua.",
+            Self::StepFailure => "Uma etapa do fluxo parou e precisa de você.",
+            Self::FlowEnded => "O fluxo terminou.",
+        }
+    }
+}
+
+/// De que terminal veio a notificação. A aba falta quando o assunto é a tarefa inteira.
+fn tag(task: i64, tab: Option<u64>) -> String {
+    tab.map_or_else(|| format!("tarefa-{task}"), |tab| format!("tarefa-{task}-aba-{tab}"))
+}
+
+fn read_tag(tag: &str) -> Option<(i64, Option<u64>)> {
+    let rest = tag.strip_prefix("tarefa-")?;
+    match rest.split_once("-aba-") {
+        Some((task, tab)) => Some((task.parse().ok()?, Some(tab.parse().ok()?))),
+        None => Some((rest.parse().ok()?, None)),
+    }
+}
+
 struct Field {
     input: Entity<TextareaState>,
     _sub: Subscription,
@@ -52,6 +93,10 @@ struct Field {
 
 #[derive(Default)]
 pub struct Attention {
+    /// O que o salto já percorreu e o que a pessoa adiou.
+    turn: Turn,
+    /// Eventos que já viraram notificação: cada um avisa uma vez.
+    told: HashSet<u64>,
     /// Desde quando cada tarefa está no estado atual.
     since: HashMap<i64, (Status, Instant)>,
     /// Quando cada terminal de agente apareceu.
@@ -105,11 +150,7 @@ impl Workspace {
 
     /// Como o terminal está para quem espera por ele, contando a fila.
     pub fn control_state(&self, task: i64, cx: &App) -> State {
-        if self
-            .runs
-            .get(&task)
-            .is_some_and(|l| l.run.progress == crate::flow::engine::Progress::Finished)
-        {
+        if self.runs.get(&task).is_some_and(|l| l.run.progress == Progress::Finished) {
             return State::Ready;
         }
         let now = Instant::now();
@@ -255,6 +296,136 @@ impl Workspace {
         }
     }
 
+    // ---- quem espera ----
+
+    /// Tudo que espera a pessoa, na ordem da barra lateral. O salto e o contador usam esta
+    /// mesma lista. Abas de shell e de comando não entram.
+    pub fn waiting_items(&self, cx: &App) -> Vec<Item> {
+        self.ordered_tasks().into_iter().flat_map(|id| self.waits_in(id, cx)).collect()
+    }
+
+    fn waits_in(&self, task: i64, cx: &App) -> Vec<Item> {
+        if self.runs.contains_key(&task) {
+            return self.run_waits(task, cx);
+        }
+        let item = self.agent_view(task).and_then(|view| {
+            let terminal = view.read(cx);
+            let kind = match terminal.status() {
+                Status::NeedsReply => Kind::Question,
+                Status::Exited(_) => Kind::Failure,
+                Status::Done => Kind::Ready,
+                Status::Idle | Status::Working => return None,
+            };
+            let place = Place::Tab { task, tab: view.entity_id().as_u64() };
+            Some(Item { place, kind, event: terminal.event()? })
+        });
+        item.into_iter().collect()
+    }
+
+    /// O que a pessoa tem à frente, no painel em foco.
+    fn front_place(&self) -> Option<Place> {
+        let task = self.active.filter(|_| self.page == Page::Task && !self.picking())?;
+        if let Some(tab) = self.active_tab() {
+            return Some(Place::Tab { task, tab: tab.view.entity_id().as_u64() });
+        }
+        let live = self.runs.get(&task)?;
+        let step = live.selected.or_else(|| live.run.needs().next().map(|(id, _)| id));
+        Some(match step.filter(|_| live.run.progress == Progress::Running) {
+            Some(step) => Place::Step { task, step },
+            None => Place::Flow { task },
+        })
+    }
+
+    /// Quantos pedidos, fora os que estão à vista e os adiados, esperam a pessoa.
+    pub fn waiting(&self, cx: &App) -> usize {
+        let front = self.front_place();
+        let beside = self.visible_beside().map(|v| v.as_u64());
+        let shown = |place: Place| {
+            Some(place) == front || matches!(place, Place::Tab { tab, .. } if Some(tab) == beside)
+        };
+        let turn = &self.attention.turn;
+        let items = self.waiting_items(cx);
+        items.iter().filter(|i| !shown(i.place) && !turn.is_deferred(i.event)).count()
+    }
+
+    /// Pula para o próximo que espera a pessoa: perguntas, depois falhas, depois quem terminou.
+    pub fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.waiting_items(cx);
+        let front = self.front_place();
+        match self.attention.turn.next(&items, front) {
+            Some(next) => self.open_place(next.place, window, cx),
+            None if items.is_empty() => self.say("Nenhum terminal está esperando você.", false, cx),
+            None if items.iter().any(|i| self.attention.turn.is_deferred(i.event)) => {
+                self.say("Só resta o que você adiou. Continua em Ativos.", false, cx)
+            }
+            None => self.say("Só o que está à frente espera você.", false, cx),
+        }
+    }
+
+    fn open_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let task = place.task();
+        self.select_task(task, window, cx);
+        if let Place::Tab { tab, .. } = place {
+            let at = self
+                .terminals
+                .get(&task)
+                .and_then(|set| set.tabs.iter().position(|t| t.view.entity_id().as_u64() == tab));
+            if let Some(at) = at {
+                self.select_tab(at, window, cx);
+            }
+            return;
+        }
+        if let (Place::Step { step, .. }, Some(live)) = (place, self.runs.get_mut(&task)) {
+            live.selected = Some(step);
+        }
+        self.show_overview(window, cx);
+    }
+
+    /// Avisa pelo sistema, com a janela longe, e uma vez só para cada evento.
+    pub fn notify_person(
+        &mut self,
+        task: i64,
+        tab: Option<u64>,
+        event: Event,
+        alert: Alert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.is_window_active() || !self.attention.told.insert(event.id) {
+            return;
+        }
+        let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
+        cx.show_system_notification(SystemNotification {
+            tag: tag(task, tab).into(),
+            title: title.into(),
+            body: alert.text().into(),
+            actions: vec![],
+        });
+        window.request_attention();
+    }
+
+    /// Clicar na notificação leva à aba que chamou ou, se ela já fechou, à tarefa.
+    pub fn follow_notification(&mut self, from: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((task, tab)) = read_tag(from) else { return };
+        let Some(title) = self.task(task).map(|t| t.title.clone()) else { return };
+        // O que a pessoa estava preenchendo não se perde.
+        if self.modal.is_some() {
+            self.say(format!("“{title}” chamou você."), false, cx);
+            return;
+        }
+        let open = tab.filter(|tab| {
+            let mut tabs = self.terminals.get(&task).into_iter().flat_map(|set| &set.tabs);
+            tabs.any(|t| t.view.entity_id().as_u64() == *tab)
+        });
+        match open {
+            Some(tab) => self.open_place(Place::Tab { task, tab }, window, cx),
+            None if self.runs.contains_key(&task) => {
+                self.open_place(Place::Flow { task }, window, cx)
+            }
+            None => self.select_task(task, window, cx),
+        }
+    }
+
     // ---- responder ----
 
     fn answer_question(
@@ -322,14 +493,12 @@ impl Workspace {
         .detach();
     }
 
-    /// Num fluxo com várias etapas abertas, vai direto à que perguntou.
+    /// Num terminal com várias abas, vai direto à que perguntou.
     fn open_question(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_task(task, window, cx);
-        let tab = self.terminals.get(&task).and_then(|t| {
-            t.tabs.iter().rposition(|t| t.step.is_some() && t.view.read(cx).asking())
-        });
-        if let Some(tab) = tab {
-            self.select_tab(tab, window, cx);
+        let first = self.waits_in(task, cx).into_iter().min_by_key(|i| (i.kind, i.event.since));
+        match first {
+            Some(item) => self.open_place(item.place, window, cx),
+            None => self.select_task(task, window, cx),
         }
     }
 
@@ -361,6 +530,7 @@ impl Workspace {
         };
         let mut height = LINE_H + PADDING;
         let open = small_button(("abrir", id as u64), "Abrir")
+            .debug_selector(|| format!("abrir-{id}"))
             .h(px(LINE_H))
             .px(px(6.))
             .bg(gpui::transparent_black())
@@ -369,6 +539,32 @@ impl Workspace {
                 cx.stop_propagation();
                 this.open_question(id, window, cx)
             }));
+        // O que apareceu depois deste desenho não entra no adiamento.
+        let events: Vec<_> = self.waits_in(id, cx).into_iter().map(|i| i.event).collect();
+        let deferred = events.iter().all(|e| self.attention.turn.is_deferred(*e));
+        let defer = (!events.is_empty()).then(|| {
+            if deferred {
+                let said = div().flex_none().text_size(px(11.)).text_color(faint());
+                return said.child("adiado").into_any_element();
+            }
+            small_button(("adiar", id as u64), "Adiar")
+                .debug_selector(|| format!("adiar-{id}"))
+                .h(px(LINE_H))
+                .px(px(6.))
+                .bg(gpui::transparent_black())
+                .text_color(muted())
+                .tooltip(super::widgets::tip("Tirar do Ctrl Shift J até haver um pedido novo"))
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    // Pelo teclado, o foco está no botão que vai sumir.
+                    if matches!(e, ClickEvent::Keyboard(_)) {
+                        this.focus_terminal(window, cx);
+                    }
+                    events.iter().for_each(|e| this.attention.turn.defer(*e));
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
         let header = div()
             .h(px(LINE_H))
             .flex()
@@ -381,10 +577,11 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(coral())
+                    .text_color(if deferred { muted() } else { coral() })
                     .tooltip(plain_tip(tip))
                     .child(text),
             )
+            .children(defer)
             .child(open);
         let mut block = div()
             .mx(px(8.))
@@ -1056,6 +1253,16 @@ pub fn elapsed(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_says_where_it_came_from() {
+        for (task, tab) in [(7, None), (7, Some(4294967301))] {
+            assert_eq!(read_tag(&tag(task, tab)), Some((task, tab)));
+        }
+        for other in ["tarefa-", "tarefa-x", "tarefa-7-aba-", "outra-7"] {
+            assert_eq!(read_tag(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn readable_durations() {

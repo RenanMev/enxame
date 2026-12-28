@@ -32,7 +32,7 @@ packaging/deb.sh   # gera dist/*.deb
 | Ctrl Shift N | Novo terminal |
 | Ctrl Shift I | Começar de uma issue do GitHub |
 | Ctrl Shift S | Pedidos salvos: enviar ao agente aberto ou inserir no pedido |
-| Ctrl Shift J | Ir para o próximo terminal que espera você |
+| Ctrl Shift J | Ir para o próximo que espera você: primeiro as perguntas, depois as falhas e por fim quem terminou |
 | Ctrl Shift P | Buscar terminal ou comando |
 | Ctrl Shift D | Alterações |
 | Ctrl Shift G | Commitar (abre as alterações na mensagem) |

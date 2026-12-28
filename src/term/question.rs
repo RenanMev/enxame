@@ -1,6 +1,8 @@
 //! Lê a pergunta que um agente deixou na tela, para responder sem abrir o terminal.
 //! Na dúvida não lê nada: um botão errado aprovaria algo pela pessoa.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
     /// Uma tecla só: o menu escolhe no toque.
@@ -36,6 +38,72 @@ impl PartialEq for Question {
     fn eq(&self, o: &Self) -> bool {
         self.text == o.text && self.context == o.context && self.choices == o.choices
     }
+}
+
+/// Distingue uma pergunta da outra sem guardar o que estava na tela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    whole: u64,
+    /// A última palavra e as respostas: o que não muda quando a tela estreita e a pergunta
+    /// quebra em outro lugar.
+    pub ending: u64,
+}
+
+impl Question {
+    pub fn key(&self) -> Key {
+        // Num menu numerado a pergunta já está no contexto.
+        let text = Some(&self.text).filter(|t| !self.context.lines().any(|l| l == *t));
+        let context = self.context.lines().chain(text.map(String::as_str)).filter_map(steady);
+        let replies = self.choices.iter().map(|c| c.full.clone());
+        let last = self.text.split_whitespace().last().map(String::from);
+        Key {
+            whole: digest(context.chain(replies.clone())),
+            ending: digest(last.into_iter().chain(replies)),
+        }
+    }
+}
+
+/// A chave de uma pergunta que `read` não entende: o fim da tela, sem a marca de seleção.
+pub fn loose_key(screen: &str) -> Key {
+    let lines: Vec<_> = screen
+        .lines()
+        .rev()
+        .map(Line::new)
+        .filter(|l| !l.empty() && !l.border && !footer(&l.s))
+        .filter_map(|l| steady(l.s.trim_start().trim_start_matches(['❯', '›', '▶', '>', '→'])))
+        .take(8)
+        .collect();
+    Key { whole: digest(lines), ending: 0 }
+}
+
+/// Espaços não contam: uma linha que quebra em outro lugar continua a mesma.
+fn digest(lines: impl IntoIterator<Item = String>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for line in lines {
+        line.chars().filter(|c| !c.is_whitespace()).for_each(|c| c.hash(&mut hash));
+    }
+    hash.finish()
+}
+
+/// A linha sem o que muda sozinho: sinais que piscam e contadores de tempo. `None` quando
+/// ela é só a animação de quem trabalha.
+fn steady(line: &str) -> Option<String> {
+    let line = line.trim();
+    let spins = |c: char| "✢✳✶✻✽".contains(c) || ('\u{2800}'..='\u{28ff}').contains(&c);
+    let moving = line.starts_with(spins)
+        || line.starts_with(['·', '*']) && line.contains('…')
+        || line.to_lowercase().contains("to interrupt");
+    if moving {
+        return None;
+    }
+    let line = line.trim_start_matches(['●', '○', '⏺', '•']).trim_start();
+    // “Rodando… (12s)”. Num comando o número faz parte do que se pergunta.
+    let cut = line.rfind('…').filter(|_| !line.starts_with("$ ")).filter(|at| {
+        let rest = line[at + '…'.len_utf8()..].trim_start().trim_start_matches('(');
+        let unit = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        unit.len() < rest.len() && unit.starts_with(['s', 'm', 'h'])
+    });
+    Some(cut.map_or(line, |at| &line[..at]).to_string())
 }
 
 struct Line {
@@ -283,6 +351,11 @@ fn numbered_menu(lines: &[Line]) -> Option<Question> {
         .iter()
         .any(|(r, _)| ["[ ]", "[x]", "[X]", "[✔]", "☐", "☒"].iter().any(|p| r.starts_with(p)));
     let choices = if multiple || choices.len() > 9 {
+        // Sem botões, as opções ainda distinguem uma pergunta da outra. As caixas não.
+        all.extend(choices.into_iter().map(|(_, full)| {
+            let unmarked = full.trim_start_matches(['[', ']', 'x', 'X', '✔', ' ', '☐', '☒']);
+            unmarked.to_string()
+        }));
         vec![]
     } else {
         const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -407,6 +480,57 @@ fn arrow_list(lines: &[Line]) -> Option<Question> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(screen: &str) -> Key {
+        read(screen).unwrap().key()
+    }
+
+    #[test]
+    fn a_redraw_keeps_the_key() {
+        let same = [
+            CLAUDE.replace("● Vou", "  Vou"),
+            CLAUDE.replace(" ❯ 1.", "   1.").replace("   2.", " ❯ 2."),
+        ];
+        for screen in same {
+            assert_eq!(key(CLAUDE), key(&screen), "{screen}");
+        }
+        let screen = |above: &str| format!("{above}\n\nSeguir?\n❯ 1. Sim\n  2. Não\n");
+        let quiet = key(&screen("● Teste"));
+        for above in ["○ Teste", "Teste\n✻ Pensando… 2s", "• Teste\n⠙ Working (3s)"] {
+            assert_eq!(quiet, key(&screen(above)), "{above}");
+        }
+        assert_eq!(
+            key(&screen("⎿ Rodando… (12s)")),
+            key(&screen("⎿ Rodando… (1m 3s)")),
+            "o relógio andou"
+        );
+        // A mesma pergunta numa tela mais estreita.
+        assert_eq!(
+            key("Rodar o teste de frete agora? (y/n)").whole,
+            key("Rodar o teste\nde frete agora? (y/n)").whole
+        );
+    }
+
+    #[test]
+    fn another_request_has_another_key() {
+        assert_ne!(key(CLAUDE), key(&CLAUDE.replace("rm -rf build", "rm -rf src")));
+        let wait = |s: &str| format!("$ sleep {s}\n\nSeguir?\n❯ 1. Sim\n  2. Não\n");
+        assert_ne!(key(&wait("5s")), key(&wait("50s")), "o tempo é parte do comando");
+        assert_ne!(key(&wait("… 5s")), key(&wait("… 50s")));
+        let boxes = |a: &str, b: &str| {
+            format!("Quais?\n❯ 1. [{a}] {b}\n  2. [ ] dois\n\n  Enter to select\n")
+        };
+        assert_eq!(key(&boxes(" ", "um")), key(&boxes("x", "um")));
+        assert_ne!(key(&boxes(" ", "um")), key(&boxes(" ", "três")));
+    }
+
+    #[test]
+    fn a_question_without_buttons_has_a_key() {
+        let screen =
+            |a: &str, b: &str| format!("Escolha\n{a} 1. um\n{b} 2. dois\nenter to confirm");
+        assert_eq!(loose_key(&screen("❯", " ")), loose_key(&screen(" ", "❯")));
+        assert_ne!(loose_key("Apagar a? [y/N] x"), loose_key("Apagar b? [y/N] x"));
+    }
 
     fn labels(p: &Question) -> Vec<&str> {
         p.choices.iter().map(|o| o.label.as_str()).collect()

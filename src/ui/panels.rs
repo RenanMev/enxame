@@ -237,14 +237,6 @@ impl Workspace {
         Some(self.tab_of(d.other())?.view.entity_id())
     }
 
-    pub fn task_beside(&self) -> Option<i64> {
-        self.visible_beside()?;
-        match self.panels.layout.0?.other() {
-            Content::Terminal { task, .. } => Some(task),
-            Content::Picker => None,
-        }
-    }
-
     // ---- mudanças ----
 
     /// Antes de trocar de tarefa: se o outro painel mostra a pedida, é aquele mesmo
@@ -392,7 +384,8 @@ impl Workspace {
                 self.visible_beside().and_then(|_| self.tab_of(self.panels.layout.0?.other()))
             {
                 let view = tab.view.clone();
-                if view.read(cx).status() == Status::Done {
+                let terminal = view.read(cx);
+                if terminal.status() != Status::NeedsReply && terminal.event().is_some() {
                     cx.defer(move |cx| view.update(cx, |v, cx| v.mark_seen(cx)));
                 }
             }

@@ -8,8 +8,7 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla, SharedString,
-    SystemNotification, Window,
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla, SharedString, Window,
 };
 use gpui_component::{
     input::{Textarea, TextareaState},
@@ -17,6 +16,7 @@ use gpui_component::{
 };
 
 use super::{
+    attention::Alert,
     board::{self, Board, Extra, Look},
     flows::zoom_controls,
     shell::still,
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     flow::{
-        engine::{Action, Choice, Event, Progress, Run, State},
+        engine::{Action, Choice, Event, Progress, Reason, Run, State},
         model::{Kind, StepId},
         notice,
         work::{self, Site},
@@ -35,7 +35,8 @@ use crate::{
     harness::{self, Start},
     kanban::{self, Role as Column},
     store::Task,
-    term::{Delivery, Launch, Status},
+    term::{self, Delivery, Launch, Status},
+    waiting::{self, Item, Place},
 };
 
 /// Silêncio, sem aviso, que já conta como parado.
@@ -76,6 +77,10 @@ pub struct LiveRun {
     saved: Instant,
     /// O primeiro clique em cancelar já foi dado.
     cancelling: bool,
+    /// O último chamado de cada etapa.
+    calls: HashMap<StepId, term::Event>,
+    /// Quando o fluxo pausou ou terminou.
+    stopped: term::Event,
 }
 
 impl LiveRun {
@@ -98,7 +103,11 @@ impl LiveRun {
                 (s.id, field)
             })
             .collect();
+        let now = Instant::now();
         Self {
+            // As etapas que já chamavam antes de o app fechar.
+            calls: run.needs().map(|(id, _)| (id, term::Event::new(now))).collect(),
+            stopped: term::Event::new(now),
             token: NEXT.fetch_add(1, Ordering::Relaxed),
             replies,
             seen: run.progress == Progress::Finished,
@@ -387,6 +396,7 @@ impl Workspace {
             live.saved = Instant::now();
             if let Err(e) = self.store.save_run(task, &live.run) {
                 live.run.pause();
+                live.stopped = term::Event::new(Instant::now());
                 self.say(
                     format!("Pausei o fluxo: não consegui gravar o andamento ({e:#})."),
                     true,
@@ -473,18 +483,7 @@ impl Workspace {
                     self.tell_later(task, window, cx, async move { vec![work.await] });
                 }
                 Action::Drop { lanes } => self.drop_lanes(task, lanes, window, cx),
-                Action::Call { step, why } => {
-                    if let Some(live) = self.runs.get_mut(&task) {
-                        // Quem já está respondendo a uma etapa continua nela.
-                        let answering = live
-                            .selected
-                            .is_some_and(|s| matches!(live.run.state(s), State::Needs(_)));
-                        if !answering {
-                            live.selected = Some(step);
-                        }
-                    }
-                    self.notify_run(task, why, window, cx);
-                }
+                Action::Call { step, .. } => self.call_person(task, step, window, cx),
                 Action::Finish => {
                     self.finish_card(task, cx);
                     // Quem confere o trabalho de um ajudante é quem o abriu.
@@ -494,13 +493,15 @@ impl Workspace {
                         || self.active == Some(task)
                             && self.page == Page::Task
                             && window.is_window_active();
+                    let event = term::Event::new(Instant::now());
                     if let Some(live) = self.runs.get_mut(&task) {
                         live.seen = watching;
+                        live.stopped = event;
                     }
                     if helped {
                         self.wake_pilot(task, cx);
                     } else {
-                        self.notify_run(task, "O fluxo terminou.".into(), window, cx);
+                        self.notify_person(task, None, event, Alert::FlowEnded, window, cx);
                     }
                 }
             }
@@ -532,18 +533,33 @@ impl Workspace {
         .detach();
     }
 
-    fn notify_run(&mut self, task: i64, body: String, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_window_active() {
-            return;
+    /// Uma etapa precisa da pessoa.
+    fn call_person(
+        &mut self,
+        task: i64,
+        step: StepId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.step_tab(task, step).map(|(_, t)| t.view.clone());
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        let State::Needs(need) = live.run.state(step) else { return };
+        let alert = match need.reason {
+            _ if need.question => Alert::StepQuestion,
+            Reason::Decision => Alert::StepDecision,
+            Reason::Failure => Alert::StepFailure,
+        };
+        // A pergunta que some e volta à tela chama de novo, mas é o mesmo evento.
+        let asked = view.as_ref().filter(|_| need.question).and_then(|v| v.read(cx).question());
+        let event = asked.unwrap_or_else(|| term::Event::new(Instant::now()));
+        live.calls.insert(step, event);
+        // Quem já está respondendo a uma etapa continua nela.
+        let answering = live.selected.is_some_and(|s| matches!(live.run.state(s), State::Needs(_)));
+        if !answering {
+            live.selected = Some(step);
         }
-        let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
-        cx.show_system_notification(SystemNotification {
-            tag: format!("tarefa-{task}").into(),
-            title: title.into(),
-            body: body.chars().take(200).collect::<String>().into(),
-            actions: vec![],
-        });
-        window.request_attention();
+        let tab = view.map(|v| v.entity_id().as_u64());
+        self.notify_person(task, tab, event, alert, window, cx);
     }
 
     fn step_tab(&self, task: i64, step: StepId) -> Option<(usize, &Tab)> {
@@ -838,6 +854,46 @@ impl Workspace {
             live.asked.insert(step, Instant::now());
             self.tell(task, Event::Silent { step, round }, window, cx);
         }
+    }
+
+    /// O que espera a pessoa num fluxo: perguntas nas abas das etapas, chamados no quadro.
+    pub fn run_waits(&self, task: i64, cx: &gpui::App) -> Vec<Item> {
+        let Some(live) = self.runs.get(&task) else { return vec![] };
+        let stopped =
+            Item { place: Place::Flow { task }, kind: waiting::Kind::Ready, event: live.stopped };
+        match live.run.progress {
+            Progress::Paused => return vec![stopped],
+            Progress::Cancelled => return vec![],
+            Progress::Finished if live.seen => return vec![],
+            Progress::Finished => return vec![stopped],
+            Progress::Running => {}
+        }
+        let wait = |step: StepId| {
+            let need = match live.run.state(step) {
+                State::Working => None,
+                State::Needs(need) => Some(need),
+                _ => return None,
+            };
+            let tab = self.step_tab(task, step).map(|(_, tab)| &tab.view);
+            // A pergunta na tela vale antes mesmo de a ronda passar por ela.
+            let asking = tab.filter(|v| {
+                v.read(cx).status() == Status::NeedsReply || need.is_some_and(|n| n.question)
+            });
+            let called = need.and_then(|_| live.calls.get(&step).copied());
+            if let Some(view) = asking {
+                return Some(Item {
+                    place: Place::Tab { task, tab: view.entity_id().as_u64() },
+                    kind: waiting::Kind::Question,
+                    event: view.read(cx).question().or(called)?,
+                });
+            }
+            let kind = match need?.reason {
+                Reason::Decision => waiting::Kind::Question,
+                Reason::Failure => waiting::Kind::Failure,
+            };
+            Some(Item { place: Place::Step { task, step }, kind, event: called? })
+        };
+        live.run.flow.steps.iter().filter_map(|s| wait(s.id)).collect()
     }
 
     // ---- tela ----

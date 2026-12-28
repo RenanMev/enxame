@@ -10,5 +10,5 @@ mod view;
 
 pub use search::Search;
 pub use session::Launch;
-pub use status::{Origin, Status};
+pub use status::{Event, Origin, Status};
 pub use view::{bind_keys, Delivery, TerminalEvent, TerminalView};

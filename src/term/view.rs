@@ -23,7 +23,7 @@ use super::{
     element::{Metrics, TerminalElement},
     keys, palette,
     session::{Dims, Launch, Proxy, Session, SessionEvent},
-    status::{asks_for_reply, Origin, Status, Tracker},
+    status::{asks_for_reply, Event, Origin, Status, Tracker},
 };
 
 use crate::ui::theme;
@@ -56,6 +56,7 @@ pub fn bind_keys(cx: &mut App) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TerminalEvent {
+    /// O estado mudou, ou o mesmo estado agora é de outro pedido.
     StatusChanged(Status),
 }
 
@@ -169,6 +170,16 @@ impl TerminalView {
         self.tracker.origin()
     }
 
+    /// O que espera a pessoa neste terminal.
+    pub fn event(&self) -> Option<Event> {
+        self.tracker.event()
+    }
+
+    /// A pergunta que ainda pode estar na tela.
+    pub fn question(&self) -> Option<Event> {
+        self.tracker.question()
+    }
+
     pub fn term(&self) -> Arc<FairMutex<Term<Proxy>>> {
         self.session.term.clone()
     }
@@ -279,10 +290,18 @@ impl TerminalView {
     }
 
     fn with_status(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Tracker)) {
-        let before = self.tracker.status;
+        let before = (self.tracker.status, self.tracker.event());
         f(&mut self.tracker);
-        if self.tracker.status != before {
+        self.tell_change(before, cx);
+    }
+
+    fn tell_change(&self, (status, event): (Status, Option<Event>), cx: &mut Context<Self>) {
+        let now = self.tracker.event();
+        // Uma falha vista deixa de esperar, mas o terminal não encerrou de novo.
+        if self.tracker.status != status || now.is_some() && now != event {
             cx.emit(TerminalEvent::StatusChanged(self.tracker.status));
+        }
+        if self.tracker.status != status || now != event {
             cx.notify();
         }
     }
@@ -306,7 +325,7 @@ impl TerminalView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             SessionEvent::Exited(code) => {
-                self.with_status(cx, |t| t.exit(code));
+                self.with_status(cx, |t| t.exit(code, Instant::now()));
             }
         }
         cx.notify();
@@ -317,13 +336,10 @@ impl TerminalView {
         self.ticker = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let again = this.update(cx, |this, cx| {
-                let before = this.tracker.status;
+                let before = (this.tracker.status, this.tracker.event());
                 let session = &this.session;
                 this.tracker.tick(Instant::now(), || session.screen_text());
-                if this.tracker.status != before {
-                    cx.emit(TerminalEvent::StatusChanged(this.tracker.status));
-                    cx.notify();
-                }
+                this.tell_change(before, cx);
                 let again = this.tracker.pending();
                 if !again {
                     this.ticker = None;
@@ -452,7 +468,10 @@ impl TerminalView {
     /// Avisa o programa sobre o mouse. `button` segue o protocolo do xterm.
     fn report(&mut self, button: u8, pressed: bool, row: usize, col: usize, m: &Modifiers) {
         // Passar o mouse (32) não muda nada; clicar e rolar, sim.
-        self.touches += (button & 32 == 0) as u64;
+        if button & 32 == 0 {
+            self.touches += 1;
+            self.tracker.touched();
+        }
         let code = button + 4 * m.shift as u8 + 8 * m.alt as u8 + 16 * m.control as u8;
         if self.session.mode().contains(TermMode::SGR_MOUSE) {
             let end = if pressed { 'M' } else { 'm' };

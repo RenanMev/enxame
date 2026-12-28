@@ -356,7 +356,14 @@ fn the_changes_panel_shows_every_state(cx: &mut TestAppContext) {
     std::fs::remove_file(&on).unwrap();
     w.click(button);
     until(&mut w, "o comando começar", started(&on));
-    w.keys("ctrl-c");
+    // O bash às vezes engole o Ctrl C entre um sleep e outro: insiste, como a pessoa faria.
+    until(&mut w, "o comando parar", |w| {
+        let state = seen(w, one, test);
+        if state == Standing::Running {
+            w.keys("ctrl-c");
+        }
+        state == Standing::Interrupted
+    });
     shows(&mut w, test, "interrompido");
 }
 
