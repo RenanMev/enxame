@@ -14,8 +14,13 @@ use super::{
     model::{child_lane, lane_label, parent_lane, Exit, Flow, Kind, Lane, Step, StepId},
     notice::{clip, command_path, Notice, Outcome},
 };
+use crate::process::Process;
 
 const MAX_COMMAND_OUTPUT: usize = 8_000;
+/// Sobe quando um andamento gravado deixa de fazer sentido para uma versão anterior.
+pub const FORMAT: u32 = 1;
+const INTERRUPTED: &str = "O Enxame foi fechado no meio desta etapa. Veja o que já está feito, \
+                           com git status e git log, e continue daí.";
 /// O que o shell devolve quando não pode executar ou não acha o comando.
 const NOT_RUN: [i32; 2] = [126, 127];
 
@@ -131,6 +136,32 @@ impl Ended {
     }
 }
 
+/// O que uma etapa mandou começar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Work {
+    Agent,
+    Command,
+    Split,
+    Merge,
+}
+
+/// O último trabalho que a etapa pediu. É gravado antes de começar: depois de uma queda,
+/// diz o que estava para acontecer e se chegou a acontecer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dispatch {
+    pub work: Work,
+    pub round: u32,
+    /// O commit em que a pasta estava na hora do envio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// O terminal abriu, ou o agente recebeu o pedido.
+    #[serde(default)]
+    pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<Process>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StepRun {
     pub state: State,
@@ -156,6 +187,32 @@ pub struct StepRun {
     /// Só no teste de um Ralph: a impressão da última falha, para reconhecer uma repetida.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<u64>,
+    /// Falta no que foi gravado por uma versão anterior e em quem não está trabalhando.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<Dispatch>,
+}
+
+impl StepRun {
+    /// Estava trabalhando, e não esperando uma decisão da pessoa.
+    pub fn in_the_middle(&self) -> bool {
+        match &self.state {
+            State::Working | State::Preparing => true,
+            // A pergunta estava num terminal que não existe mais.
+            State::Needs(n) => n.question,
+            _ => false,
+        }
+    }
+
+    /// O recado para continuar, com o anterior junto se ele não chegou ao agente.
+    fn unheard(&self) -> String {
+        let last = self.note.strip_suffix(INTERRUPTED).unwrap_or(&self.note).trim();
+        let lost = self.dispatch.as_ref().is_some_and(|d| !d.sent);
+        // O que a etapa recebeu já vai em todo pedido que recomeça.
+        if !lost || last.is_empty() || last == self.received.trim() {
+            return INTERRUPTED.into();
+        }
+        format!("{last}\n\n{INTERRUPTED}")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,6 +246,9 @@ pub struct Run {
     pub spent_ms: u64,
     #[serde(default)]
     pub granted: u32,
+    /// O formato em que foi gravado; zero antes de existir esta conta.
+    #[serde(default)]
+    pub version: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +265,12 @@ pub enum Event {
         round: u32,
         code: i32,
         output: String,
+    },
+    /// O pedido chegou: o terminal abriu, ou o agente recebeu o texto.
+    Sent {
+        step: StepId,
+        round: u32,
+        process: Option<Process>,
     },
     /// O agente parou sem avisar.
     Silent {
@@ -264,6 +330,7 @@ impl Event {
         match self {
             Self::Notice { step, round, .. }
             | Self::Command { step, round, .. }
+            | Self::Sent { step, round, .. }
             | Self::Silent { step, round }
             | Self::Asking { step, round }
             | Self::Answered { step, round }
@@ -331,6 +398,7 @@ impl Run {
             progress: Progress::Running,
             spent_ms: 0,
             granted: 0,
+            version: FORMAT,
         }
     }
 
@@ -341,6 +409,18 @@ impl Run {
 
     pub fn place(&self, step: StepId) -> Option<&Place> {
         self.places.get(&self.lane_of(step))
+    }
+
+    /// Onde está o trabalho da etapa; antes de ela ter a própria cópia, a pasta de origem.
+    pub fn ground(&self, step: StepId) -> Option<&Place> {
+        self.place(step).or_else(|| self.places.get(parent_lane(&self.lane_of(step))))
+    }
+
+    /// Anota o commit da pasta num envio que ainda vai começar.
+    pub fn note_head(&mut self, step: StepId, head: Option<String>) {
+        if let Some(d) = self.at(step).dispatch.as_mut().filter(|d| !d.sent) {
+            d.head = head;
+        }
     }
 
     pub fn state(&self, step: StepId) -> &State {
@@ -436,8 +516,9 @@ impl Run {
         open
     }
 
-    /// Refaz as etapas que estavam no meio.
-    pub fn resume(&mut self) -> Actions {
+    /// Refaz as etapas que estavam no meio, na mesma tentativa. As de `keep` já têm o aviso
+    /// gravado ou o terminal vivo: continuam na mesma rodada, sem outro pedido.
+    pub fn resume(&mut self, keep: &BTreeSet<StepId>) -> Actions {
         let mut out = vec![];
         if self.progress != Progress::Paused {
             return out;
@@ -446,21 +527,18 @@ impl Run {
         let open: Vec<_> = self
             .steps
             .iter()
-            .filter(|(_, s)| match &s.state {
-                State::Working | State::Preparing => true,
-                // A pergunta estava num terminal que não existe mais.
-                State::Needs(n) => n.question,
-                _ => false,
-            })
+            .filter(|(id, s)| s.in_the_middle() && !keep.contains(id))
             .map(|(id, s)| (*id, s.state == State::Preparing))
             .collect();
         let mut splits: BTreeMap<Lane, Vec<(Lane, StepId)>> = BTreeMap::new();
         for (id, preparing) in open {
             if preparing {
                 let lane = self.lane_of(id);
+                self.dispatch(id, Work::Split);
                 splits.entry(parent_lane(&lane).into()).or_default().push((lane, id));
             } else {
-                self.again(id, "O Enxame foi fechado no meio desta etapa. Veja o que já está feito, com git status e git log, e continue daí.", &mut out);
+                let note = self.at(id).unheard();
+                self.again(id, &note, &mut out);
             }
         }
         out.extend(splits.into_iter().map(|(from, lanes)| Action::Split { from, lanes }));
@@ -512,6 +590,12 @@ impl Run {
                     } else {
                         self.leave(step, Exit::No, Some(Ended::Failed), note, &mut out);
                     }
+                }
+            }
+            Event::Sent { step, process, .. } => {
+                if let Some(d) = self.at(step).dispatch.as_mut() {
+                    d.sent = true;
+                    d.process = process;
                 }
             }
             Event::Silent { step, .. } => {
@@ -807,6 +891,7 @@ impl Run {
         if kind != Kind::Join && self.place(step).is_none() {
             let lane = self.lane_of(step);
             self.at(step).state = State::Preparing;
+            self.dispatch(step, Work::Split);
             out.push(Action::Split { from: parent_lane(&lane).into(), lanes: vec![(lane, step)] });
             return;
         }
@@ -873,6 +958,8 @@ impl Run {
         let s = self.at(step);
         s.received = note.clone();
         s.ended = None;
+        // Uma etapa da pessoa não manda começar nada.
+        s.dispatch = None;
         s.reminded = false;
         s.nagged = false;
         match kind {
@@ -885,7 +972,9 @@ impl Run {
             Kind::Command => {
                 s.round += 1;
                 s.state = State::Working;
-                out.push(Action::Command { step, round: s.round });
+                let round = s.round;
+                self.dispatch(step, Work::Command);
+                out.push(Action::Command { step, round });
             }
             Kind::Human => {
                 let text = self.flow.step(step).map(|s| s.text.trim().to_string());
@@ -948,6 +1037,7 @@ impl Run {
             s.returns += 1;
         }
         self.at(step).state = State::Done;
+        self.at(step).dispatch = None;
         let lane = self.lane_of(step);
         match targets.as_slice() {
             [] => {
@@ -975,6 +1065,7 @@ impl Run {
                     let s = self.at(*to);
                     s.state = State::Preparing;
                     s.received = note.clone();
+                    self.dispatch(*to, Work::Split);
                     lanes.push((child, *to));
                 }
                 if !lanes.is_empty() {
@@ -1028,12 +1119,21 @@ impl Run {
         (0..step.targets(exit).len()).map(|i| child_lane(parent, step.id, exit, i)).collect()
     }
 
+    /// Registra o que vai começar. Quem grava o andamento grava isto junto, antes de agir.
+    fn dispatch(&mut self, step: StepId, work: Work) {
+        let s = self.at(step);
+        // O agente da rodada anterior pode continuar aberto até este pedido chegar.
+        let process = s.dispatch.take().and_then(|d| d.process);
+        s.dispatch = Some(Dispatch { work, round: s.round, head: None, sent: false, process });
+    }
+
     fn merge(&mut self, step: StepId, skip: usize, out: &mut Actions) {
         let into = self.lane_of(step);
         let s = self.at(step);
         s.state = State::Working;
         s.merged = skip;
         let lanes = s.arrived.keys().cloned().collect();
+        self.dispatch(step, Work::Merge);
         out.push(Action::Merge { step, into, lanes, skip });
     }
 
@@ -1057,6 +1157,7 @@ impl Run {
         s.ended = None;
         s.note = note.into();
         let round = s.round;
+        self.dispatch(step, Work::Agent);
         let ending = self.ending(step, round);
         let follow = format!("{note}\n\n{ending}");
         let fresh = self.brief(step, note, &ending);
@@ -1287,6 +1388,7 @@ mod tests {
             let (step, round, before) = (2, 1, r.clone());
             for event in [
                 Event::Failed { step, round, why: "git".into() },
+                Event::Sent { step, round, process: None },
                 Event::Closed { step, round },
                 Event::Silent { step, round },
                 Event::Asking { step, round },
@@ -1471,10 +1573,10 @@ mod tests {
         let mut r: Run = serde_json::from_str(&text).unwrap();
         r.pause();
         assert!(say(&mut r, 3, Outcome::Ok, "x").is_empty(), "parado, nada anda");
-        assert_eq!(short(&r.resume()), ["pede 3 r2"]);
+        assert_eq!(short(&r.resume(&BTreeSet::new())), ["pede 3 r2"]);
         assert_eq!(short(&say(&mut r, 3, Outcome::Ok, "tela")), ["une 4: 2 desde 0"]);
         r.pause();
-        assert_eq!(short(&r.resume()), ["une 4: 2 desde 0"]);
+        assert_eq!(short(&r.resume(&BTreeSet::new())), ["une 4: 2 desde 0"]);
     }
 
     #[test]
@@ -1482,7 +1584,7 @@ mod tests {
         let mut r = run(2);
         r.start();
         r.pause();
-        assert_eq!(short(&r.resume()), ["divide \"\" em 2"]);
+        assert_eq!(short(&r.resume(&BTreeSet::new())), ["divide \"\" em 2"]);
     }
 
     #[test]
@@ -1758,7 +1860,7 @@ mod tests {
         assert_eq!(r.spent_ms, 10_000);
         r.pause();
         assert!(ticks(&mut r, 3_600_000).is_empty());
-        r.resume();
+        r.resume(&BTreeSet::new());
         assert_eq!(r.spent_ms, 10_000);
         assert_eq!(short(&ticks(&mut r, 50_000)), ["chama 2"]);
     }
@@ -1850,6 +1952,7 @@ mod tests {
                 Event::Notice { step, round, notice: notice.clone(), problem: None },
                 Event::Command { step, round, code: 0, output: String::new() },
                 Event::Command { step, round, code: 1, output: String::new() },
+                Event::Sent { step, round, process: None },
                 Event::Silent { step, round },
                 Event::Asking { step, round },
                 Event::Answered { step, round },
@@ -1882,7 +1985,7 @@ mod tests {
                     assert_eq!(r.on(event.clone()), [], "{event:?}");
                 }
             }
-            assert!(r.resume().is_empty());
+            assert!(r.resume(&BTreeSet::new()).is_empty());
             r.pause();
             assert!(!r.cancel(), "já estava cancelado");
             assert_eq!(r, before);
@@ -2042,12 +2145,122 @@ mod tests {
         test_ends(&mut r, 1);
         let mut r: Run = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         r.pause();
-        assert_eq!(short(&r.resume()), ["pede 2 r3"]);
+        assert_eq!(short(&r.resume(&BTreeSet::new())), ["pede 2 r3"]);
         assert_eq!(r.attempt(), Some((2, 2)));
         say(&mut r, 2, Outcome::Ok, "corrigi");
         r.pause();
-        assert_eq!(short(&r.resume()), ["roda 3"]);
+        assert_eq!(short(&r.resume(&BTreeSet::new())), ["roda 3"]);
         assert_eq!(short(&test_ends(&mut r, 1)), ["chama 3"]);
+    }
+
+    /// Fecha e reabre: o que não foi gravado se perde.
+    fn reopen(r: &Run) -> Run {
+        let mut back: Run = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
+        assert_eq!(back, *r, "a gravação perdeu alguma coisa");
+        back.pause();
+        back
+    }
+
+    #[test]
+    fn two_failures_of_three_leave_one_attempt_even_after_opening_twice() {
+        let mut r = ralph(3);
+        r.start();
+        attempt_says(&mut r, 1, "um");
+        attempt_says(&mut r, 1, "dois");
+        assert_eq!(r.attempt(), Some((3, 3)));
+        for _ in 0..2 {
+            r = reopen(&reopen(&r));
+            assert_eq!(short(&r.resume(&BTreeSet::new())).len(), 1);
+            assert_eq!(r.attempt(), Some((3, 3)), "retomar não cobra nem devolve");
+        }
+        assert_eq!(short(&attempt_says(&mut r, 1, "três")), ["chama 3"]);
+        assert_eq!(cause(&r), Some(Cause::Attempts));
+        let mut r = reopen(&r);
+        assert!(r.resume(&BTreeSet::new()).is_empty());
+        assert_eq!(cause(&r), Some(Cause::Attempts), "o teto continua valendo");
+    }
+
+    #[test]
+    fn opening_twice_does_not_give_the_deadline_back() {
+        let mut r = timed(1);
+        ticks(&mut r, 40_000);
+        for _ in 0..2 {
+            r = reopen(&r);
+            assert_eq!(r.remaining(), Some(Duration::from_secs(20)));
+        }
+        r.resume(&BTreeSet::new());
+        assert_eq!(short(&ticks(&mut r, 20_000)), ["chama 2"]);
+    }
+
+    /// Fecha o app depois de cada acontecimento: o fim é o mesmo.
+    #[test]
+    fn closing_between_any_two_events_keeps_the_budget() {
+        let mut r = ralph(3);
+        r.start();
+        let mut asked = 0;
+        while r.needs().next().is_none() {
+            let before = (r.attempt(), r.remaining());
+            r = reopen(&r);
+            r.resume(&BTreeSet::new());
+            assert_eq!((r.attempt(), r.remaining()), before);
+            let step = if *r.state(2) == State::Working { 2 } else { 3 };
+            now(&mut r, step, |step, round| Event::Sent { step, round, process: None });
+            r = reopen(&r);
+            assert!(r.steps[&step].dispatch.as_ref().unwrap().sent);
+            r.resume(&BTreeSet::from([step]));
+            if step == 2 {
+                asked += 1;
+                say(&mut r, 2, Outcome::Ok, "fiz");
+            } else {
+                test_says(&mut r, asked, "vermelho");
+            }
+        }
+        assert_eq!((asked, cause(&r)), (3, Some(Cause::Attempts)));
+    }
+
+    #[test]
+    fn a_dispatch_is_recorded_before_it_starts_and_then_confirmed() {
+        let mut r = ralph(2);
+        r.start();
+        r.note_head(2, Some("abc".into()));
+        let dispatch = |r: &Run, step| r.steps[&step].dispatch.clone();
+        let seen = dispatch(&r, 2).unwrap();
+        assert_eq!((seen.work, seen.round, seen.sent), (Work::Agent, 1, false));
+        let me = Process::of(std::process::id());
+        r.on(Event::Sent { step: 2, round: 1, process: me.clone() });
+        r.note_head(2, None);
+        let seen = dispatch(&r, 2).unwrap();
+        assert_eq!((seen.head.as_deref(), seen.sent, seen.process), (Some("abc"), true, me));
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        assert_eq!(dispatch(&r, 2), None);
+        assert_eq!(dispatch(&r, 3).map(|d| (d.work, d.sent)), Some((Work::Command, false)));
+    }
+
+    #[test]
+    fn a_kept_step_goes_on_in_the_same_round() {
+        let mut r = ralph(2);
+        r.start();
+        let mut r = reopen(&r);
+        assert!(r.resume(&BTreeSet::from([2])).is_empty());
+        assert_eq!((r.round(2), r.progress), (1, Progress::Running));
+        assert_eq!(short(&say(&mut r, 2, Outcome::Ok, "fiz")), ["roda 3"]);
+    }
+
+    #[test]
+    fn a_message_that_never_arrived_goes_along_when_resuming() {
+        let mut r = run(0);
+        r.start();
+        say(&mut r, 2, Outcome::Stuck, "qual moeda?");
+        pick(&mut r, 2, Choice::Retry, "real");
+        for _ in 0..2 {
+            r = reopen(&r);
+            let a = r.resume(&BTreeSet::new());
+            assert_eq!(fresh(&a).matches("respondeu: real").count(), 1);
+            assert_eq!(fresh(&a).matches("foi fechado no meio").count(), 1);
+        }
+        now(&mut r, 2, |step, round| Event::Sent { step, round, process: None });
+        let mut r = reopen(&r);
+        assert!(!fresh(&r.resume(&BTreeSet::new())).contains("respondeu: real"), "já chegou");
     }
 
     #[test]
@@ -2108,9 +2321,10 @@ mod tests {
         );
         let mut r: Run = serde_json::from_str(&text).unwrap();
         assert_eq!((r.flow.attempts, r.attempt(), r.flow.blocker()), (None, None, None));
-        assert!(r.steps.values().all(|s| s.ended.is_none()));
+        assert!(r.steps.values().all(|s| s.ended.is_none() && s.dispatch.is_none()));
+        assert_eq!(r.version, 0);
         r.pause();
-        assert_eq!(short(&r.resume()), ["pede 2 r2"]);
+        assert_eq!(short(&r.resume(&BTreeSet::new())), ["pede 2 r2"]);
         say(&mut r, 2, Outcome::Ok, "a");
         assert_eq!(short(&test_ends(&mut r, 1)), ["pede 2 r3"], "a devolução extra continua");
         say(&mut r, 2, Outcome::Ok, "b");

@@ -307,7 +307,7 @@ impl Workspace {
         // O tempo em pausa não entra no prazo.
         self.beat(task, window, cx);
         let Some(live) = self.runs.get_mut(&task) else { return };
-        let actions = live.run.resume();
+        let actions = live.run.resume(&Default::default());
         self.act(task, actions, window, cx);
         self.watch_runs(window, cx);
     }
