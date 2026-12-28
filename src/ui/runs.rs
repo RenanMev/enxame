@@ -104,6 +104,7 @@ impl LiveRun {
             Progress::Paused => Status::NeedsReply,
             Progress::Running if self.run.needs().next().is_some() => Status::NeedsReply,
             Progress::Running => Status::Working,
+            Progress::Cancelled => Status::Exited(0),
             Progress::Finished if self.seen => Status::Exited(0),
             Progress::Finished => Status::Done,
         }
@@ -280,6 +281,7 @@ impl Workspace {
             .collect();
         Some(match live.run.progress {
             Progress::Finished => "terminou".into(),
+            Progress::Cancelled => "cancelado pela pessoa".into(),
             Progress::Paused => "pausado, a pessoa precisa continuar".into(),
             Progress::Running => now.join(", "),
         })

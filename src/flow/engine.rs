@@ -129,6 +129,8 @@ pub enum Progress {
     /// O app fechou no meio; só continua quando a pessoa mandar.
     Paused,
     Finished,
+    /// A pessoa desistiu: nada mais começa. As pastas, as branches e os terminais ficam.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -349,6 +351,15 @@ impl Run {
         if self.progress == Progress::Running {
             self.progress = Progress::Paused;
         }
+    }
+
+    /// Para de vez. Daqui em diante nenhum acontecimento gera ação. Diz se havia o que parar.
+    pub fn cancel(&mut self) -> bool {
+        let open = matches!(self.progress, Progress::Running | Progress::Paused);
+        if open {
+            self.progress = Progress::Cancelled;
+        }
+        open
     }
 
     /// Refaz as etapas que estavam no meio.
@@ -1559,6 +1570,65 @@ mod tests {
         common.flow.minutes = Some(1);
         common.start();
         assert!(ticks(&mut common, u64::MAX).is_empty(), "só vale no Ralph");
+    }
+
+    #[test]
+    fn nothing_happens_after_cancelling() {
+        let notice = Notice { outcome: Outcome::Ok, summary: "x".into() };
+        let events = |step, round| {
+            let choose = |choice| Event::Choose { step, choice, text: "x".into() };
+            vec![
+                Event::Notice { step, round, notice: notice.clone(), problem: None },
+                Event::Command { step, round, code: 0, output: String::new() },
+                Event::Command { step, round, code: 1, output: String::new() },
+                Event::Silent { step },
+                Event::Asking { step },
+                Event::Answered { step },
+                Event::Draft { step },
+                Event::Closed { step },
+                Event::Failed { step, why: "x".into() },
+                Event::Lanes { steps: vec![2, 3], places: BTreeMap::new() },
+                Event::Conflict { step, merged: 0, files: vec![] },
+                Event::Merged { step },
+                Event::Clock { ran: Duration::MAX },
+                choose(Choice::Retry),
+                choose(Choice::Hypothesis),
+                choose(Choice::Extend),
+                choose(Choice::Accept),
+            ]
+        };
+        // Com o agente trabalhando, com o teste rodando, à espera da pessoa, pausado e
+        // com os caminhos paralelos ainda sendo criados.
+        let (agent, mut test, mut asks, mut paused) = (timed(1), timed(1), timed(1), timed(1));
+        say(&mut test, 2, Outcome::Ok, "fiz");
+        attempt_says(&mut asks, 127, "");
+        paused.pause();
+        let mut lanes = run(2);
+        lanes.start();
+        for mut r in [agent, test, asks, paused, lanes] {
+            assert!(r.cancel());
+            let before = r.clone();
+            for step in [2, 3] {
+                for event in events(step, r.steps[&step].round) {
+                    assert_eq!(r.on(event.clone()), [], "{event:?}");
+                }
+            }
+            assert!(r.resume().is_empty());
+            r.pause();
+            assert!(!r.cancel(), "já estava cancelado");
+            assert_eq!(r, before);
+            let text = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<Run>(&text).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn a_finished_flow_cannot_be_cancelled() {
+        let mut r = ralph(1);
+        r.start();
+        attempt_says(&mut r, 0, "");
+        assert!(!r.cancel());
+        assert_eq!(r.progress, Progress::Finished);
     }
 
     #[test]

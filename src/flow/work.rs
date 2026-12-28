@@ -410,6 +410,27 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_keeps_the_commits_and_the_loose_files() {
+        let (_dir, site) = site("");
+        let mut run = ralph_run(&site, 5);
+        run.flow.step_mut(3).unwrap().text = "exit 1".into();
+        assert_eq!(play_ralph(&mut run, WRITE_N), 2);
+        let place = run.place(2).unwrap().clone();
+        sh(&place.dir, "echo pela metade > a; echo novo > solto");
+        let head = git::head_commit(&place.dir).unwrap();
+
+        assert!(run.cancel());
+        let event =
+            Event::Choose { step: 3, choice: Choice::Hypothesis, text: "outra ideia".into() };
+        assert!(run.on(event).is_empty());
+        assert_eq!(git::head_commit(&place.dir).unwrap(), head);
+        assert_eq!(commits(&run), "2");
+        assert_eq!(std::fs::read_to_string(place.dir.join("a")).unwrap(), "pela metade\n");
+        assert_eq!(std::fs::read_to_string(place.dir.join("solto")).unwrap(), "novo\n");
+        assert_eq!(git::current_branch(&place.dir), Some(place.branch));
+    }
+
+    #[test]
     fn work_without_commit_is_never_thrown_away() {
         let (_dir, site) = site("");
         let root = site.root("frete", &head(&site), &go()).unwrap();
