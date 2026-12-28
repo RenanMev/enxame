@@ -5,6 +5,10 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -129,16 +133,53 @@ pub fn confirm_base(repo: &Path, base: &str) -> Result<()> {
     Ok(())
 }
 
+/// A pessoa desistiu de uma criação que já tinha começado.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.is_set() {
+            bail!("a criação foi cancelada");
+        }
+        Ok(())
+    }
+}
+
 /// Uma cópia por título, todas do commit que a pessoa conferiu. Se ele já não é o
-/// atual, recusa antes de criar qualquer coisa.
+/// atual, recusa antes de criar qualquer coisa. Cancelada no meio, desfaz o que criou.
 pub fn create_worktrees(
     repo: &Path,
     titles: &[String],
     base: &str,
+    cancel: &Cancel,
 ) -> Result<Vec<Result<Worktree>>> {
+    cancel.check()?;
     confirm_base(repo, base)?;
-    // Daqui em diante vale o commit confirmado, mesmo que o projeto ande.
-    Ok(titles.iter().map(|title| create_worktree_at(repo, title, base.into())).collect())
+    let mut made = vec![];
+    for title in titles {
+        // Daqui em diante vale o commit confirmado, mesmo que o projeto ande.
+        made.push(create_worktree_at(repo, title, base.into()));
+        if let Err(e) = cancel.check() {
+            undo_worktrees(repo, made.iter().flatten());
+            return Err(e);
+        }
+    }
+    Ok(made)
+}
+
+pub fn undo_worktrees<'a>(repo: &Path, trees: impl IntoIterator<Item = &'a Worktree>) {
+    for tree in trees {
+        undo_worktree(repo, &tree.path, &tree.branch);
+    }
 }
 
 /// Cria a partir de um commit escolhido, sem conferir onde o projeto está.
@@ -737,7 +778,7 @@ mod tests {
         let seen = preview(&p).unwrap().unwrap();
         commit(&p, "a.txt", "dois\n");
         let titles = ["um".to_string(), "dois".to_string()];
-        let refused = create_worktrees(&p, &titles, &seen.base).unwrap_err();
+        let refused = create_worktrees(&p, &titles, &seen.base, &Cancel::default()).unwrap_err();
         assert!(refused.is::<BaseMoved>(), "{refused:#}");
         assert!(!worktrees_of(&p).exists());
         assert_eq!(git(&p, &["branch", "--list", "enxame/*"]).unwrap(), "");
@@ -745,7 +786,7 @@ mod tests {
         std::fs::write(p.join("a.txt"), "só na pasta\n").unwrap();
         let seen = preview(&p).unwrap().unwrap();
         assert_eq!(seen.changed, ["a.txt"]);
-        let made = create_worktrees(&p, &titles, &seen.base).unwrap();
+        let made = create_worktrees(&p, &titles, &seen.base, &Cancel::default()).unwrap();
         assert_eq!(made.len(), 2);
         for tree in made.into_iter().map(Result::unwrap) {
             assert_eq!(head_commit(&tree.path).unwrap(), seen.base);
@@ -753,6 +794,59 @@ mod tests {
             assert_eq!(std::fs::read_to_string(tree.path.join("a.txt")).unwrap(), "dois\n");
         }
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "só na pasta\n");
+    }
+
+    #[test]
+    fn cancelling_leaves_no_branch_or_folder() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        std::fs::write(p.join(".gitignore"), ".env\n").unwrap();
+        commit(&p, "a.txt", "um\n");
+        std::fs::write(p.join("a.txt"), "dois\n").unwrap();
+        std::fs::write(p.join("um novo.txt"), "x\n").unwrap();
+        std::fs::write(p.join(".env"), "x\n").unwrap();
+        let state = || {
+            let status = git(&p, &["status", "--porcelain"]).unwrap();
+            let trees = git(&p, &["worktree", "list", "--porcelain"]).unwrap();
+            (status, trees, git(&p, &["branch", "--list"]).unwrap())
+        };
+        let before = state();
+        let base = preview(&p).unwrap().unwrap().base;
+        let titles = ["um".to_string(), "dois".to_string()];
+
+        let cancel = Cancel::default();
+        cancel.set();
+        assert!(create_worktrees(&p, &titles, &base, &cancel).is_err());
+        assert_eq!(state(), before);
+        assert!(!worktrees_of(&p).exists());
+
+        // Com a primeira cópia já feita: o hook avisa e espera pelo cancelamento.
+        let (ready, go) = (dir.path().join("pronto"), dir.path().join("siga"));
+        let hook = p.join(".git/hooks/post-checkout");
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+            ready.display(),
+            go.display()
+        );
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        // Escrito por outro processo: um fork de outro teste não segura o arquivo aberto.
+        let write = "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"";
+        let wrote = Command::new("sh").args(["-c", write, "sh", &script]).arg(&hook).status();
+        assert!(wrote.unwrap().success());
+        let cancel = Cancel::default();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| create_worktrees(&p, &titles, &base, &cancel));
+            while !ready.exists() && !job.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let was_there = worktrees_of(&p).join("um").exists();
+            cancel.set();
+            std::fs::write(&go, "").unwrap();
+            assert!(job.join().unwrap().is_err());
+            assert!(was_there, "o cancelamento tem de chegar com a cópia já criada");
+        });
+        assert_eq!(state(), before);
+        assert!(!worktrees_of(&p).join("um").exists() && !worktrees_of(&p).join("dois").exists());
     }
 
     #[test]

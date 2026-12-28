@@ -225,7 +225,7 @@ impl Workspace {
         let name = form.name.read(cx).value().to_string();
         let model =
             Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty() && !many);
-        let project = form.project;
+        let (project, cancel) = (form.project, form.cancel.clone());
         let base = task_title(&name, &request, &self.harness(&agents[0]).name);
         let branch = branch.unwrap_or_else(|| base.clone());
         let attempts: Vec<Attempt> = agents
@@ -246,7 +246,7 @@ impl Workspace {
         }
         cx.notify();
         if error.is_none() {
-            self.create_attempts(project, attempts, model, request, window, cx);
+            self.create_attempts(project, attempts, model, request, cancel, window, cx);
         }
         true
     }
@@ -258,19 +258,26 @@ impl Workspace {
         attempts: Vec<Attempt>,
         model: Option<String>,
         prompt: String,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(project) = self.project(project_id).cloned() else { return };
+        let (root, asked) = (project.path.clone(), cancel.clone());
         let work = cx.background_spawn(async move {
             let slugs: Vec<_> = attempts.iter().map(|a| a.slug.clone()).collect();
             let base = git::head_commit(&project.path)?;
-            let trees = git::create_worktrees(&project.path, &slugs, &base)?;
+            let trees = git::create_worktrees(&project.path, &slugs, &base, &asked)?;
             anyhow::Ok(attempts.into_iter().zip(trees).collect::<Vec<_>>())
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                if cancel.is_set() {
+                    let trees: Vec<_> = made.into_iter().flatten().flat_map(|(_, t)| t).collect();
+                    cx.background_spawn(async move { git::undo_worktrees(&root, &trees) }).detach();
+                    return;
+                }
                 let made = match made {
                     Ok(made) => made,
                     Err(e) => {

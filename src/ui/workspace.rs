@@ -1074,6 +1074,12 @@ impl Workspace {
         ) {
             self.modal = None;
         }
+        // O pedido de sair pode ter coberto a janela que esperava.
+        if let Some(Modal::ConfirmQuit { back, .. }) = &mut self.modal {
+            if matches!(back.as_deref(), Some(Modal::NewTask(NewTaskForm { busy: true, .. }))) {
+                *back = None;
+            }
+        }
     }
 
     /// O erro aparece na janela que pediu; se ela já fechou, num aviso.
@@ -1095,6 +1101,7 @@ impl Workspace {
         prompt: String,
         name: String,
         worktree: bool,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1103,10 +1110,11 @@ impl Workspace {
         let title = task_title(&name, &prompt, &self.harness(&harness_id).name);
         let title2 = title.clone();
         let root = project.path.clone();
+        let asked = cancel.clone();
         let work = cx.background_spawn(async move {
             let made = if worktree {
                 let base = git::head_commit(&project.path)?;
-                git::create_worktrees(&project.path, &[title2], &base)?.pop().transpose()?
+                git::create_worktrees(&project.path, &[title2], &base, &asked)?.pop().transpose()?
             } else {
                 None
             };
@@ -1115,6 +1123,14 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                // Cancelado depois da última conferência: ainda dá para desfazer.
+                if cancel.is_set() {
+                    if let Ok((_, Some(tree))) = made {
+                        cx.background_spawn(async move { git::undo_worktrees(&root, [&tree]) })
+                            .detach();
+                    }
+                    return;
+                }
                 let saved = made.and_then(|(path, tree)| {
                     let mut task = Task {
                         id: 0,

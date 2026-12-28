@@ -73,6 +73,8 @@ pub struct NewTaskForm {
     /// Ainda consultando o git do projeto: `can_isolate` pode ser do anterior.
     pub checking: bool,
     pub busy: bool,
+    /// Ligado quando a pessoa fecha a janela com a criação em andamento.
+    pub cancel: git::Cancel,
     pub error: Option<SharedString>,
     pub extra: Extra,
     _subs: [Subscription; 2],
@@ -96,6 +98,12 @@ impl Workspace {
             return;
         }
         let closed = self.modal.take();
+        if let Some(Modal::NewTask(form)) = &closed {
+            if form.busy {
+                form.cancel.set();
+                self.kanban.starting = None;
+            }
+        }
         if let Some(Modal::ConfirmQuit { back: Some(back), .. }) = closed {
             self.open_modal(*back, window, cx);
         } else if closed.is_some() {
@@ -168,6 +176,7 @@ impl Workspace {
             can_isolate: true,
             checking: false,
             busy: false,
+            cancel: Default::default(),
             error: None,
             extra: Extra::default(),
             _subs: [sub, model_sub],
@@ -400,7 +409,10 @@ impl Workspace {
                 let model =
                     Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty());
                 let isolate = form.worktree && form.can_isolate;
-                self.create_task(project, harness, model, prompt, name, isolate, window, cx);
+                let cancel = form.cancel.clone();
+                self.create_task(
+                    project, harness, model, prompt, name, isolate, cancel, window, cx,
+                );
                 cx.notify();
             }
             Some(Modal::AddProject(form)) => {
@@ -445,7 +457,7 @@ impl Workspace {
         } else {
             None
         };
-        let needs_author = form.needs_author;
+        let (needs_author, cancel) = (form.needs_author, form.cancel.clone());
         if let Some(Modal::NewTask(form)) = &mut self.modal {
             form.busy = error.is_none();
             form.error = error.clone().map(Into::into);
@@ -462,7 +474,7 @@ impl Workspace {
             p.setup = setup;
         }
         let author = needs_author.then_some(author);
-        self.create_flow_task(project, id, request, name, author, window, cx);
+        self.create_flow_task(project, id, request, name, author, cancel, window, cx);
     }
 
     pub fn render_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {

@@ -31,6 +31,7 @@ use crate::{
         notice,
         work::{self, Site},
     },
+    git,
     harness::{self, Start},
     kanban::{self, Role as Column},
     store::Task,
@@ -150,6 +151,7 @@ impl Workspace {
         request: String,
         name: String,
         author: Option<(String, String)>,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -159,15 +161,26 @@ impl Workspace {
         let Some(site) = self.site(project) else { return };
         let title = task_title(&name, &request, &flow.name);
         let title2 = title.clone();
+        let asked = cancel.clone();
         let work = cx.background_spawn(async move {
+            // Uma recusa não pode deixar o autor gravado.
+            asked.check()?;
+            let base = git::head_commit(&site.repo)?;
+            git::confirm_base(&site.repo, &base)?;
             if let Some((name, email)) = author {
-                crate::git::set_identity(&site.repo, &name, &email)?;
+                git::set_identity(&site.repo, &name, &email)?;
             }
-            site.root(&title2, &crate::git::head_commit(&site.repo)?)
+            site.root(&title2, &base, &asked)
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                if cancel.is_set() {
+                    if let (Ok(place), Some(site)) = (made, this.site(project)) {
+                        cx.background_spawn(async move { site.undo([&place]) }).detach();
+                    }
+                    return;
+                }
                 let saved = made.and_then(|place| {
                     let mut task = Task {
                         id: 0,

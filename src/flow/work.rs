@@ -28,10 +28,11 @@ pub struct Site {
 
 impl Site {
     /// Cria a cópia do tronco no commit que a pessoa conferiu e a prepara. Se o preparo
-    /// falhar, não deixa nada para trás.
-    pub fn root(&self, title: &str, base: &str) -> Result<Place> {
+    /// falhar ou a pessoa cancelar, não deixa nada para trás.
+    pub fn root(&self, title: &str, base: &str, cancel: &git::Cancel) -> Result<Place> {
+        cancel.check()?;
         git::confirm_base(&self.repo, base)?;
-        self.place(title, base.into())
+        self.place_unless(title, base.into(), cancel)
     }
 
     /// Como `root`, mas sem conferência e a partir do último commit de outra pasta do projeto.
@@ -40,8 +41,14 @@ impl Site {
     }
 
     fn place(&self, title: &str, commit: String) -> Result<Place> {
+        self.place_unless(title, commit, &git::Cancel::default())
+    }
+
+    fn place_unless(&self, title: &str, commit: String, cancel: &git::Cancel) -> Result<Place> {
         let tree = git::create_worktree_at(&self.repo, title, commit)?;
-        if let Err(e) = self.prepare(&tree.path) {
+        let ready =
+            cancel.check().and_then(|_| self.prepare(&tree.path)).and_then(|_| cancel.check());
+        if let Err(e) = ready {
             git::undo_worktree(&self.repo, &tree.path, &tree.branch);
             return Err(e);
         }
@@ -198,6 +205,10 @@ mod tests {
         (dir, site)
     }
 
+    fn go() -> git::Cancel {
+        git::Cancel::default()
+    }
+
     fn head(site: &Site) -> String {
         git::head_commit(&site.repo).unwrap()
     }
@@ -207,20 +218,43 @@ mod tests {
         let (_dir, site) = site("");
         let seen = head(&site);
         sh(&site.repo, "echo dois > a; git commit -qam ii");
-        assert!(site.root("frete", &seen).unwrap_err().is::<git::BaseMoved>());
+        assert!(site.root("frete", &seen, &go()).unwrap_err().is::<git::BaseMoved>());
         assert!(!site.repo.join(".enxame").exists());
         sh(&site.repo, "! git rev-parse -q --verify enxame/frete");
-        let place = site.root("frete", &head(&site)).unwrap();
+        let place = site.root("frete", &head(&site), &go()).unwrap();
         assert_eq!(git::head_commit(&place.dir).unwrap(), head(&site));
+    }
+
+    #[test]
+    fn cancelling_during_the_setup_undoes_the_copy() {
+        let (dir, site) = site("touch ../../../pronto; sleep 0.3");
+        let state = "git status --porcelain; git worktree list; git branch --list";
+        let read = || {
+            let out = Command::new("sh").args(["-c", state]).current_dir(&site.repo).output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        let (before, base) = (read(), head(&site));
+        let cancel = git::Cancel::default();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| site.root("frete", &base, &cancel));
+            while !dir.path().join("pronto").exists() && !job.is_finished() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!job.is_finished(), "o preparo ainda devia estar rodando");
+            cancel.set();
+            assert!(job.join().unwrap().is_err());
+        });
+        assert_eq!(read(), before);
+        assert!(!site.repo.join(".enxame/frete").exists());
     }
 
     #[test]
     fn each_copy_is_prepared_or_undone() {
         let (_dir, mut site) = site("cp \"$PROJETO/.env\" .");
-        let root = site.root("frete", &head(&site)).unwrap();
+        let root = site.root("frete", &head(&site), &go()).unwrap();
         assert!(root.dir.join(".env").exists());
         site.setup = "echo sem rede; exit 3".into();
-        let error = format!("{:#}", site.root("outro", &head(&site)).unwrap_err());
+        let error = format!("{:#}", site.root("outro", &head(&site), &go()).unwrap_err());
         assert!(error.contains("sem rede"), "{error}");
         assert!(!site.repo.join(".enxame/outro").exists());
         sh(&site.repo, "! git rev-parse -q --verify enxame/outro");
@@ -230,7 +264,7 @@ mod tests {
     #[test]
     fn two_lanes_conflict_and_still_end_together() {
         let (_dir, site) = site("");
-        let root = site.root("frete", &head(&site)).unwrap();
+        let root = site.root("frete", &head(&site), &go()).unwrap();
         let mut run = Run::new(examples().remove(2), "x".into(), root.clone());
         run.start();
         let lanes: Vec<_> = [2, 3].map(|s| (run.lane_of(s), s)).to_vec();
@@ -280,7 +314,7 @@ mod tests {
     #[test]
     fn work_without_commit_is_never_thrown_away() {
         let (_dir, site) = site("");
-        let root = site.root("frete", &head(&site)).unwrap();
+        let root = site.root("frete", &head(&site), &go()).unwrap();
         std::fs::write(root.dir.join("novo"), "x").unwrap();
         assert_eq!(site.discard(&[root.clone()]), [root.dir.clone()]);
         assert!(root.dir.join("novo").exists());
