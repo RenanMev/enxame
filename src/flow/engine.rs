@@ -244,6 +244,14 @@ impl Run {
         })
     }
 
+    /// No Ralph, a tentativa em que está e quantas cabem. Conta idas ao teste, não mensagens:
+    /// um lembrete ou um aviso recusado não gastam nada.
+    pub fn attempt(&self) -> Option<(u32, u32)> {
+        let total = self.flow.attempts?;
+        let test = self.flow.steps.iter().find(|s| s.kind == Kind::Command)?;
+        Some((self.steps.get(&test.id).map_or(0, |s| s.returns) + 1, total))
+    }
+
     pub fn start(&mut self) -> Actions {
         let mut out = vec![];
         if let Some(start) = self.flow.start().map(|s| s.id) {
@@ -612,8 +620,24 @@ impl Run {
                 self.call(step, &clip(&why), &[Choice::Accept, Choice::Retry], out);
                 return;
             }
+            if let Some((tried, _)) = self.attempt().filter(|(tried, total)| tried >= total) {
+                // Sem `Again` nem `Accept`: um passaria do teto e o outro daria verde sem prova.
+                let why = format!(
+                    "“{}” não passou e {}. O trabalho está na branch. Se você corrigir algo, \
+                     tente de novo para rodar só o teste. {note}",
+                    def.name,
+                    if tried == 1 {
+                        "a única tentativa acabou".into()
+                    } else {
+                        format!("as {tried} tentativas acabaram")
+                    }
+                );
+                self.call(step, &clip(&why), &[Choice::Open, Choice::Retry], out);
+                return;
+            }
+            let common = self.flow.attempts.is_none();
             let s = self.at(step);
-            if s.returns >= def.max_returns {
+            if common && s.returns >= def.max_returns {
                 let why = format!(
                     "“{}” já devolveu {} {}. Último pedido: {note}",
                     def.name,
@@ -803,7 +827,7 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::model::examples;
+    use crate::flow::model::{self, examples};
 
     fn place(name: &str) -> Place {
         Place {
@@ -1052,5 +1076,181 @@ mod tests {
         r.on(Event::Failed { step: 2, why: "disco cheio".into() });
         let a = r.on(Event::Choose { step: 2, choice: Choice::Retry, text: String::new() });
         assert_eq!(a, [Action::Split { from: String::new(), lanes: vec![("/1.n.1".into(), 2)] }]);
+    }
+
+    // ---- Ralph ----
+
+    fn ralph(attempts: u32) -> Run {
+        let mut flow = model::ralph();
+        flow.attempts = Some(attempts);
+        flow.step_mut(3).unwrap().text = "sh teste.sh".into();
+        assert_eq!(flow.refuses("corrigir o frete"), None);
+        Run::new(flow, "corrigir o frete".into(), place("raiz"))
+    }
+
+    /// O teste da rodada atual termina com este código.
+    fn test_ends(run: &mut Run, code: i32) -> Actions {
+        let round = run.steps[&3].round;
+        run.on(Event::Command { step: 3, round, code, output: format!("saída {code}") })
+    }
+
+    #[test]
+    fn one_attempt_is_one_attempt() {
+        let mut r = ralph(1);
+        assert_eq!(short(&r.start()), ["pede 2 r1"]);
+        assert_eq!(short(&say(&mut r, 2, Outcome::Ok, "fiz")), ["roda 3"]);
+        assert_eq!(short(&test_ends(&mut r, 1)), ["chama 3"], "nenhuma devolução extra");
+        assert_eq!(r.attempt(), Some((1, 1)));
+        assert_eq!(r.progress, Progress::Running);
+    }
+
+    #[test]
+    fn a_failure_then_a_success_takes_two_attempts() {
+        let mut r = ralph(3);
+        r.start();
+        assert_eq!(r.attempt(), Some((1, 3)));
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        let back = test_ends(&mut r, 1);
+        assert_eq!(short(&back), ["pede 2 r2"]);
+        assert!(follow(&back).contains("saída 1"));
+        assert_eq!(r.attempt(), Some((2, 3)));
+        assert_eq!(short(&say(&mut r, 2, Outcome::Ok, "corrigi")), ["roda 3"]);
+        assert_eq!(short(&test_ends(&mut r, 0)), ["fim"]);
+        assert_eq!((r.progress, r.attempt()), (Progress::Finished, Some((2, 3))));
+    }
+
+    #[test]
+    fn the_limit_holds_when_every_test_fails() {
+        let mut r = ralph(3);
+        // O limite de devoluções da etapa não vale aqui, nem para menos nem para mais.
+        r.flow.step_mut(3).unwrap().max_returns = 1;
+        r.start();
+        for last in [false, false, true] {
+            assert_eq!(short(&say(&mut r, 2, Outcome::Ok, "fiz")), ["roda 3"]);
+            let want = if last { "chama 3" } else { "pede 2" };
+            assert!(short(&test_ends(&mut r, 1))[0].starts_with(want));
+        }
+        let (_, need) = r.needs().next().unwrap();
+        assert!(need.why.contains("3 tentativas") && need.why.contains("saída 1"));
+        assert_eq!(need.choices, [Choice::Open, Choice::Retry]);
+        for choice in [Choice::Again, Choice::Accept, Choice::Approve] {
+            assert!(r.on(Event::Choose { step: 3, choice, text: String::new() }).is_empty());
+        }
+    }
+
+    #[test]
+    fn after_the_limit_the_person_can_only_run_the_test_again() {
+        let mut r = ralph(1);
+        r.start();
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        test_ends(&mut r, 1);
+        let retry = Event::Choose { step: 3, choice: Choice::Retry, text: String::new() };
+        assert_eq!(short(&r.on(retry.clone())), ["roda 3"]);
+        assert_eq!(short(&test_ends(&mut r, 1)), ["chama 3"], "o agente não ganha outra");
+        r.on(retry);
+        assert_eq!(short(&test_ends(&mut r, 0)), ["fim"]);
+    }
+
+    #[test]
+    fn reminders_and_refused_notices_do_not_spend_attempts() {
+        let mut r = ralph(2);
+        r.start();
+        assert_eq!(short(&r.on(Event::Silent { step: 2 })), ["pede 2 r2"]);
+        let notice = Notice { outcome: Outcome::Ok, summary: "x".into() };
+        let problem = Some("Falta commit.".into());
+        let refused = r.on(Event::Notice { step: 2, round: 2, notice, problem });
+        assert_eq!(short(&refused), ["pede 2 r3"], "sem commit, o teste não roda");
+        assert_eq!(r.attempt(), Some((1, 2)));
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        assert_eq!(short(&test_ends(&mut r, 1)), ["pede 2 r4"], "ainda cabe a segunda");
+        assert_eq!(r.attempt(), Some((2, 2)));
+    }
+
+    #[test]
+    fn only_the_test_of_this_round_makes_it_green() {
+        let green = |round| Event::Command { step: 3, round, code: 0, output: String::new() };
+        let mut r = ralph(3);
+        r.start();
+        // Antes do aviso não há teste nenhum rodando.
+        assert!(r.on(green(0)).is_empty() && r.on(green(1)).is_empty());
+        assert_eq!(short(&r.on(Event::Asking { step: 2 })), ["chama 2"]);
+        assert!(r.on(Event::Answered { step: 2 }).is_empty());
+        r.on(Event::Silent { step: 2 });
+        assert_eq!(short(&r.on(Event::Silent { step: 2 })), ["chama 2"]);
+        let stuck = say(&mut r, 2, Outcome::Stuck, "os testes passaram");
+        assert_eq!(short(&stuck), ["chama 2"]);
+        // Dizer que passou só faz o teste rodar.
+        assert_eq!(short(&say(&mut r, 2, Outcome::Ok, "os testes passaram")), ["roda 3"]);
+        assert_eq!(r.progress, Progress::Running);
+
+        let old = r.steps[&2].round;
+        assert!(short(&test_ends(&mut r, 1))[0].starts_with("pede 2"));
+        let notice = Notice { outcome: Outcome::Ok, summary: "atrasado".into() };
+        assert!(r.on(Event::Notice { step: 2, round: old, notice, problem: None }).is_empty());
+        assert!(r.on(green(1)).is_empty(), "o agente está trabalhando");
+        say(&mut r, 2, Outcome::Ok, "corrigi");
+        assert!(r.on(green(1)).is_empty(), "é da rodada passada");
+        assert_eq!(*r.state(3), State::Working);
+        assert_eq!(short(&r.on(green(2))), ["fim"]);
+    }
+
+    #[test]
+    fn a_closed_test_is_not_green() {
+        let mut r = ralph(1);
+        r.start();
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        assert_eq!(short(&r.on(Event::Closed { step: 3 })), ["chama 3"]);
+        assert_eq!(r.needs().next().unwrap().1.choices, [Choice::Retry]);
+    }
+
+    #[test]
+    fn reopening_the_app_keeps_the_attempts_spent() {
+        let mut r = ralph(2);
+        r.start();
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        test_ends(&mut r, 1);
+        let mut r: Run = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        r.pause();
+        assert_eq!(short(&r.resume()), ["pede 2 r3"]);
+        assert_eq!(r.attempt(), Some((2, 2)));
+        say(&mut r, 2, Outcome::Ok, "corrigi");
+        r.pause();
+        assert_eq!(short(&r.resume()), ["roda 3"]);
+        assert_eq!(short(&test_ends(&mut r, 1)), ["chama 3"]);
+    }
+
+    /// Como a versão anterior gravava: com `max_returns` 1, cabem duas execuções do teste.
+    #[test]
+    fn a_run_saved_before_the_ralph_works_as_it_did() {
+        let step = |state: &str, round: u32| {
+            format!(
+                r#"{{"state":{state},"round":{round},"returns":0,"reminded":false,
+                "nagged":false,"received":"","summary":"","note":"","undelivered":false,
+                "arrived":{{}},"merged":0,"resolving":false}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"flow":{{"name":"antigo","agents":false,"steps":[
+                {{"id":1,"kind":"start","links":{{"next":[2]}}}},
+                {{"id":2,"kind":"agent","name":"Fazer","links":{{"next":[3]}}}},
+                {{"id":3,"kind":"command","name":"Testes","text":"npm test",
+                  "links":{{"no":[2]}},"max_returns":1}}]}},
+            "request":"frete",
+            "places":{{"":{{"dir":"/w/raiz","branch":"enxame/raiz","base":"aaaa"}}}},
+            "steps":{{"1":{},"2":{},"3":{}}},
+            "progress":"running"}}"#,
+            step(r#""done""#, 0),
+            step(r#""working""#, 1),
+            step(r#""idle""#, 0)
+        );
+        let mut r: Run = serde_json::from_str(&text).unwrap();
+        assert_eq!((r.flow.attempts, r.attempt(), r.flow.blocker()), (None, None, None));
+        r.pause();
+        assert_eq!(short(&r.resume()), ["pede 2 r2"]);
+        say(&mut r, 2, Outcome::Ok, "a");
+        assert_eq!(short(&test_ends(&mut r, 1)), ["pede 2 r3"], "a devolução extra continua");
+        say(&mut r, 2, Outcome::Ok, "b");
+        assert_eq!(short(&test_ends(&mut r, 1)), ["chama 3"]);
+        assert_eq!(r.needs().next().unwrap().1.choices, [Choice::Again, Choice::Accept]);
     }
 }
