@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ pub enum Choice {
     Again,
     /// Só no Ralph: gasta uma tentativa com a hipótese que a pessoa escreveu.
     Hypothesis,
+    /// Só no Ralph: soma outro prazo igual e continua a etapa que parou.
+    Extend,
 }
 
 impl Choice {
@@ -45,6 +48,7 @@ impl Choice {
             Self::Accept => "Dar como terminada",
             Self::Again => "Devolver mais uma vez",
             Self::Hypothesis => "Tentar com nova hipótese",
+            Self::Extend => "Dar mais prazo",
         }
     }
 }
@@ -57,6 +61,8 @@ pub enum Cause {
     Repeated,
     /// O teste nem chegou a rodar: falta o comando ou a permissão.
     Environment,
+    /// O prazo acabou com uma etapa trabalhando.
+    Deadline,
     /// As tentativas acabaram.
     Attempts,
 }
@@ -133,6 +139,11 @@ pub struct Run {
     pub places: BTreeMap<Lane, Place>,
     pub steps: BTreeMap<StepId, StepRun>,
     pub progress: Progress,
+    /// Só no Ralph: quanto do prazo já foi, e quantas vezes a pessoa deu outro igual.
+    #[serde(default)]
+    pub spent_ms: u64,
+    #[serde(default)]
+    pub granted: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -190,6 +201,10 @@ pub enum Event {
         choice: Choice,
         text: String,
     },
+    /// Passou este tempo desde a última vez. O motor não olha o relógio.
+    Clock {
+        ran: Duration,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +257,8 @@ impl Run {
             places: BTreeMap::from([(String::new(), root)]),
             steps,
             progress: Progress::Running,
+            spent_ms: 0,
+            granted: 0,
         }
     }
 
@@ -280,6 +297,42 @@ impl Run {
     /// Um Ralph em que ainda cabe outra tentativa.
     fn may_try(&self) -> bool {
         self.attempt().is_some_and(|(now, total)| now < total)
+    }
+
+    fn limit_ms(&self) -> Option<u64> {
+        let minutes = self.flow.attempts.and(self.flow.minutes)?;
+        Some(u64::from(minutes) * 60_000 * (u64::from(self.granted) + 1))
+    }
+
+    /// No Ralph com prazo, quanto ainda resta de trabalho.
+    pub fn remaining(&self) -> Option<Duration> {
+        Some(Duration::from_millis(self.limit_ms()?.saturating_sub(self.spent_ms)))
+    }
+
+    /// A etapa parou porque o prazo acabou.
+    fn expired(&self, step: StepId) -> bool {
+        matches!(self.state(step), State::Needs(n) if n.cause == Some(Cause::Deadline))
+    }
+
+    /// Só conta o tempo de uma etapa trabalhando: a pessoa pode demorar a responder.
+    fn on_clock(&mut self, ran: Duration, out: &mut Actions) {
+        let Some(limit) = self.limit_ms() else { return };
+        let active = |s: &StepRun| matches!(s.state, State::Working | State::Preparing);
+        let Some(step) = self.steps.iter().find(|(_, s)| active(s)).map(|(id, _)| *id) else {
+            return;
+        };
+        let ran = u64::try_from(ran.as_millis()).unwrap_or(u64::MAX);
+        // Sem passar do limite: um prazo novo vale inteiro.
+        self.spent_ms = self.spent_ms.saturating_add(ran).min(limit);
+        if self.spent_ms < limit {
+            return;
+        }
+        let name = self.flow.step(step).map_or("", |s| s.name.as_str());
+        let why = format!(
+            "O prazo acabou em “{name}”. Não fechei o terminal: o que estava rodando pode \
+             continuar, mas nenhuma etapa nova começa. O trabalho está na branch."
+        );
+        self.stop(step, &why, &[Choice::Extend, Choice::Open], Cause::Deadline, out);
     }
 
     pub fn start(&mut self) -> Actions {
@@ -339,7 +392,10 @@ impl Run {
                 self.on_notice(step, round, notice, problem, &mut out)
             }
             Event::Command { step, round, code, output } => {
-                if self.at(step).round != round || *self.state(step) != State::Working {
+                // Depois do prazo só vale a prova de que ficou pronto.
+                let proof = code == 0 && self.expired(step);
+                let waiting = *self.state(step) == State::Working || proof;
+                if self.at(step).round != round || !waiting {
                     return out;
                 }
                 let command = self.flow.step(step).map(|s| s.text.clone()).unwrap_or_default();
@@ -423,7 +479,7 @@ impl Run {
                 }
             }
             Event::Failed { step, why } => {
-                if *self.state(step) != State::Done {
+                if *self.state(step) != State::Done && !self.expired(step) {
                     self.call(step, &why, &[Choice::Retry], &mut out);
                 }
             }
@@ -465,6 +521,7 @@ impl Run {
                 self.leave(step, Exit::Next, notes.join("\n\n"), &mut out);
             }
             Event::Choose { step, choice, text } => self.choose(step, choice, text, &mut out),
+            Event::Clock { ran } => self.on_clock(ran, &mut out),
         }
         out
     }
@@ -485,6 +542,7 @@ impl Run {
         // Vale também com a pessoa chamada: ela pode ter resolvido direto no terminal.
         if self.at(step).round != round
             || !matches!(self.state(step), State::Working | State::Needs(_))
+            || self.expired(step)
         {
             return;
         }
@@ -569,6 +627,25 @@ impl Run {
                 let note =
                     format!("{}\n\nA pessoa propôs outra hipótese: {text}", self.at(step).summary);
                 self.leave(step, Exit::No, note, out);
+            }
+            Choice::Extend => {
+                const MORE: &str = "A pessoa deu mais prazo. Veja o que já está feito, com git \
+                                    status e git log, continue daí e avise no fim.";
+                self.granted = self.granted.saturating_add(1);
+                self.at(step).reminded = false;
+                self.at(step).nagged = false;
+                if self.flow.step(step).is_none_or(|s| s.kind != Kind::Agent) {
+                    self.again(step, "", out);
+                    return;
+                }
+                // O último recado vai junto: ele podia estar ainda à espera de ser entregue.
+                let last = self.at(step).note.clone();
+                let last = last.strip_suffix(MORE).unwrap_or(&last).trim();
+                let mut note = [last, MORE].join("\n\n").trim().to_string();
+                if !text.is_empty() {
+                    note = format!("A pessoa escreveu: {text}\n\n{note}");
+                }
+                self.ask(step, &note, false, out);
             }
             Choice::Retry => {
                 self.at(step).reminded = false;
@@ -1357,6 +1434,131 @@ mod tests {
         r.start();
         say(&mut r, 2, Outcome::Ok, "x");
         assert_eq!(short(&test_says(&mut r, 127, "")), ["pede 2 r2"]);
+    }
+
+    fn ticks(run: &mut Run, ms: u64) -> Actions {
+        run.on(Event::Clock { ran: Duration::from_millis(ms) })
+    }
+
+    fn timed(minutes: u32) -> Run {
+        let mut r = ralph(5);
+        r.flow.minutes = Some(minutes);
+        r.start();
+        r
+    }
+
+    #[test]
+    fn the_deadline_stops_exactly_at_the_limit() {
+        let mut r = timed(1);
+        assert!(ticks(&mut r, 59_999).is_empty());
+        assert_eq!(*r.state(2), State::Working);
+        assert_eq!(r.remaining(), Some(Duration::from_millis(1)));
+        assert_eq!(short(&ticks(&mut r, 1)), ["chama 2"]);
+        assert_eq!((cause(&r), r.remaining()), (Some(Cause::Deadline), Some(Duration::ZERO)));
+        assert_eq!(r.needs().next().unwrap().1.choices, [Choice::Extend, Choice::Open]);
+        assert!(ticks(&mut r, 60_000).is_empty(), "avisa uma vez só");
+    }
+
+    #[test]
+    fn the_deadline_is_for_the_whole_run() {
+        let mut r = timed(1);
+        ticks(&mut r, 30_000);
+        assert_eq!(short(&attempt_says(&mut r, 1, "um")), ["pede 2 r2"]);
+        ticks(&mut r, 20_000);
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        assert_eq!(short(&ticks(&mut r, 10_000)), ["chama 3"], "o teste também gasta");
+    }
+
+    #[test]
+    fn waiting_for_the_person_does_not_spend_the_deadline() {
+        let mut r = timed(1);
+        ticks(&mut r, 10_000);
+        r.on(Event::Asking { step: 2 });
+        assert!(ticks(&mut r, 3_600_000).is_empty());
+        r.on(Event::Answered { step: 2 });
+        assert_eq!(r.spent_ms, 10_000);
+        r.pause();
+        assert!(ticks(&mut r, 3_600_000).is_empty());
+        r.resume();
+        assert_eq!(r.spent_ms, 10_000);
+        assert_eq!(short(&ticks(&mut r, 50_000)), ["chama 2"]);
+    }
+
+    #[test]
+    fn nothing_late_starts_another_step_after_the_deadline() {
+        let mut r = timed(1);
+        ticks(&mut r, 60_000);
+        let before = r.clone();
+        for outcome in [Outcome::Ok, Outcome::Stuck] {
+            assert!(say(&mut r, 2, outcome, "atrasado").is_empty());
+        }
+        for event in [
+            Event::Failed { step: 2, why: "x".into() },
+            Event::Closed { step: 2 },
+            Event::Silent { step: 2 },
+            Event::Asking { step: 2 },
+            Event::Answered { step: 2 },
+            Event::Draft { step: 2 },
+        ] {
+            assert!(r.on(event.clone()).is_empty(), "{event:?}");
+        }
+        assert!(pick(&mut r, 2, Choice::Retry, "").is_empty());
+        assert_eq!(r, before);
+
+        let mut r = timed(1);
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        ticks(&mut r, 60_000);
+        let before = r.clone();
+        assert!(test_says(&mut r, 1, "vermelho").is_empty());
+        assert!(test_says(&mut r, 127, "").is_empty());
+        assert_eq!(r, before);
+        let old = Event::Command { step: 3, round: 0, code: 0, output: String::new() };
+        assert!(r.on(old).is_empty(), "verde de outra rodada");
+        assert_eq!(short(&test_says(&mut r, 0, "")), ["fim"], "o verde é prova");
+    }
+
+    #[test]
+    fn more_time_continues_where_it_stopped() {
+        let mut r = timed(1);
+        attempt_says(&mut r, 1, "frete errado");
+        // Um salto grande do relógio não come o prazo seguinte.
+        ticks(&mut r, 600_000);
+        let a = pick(&mut r, 2, Choice::Extend, "olhe o imposto");
+        assert_eq!(short(&a), ["pede 2 r3"]);
+        assert!(matches!(a[0], Action::Ask { force: false, restart: false, .. }));
+        assert!(follow(&a).contains("frete errado") && follow(&a).contains("olhe o imposto"));
+        assert_eq!((r.attempt(), r.remaining()), (Some((2, 5)), Some(Duration::from_secs(60))));
+
+        ticks(&mut r, 60_000);
+        let a = pick(&mut r, 2, Choice::Extend, "");
+        assert_eq!(follow(&a).matches("deu mais prazo").count(), 1);
+
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        assert_eq!(short(&ticks(&mut r, 60_000)), ["chama 3"]);
+        assert_eq!(short(&pick(&mut r, 3, Choice::Extend, "")), ["roda 3"]);
+        assert_eq!(r.granted, 3);
+        assert_eq!(short(&test_says(&mut r, 0, "")), ["fim"]);
+    }
+
+    #[test]
+    fn the_deadline_survives_reopening_and_old_runs_have_none() {
+        let mut r = timed(1);
+        ticks(&mut r, 40_000);
+        let text = serde_json::to_string(&r).unwrap();
+        let mut back: Run = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(short(&ticks(&mut back, 20_000)), ["chama 2"]);
+
+        let mut old = ralph(3);
+        old.flow.minutes = None;
+        old.start();
+        assert!(ticks(&mut old, u64::MAX).is_empty());
+        assert_eq!((old.remaining(), old.spent_ms), (None, 0));
+
+        let mut common = run(0);
+        common.flow.minutes = Some(1);
+        common.start();
+        assert!(ticks(&mut common, u64::MAX).is_empty(), "só vale no Ralph");
     }
 
     #[test]
