@@ -226,10 +226,64 @@ pub fn builtin() -> Vec<Harness> {
     ]
 }
 
+/// De onde vem a configuração de um agente.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Factory,
+    /// De fábrica, com estes campos mudados pela pessoa.
+    Changed(Vec<&'static str>),
+    Yours,
+}
+
+impl Harness {
+    pub fn origin(&self) -> Origin {
+        let Some(base) = builtin().into_iter().find(|b| b.id == self.id) else {
+            return Origin::Yours;
+        };
+        let changed: Vec<_> = [
+            ("nome", self.name != base.name),
+            ("comando", self.command != base.command),
+            ("argumentos", self.args != base.args),
+            ("início", self.start_args != base.start_args),
+            ("retomada", self.resume_args != base.resume_args),
+            ("pedido", self.prompt != base.prompt),
+            ("chaves de API", self.api_env != base.api_env),
+            ("só assinatura", self.subscription_only != base.subscription_only),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect();
+        if changed.is_empty() {
+            Origin::Factory
+        } else {
+            Origin::Changed(changed)
+        }
+    }
+}
+
+/// Um campo que falta num agente de fábrica vem da fábrica; um presente, até vazio, é da
+/// pessoa. Sem isso, um JSON escrito à mão perderia a proteção da assinatura.
+fn parse(text: &str) -> serde_json::Result<Vec<Harness>> {
+    let saved: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)?;
+    let base = builtin();
+    saved
+        .into_iter()
+        .map(|entry| {
+            let id = entry.get("id").and_then(|id| id.as_str());
+            let mut whole = match base.iter().find(|b| Some(b.id.as_str()) == id) {
+                Some(b) => serde_json::to_value(b)?,
+                None => serde_json::json!({}),
+            };
+            whole.as_object_mut().expect("um agente é um objeto").extend(entry);
+            serde_json::from_value(whole)
+        })
+        .collect()
+}
+
 /// Os de fábrica, com as mudanças da pessoa por cima, e depois os criados por ela.
 pub fn load(file: &Path) -> Result<Vec<Harness>> {
     let saved: Vec<Harness> = match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+        Ok(text) => parse(&text).map_err(|e| {
             // A próxima mudança grava por cima; o original fica ao lado.
             std::fs::copy(file, file.with_extension("json.invalido")).ok();
             anyhow::anyhow!("{} não é um JSON válido ({e}); guardei uma cópia", file.display())
@@ -610,6 +664,60 @@ mod tests {
         save(&file, &all).unwrap();
         assert_eq!(load(&file).unwrap(), all);
         assert!(!std::fs::read_to_string(&file).unwrap().contains("claude"));
+    }
+
+    fn load_text(text: &str) -> Result<Vec<Harness>> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h.json");
+        std::fs::write(&file, text).unwrap();
+        load(&file)
+    }
+
+    #[test]
+    fn missing_fields_come_from_the_factory() {
+        let all = load_text(
+            r#"[{"id":"claude","args":["x"]},
+                {"id":"kiro","resume_args":[],"api_env":[]},
+                {"id":"meu","command":"m"}]"#,
+        )
+        .unwrap();
+        assert_eq!(all[0], Harness { args: strings(&["x"]), ..get("claude") });
+        assert!(all[0].unset_env().contains(&"ANTHROPIC_API_KEY".into()));
+        let kiro = all.iter().find(|h| h.id == "kiro").unwrap();
+        // Vazio de propósito continua vazio.
+        assert_eq!((kiro.resume_args.len(), kiro.api_env.len()), (0, 0));
+        assert_eq!(kiro.start_args, ["chat"]);
+        let mine = Harness { id: "meu".into(), command: "m".into(), ..Default::default() };
+        assert_eq!(all.last(), Some(&mine));
+        assert!(load_text(r#"[{"id":"claude","args":3}]"#).is_err());
+        assert!(load_text("{").is_err());
+    }
+
+    #[test]
+    fn editing_keeps_arguments_and_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h.json");
+        let mut all = builtin();
+        // Um arquivo completo, como as versões anteriores gravavam.
+        all[0].args = split_args(r#"--append-system-prompt "diga \"oi\"" 'a b'"#);
+        all[1].args = strings(&["--search"]);
+        all[1].subscription_only = false;
+        save(&file, &all).unwrap();
+        let again = load(&file).unwrap();
+        assert_eq!(again, all);
+        assert_eq!(again[0].args, ["--append-system-prompt", "diga \"oi\"", "a b"]);
+        assert!(again[0].unset_env().contains(&"ANTHROPIC_API_KEY".into()));
+        assert!(!again[1].unset_env().contains(&"OPENAI_API_KEY".into()));
+    }
+
+    #[test]
+    fn factory_and_changes_are_told_apart() {
+        assert!(builtin().iter().all(|h| h.origin() == Origin::Factory));
+        let mut h = get("codex");
+        h.args = strings(&["--search"]);
+        h.subscription_only = false;
+        assert_eq!(h.origin(), Origin::Changed(vec!["argumentos", "só assinatura"]));
+        assert_eq!(Harness { id: "meu".into(), ..h }.origin(), Origin::Yours);
     }
 
     #[test]
