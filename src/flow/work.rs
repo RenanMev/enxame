@@ -2,13 +2,14 @@
 //! fora da thread da interface.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
 use anyhow::{bail, Context as _, Result};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{
@@ -63,7 +64,77 @@ impl std::fmt::Display for Unapproved {
 
 impl std::error::Error for Unapproved {}
 
+/// O que se sabe de uma cópia de fluxo. Fica na pasta git dela: fora do `status`, e some
+/// junto com o worktree.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Record {
+    title: String,
+    base: String,
+    /// As etapas do preparo que já terminaram, na ordem.
+    done: Vec<String>,
+    /// Ninguém recebeu a cópia: outra tentativa igual continua nela.
+    waiting: bool,
+    /// Sobreviveu a uma falha e pode ter mudanças de alguém: o Enxame não a apaga mais.
+    kept: bool,
+}
+
+const RECORD: &str = "enxame-copia.json";
+
+/// A pasta git de um worktree, lida do `.git` dele. `None` na pasta do projeto.
+fn git_dir(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join(".git")).ok()?;
+    Some(dir.join(text.strip_prefix("gitdir: ")?.trim_end_matches('\n')))
+}
+
+fn record(dir: &Path) -> Option<Record> {
+    serde_json::from_slice(&std::fs::read(git_dir(dir)?.join(RECORD)).ok()?).ok()
+}
+
+fn save(dir: &Path, record: &Record) -> Result<()> {
+    let folder = git_dir(dir).context("a cópia não é um worktree")?;
+    let temp = folder.join(format!("{RECORD}.novo"));
+    std::fs::write(&temp, serde_json::to_vec(record)?)?;
+    std::fs::rename(temp, folder.join(RECORD))?;
+    Ok(())
+}
+
+/// As cópias que estão sendo preparadas agora: duas tentativas não dividem a mesma.
+static BUSY: parking_lot::Mutex<BTreeSet<PathBuf>> = parking_lot::Mutex::new(BTreeSet::new());
+
+struct Claim(PathBuf);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        BUSY.lock().remove(&self.0);
+    }
+}
+
 impl Site {
+    /// A cópia que uma tentativa igual, do mesmo commit, deixou pelo caminho.
+    fn pending(&self, title: &str, commit: &str) -> Option<(git::Worktree, Record, Claim)> {
+        let mut busy = BUSY.lock();
+        let entries = std::fs::read_dir(git::worktrees_of(&self.repo)).ok()?;
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for path in dirs.into_iter().filter(|d| !busy.contains(d)) {
+            let Some(found) = record(&path) else { continue };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let branch = format!("enxame/{name}");
+            if found.waiting
+                && found.title == title
+                && found.base == commit
+                && git::current_branch(&path).as_ref() == Some(&branch)
+            {
+                busy.insert(path.clone());
+                let claim = Claim(path.clone());
+                let tree = git::Worktree { path, branch, base_commit: commit.into() };
+                return Some((tree, found, claim));
+            }
+        }
+        None
+    }
+
     /// Recusa uma receita sem aprovação antes de criar ou rodar qualquer coisa.
     fn allowed(&self) -> Result<()> {
         if self.setup.trim().is_empty() {
@@ -95,34 +166,77 @@ impl Site {
 
     fn place_unless(&self, title: &str, commit: String, cancel: &git::Cancel) -> Result<Place> {
         self.allowed()?;
-        let tree = git::create_worktree_at(&self.repo, title, commit)?;
-        let ready =
-            cancel.check().and_then(|_| self.prepare(&tree.path)).and_then(|_| cancel.check());
+        let (tree, mut record, _claim, new) = match self.pending(title, &commit) {
+            Some((tree, record, claim)) => (tree, record, claim, false),
+            None => {
+                let tree = git::create_worktree_at(&self.repo, title, commit)?;
+                BUSY.lock().insert(tree.path.clone());
+                let claim = Claim(tree.path.clone());
+                let base = tree.base_commit.clone();
+                let record =
+                    Record { title: title.into(), base, waiting: true, ..Record::default() };
+                (tree, record, claim, true)
+            }
+        };
+        let ready = save(&tree.path, &record)
+            .and_then(|_| cancel.check())
+            .and_then(|_| self.prepare(&tree.path, &mut record, cancel))
+            .and_then(|_| cancel.check())
+            .and_then(|_| {
+                record.waiting = false;
+                save(&tree.path, &record)
+            });
         if let Err(e) = ready {
-            git::undo_worktree(&self.repo, &tree.path, &tree.branch);
+            // Quem desistiu não quer a cópia; uma falha a mantém para outra tentativa.
+            if new && cancel.is_set() {
+                git::undo_worktree(&self.repo, &tree.path, &tree.branch);
+            } else {
+                record.kept = true;
+                save(&tree.path, &record).ok();
+            }
             return Err(e);
         }
         Ok(Place { dir: tree.path, branch: tree.branch, base: tree.base_commit })
     }
 
-    fn prepare(&self, dir: &Path) -> Result<()> {
-        if self.setup.trim().is_empty() {
+    /// Roda as etapas que faltam, uma por vez, e anota cada uma que termina.
+    fn prepare(&self, dir: &Path, record: &mut Record, cancel: &git::Cancel) -> Result<()> {
+        let steps: Vec<&str> = steps(&self.setup).collect();
+        // Uma receita mudada repete a partir da primeira linha diferente.
+        let kept = record.done.iter().zip(&steps).take_while(|(a, b)| a == b).count();
+        record.done.truncate(kept);
+        if kept == steps.len() {
             return Ok(());
         }
         self.allowed()?;
-        let mut cmd = Command::new(harness::shell());
-        cmd.args(["-c", &self.setup])
-            .current_dir(dir)
-            .env("PATH", harness::login_path())
-            .env("PROJETO", &self.repo);
-        let out = process::run(cmd, SETUP).context("o preparo da cópia não terminou")?;
-        if !out.ok {
-            bail!("o preparo da cópia falhou: {}", tail(&out.all(), 6));
+        for (i, line) in steps.iter().enumerate().skip(kept) {
+            cancel.check()?;
+            let context = || {
+                format!(
+                    "o preparo falhou na etapa {} de {}: `{line}`\nPasta: {}\nA pasta foi \
+                     mantida; ao tentar de novo, as etapas que já terminaram não se repetem.",
+                    i + 1,
+                    steps.len(),
+                    dir.display()
+                )
+            };
+            let mut cmd = Command::new(harness::shell());
+            cmd.args(["-c", line])
+                .current_dir(dir)
+                .env("PATH", harness::login_path())
+                .env("PROJETO", &self.repo);
+            let out = process::run(cmd, SETUP).with_context(context)?;
+            if !out.ok {
+                bail!("{}\n{}", context(), tail(&out.all(), 6));
+            }
+            record.done.push((*line).into());
+            save(dir, record)?;
         }
         Ok(())
     }
 
-    /// Um worktree por caminho. Se um falhar, os já criados são desfeitos.
+    /// Um worktree por caminho. Se um falhar, os já criados são desfeitos; os que passaram
+    /// por um preparo esperam a próxima tentativa.
     pub fn split(&self, from: &Place, lanes: &[(Lane, StepId)]) -> Result<BTreeMap<Lane, Place>> {
         let commit = git::head_commit(&from.dir)?;
         let title = from.branch.trim_start_matches("enxame/");
@@ -132,7 +246,11 @@ impl Site {
             match self.place(&format!("{title} caminho {number}"), commit.clone()) {
                 Ok(place) => made.insert(lane.clone(), place),
                 Err(e) => {
-                    self.undo(made.values());
+                    if steps(&self.setup).next().is_none() {
+                        self.undo(made.values());
+                    } else {
+                        made.values().for_each(|place| keep(&place.dir));
+                    }
                     return Err(e);
                 }
             };
@@ -140,10 +258,15 @@ impl Site {
         Ok(made)
     }
 
-    /// Desfaz caminhos em que nenhum agente chegou a trabalhar.
+    /// Desfaz caminhos em que nenhum agente chegou a trabalhar. Uma cópia que já falhou
+    /// uma vez fica: pode ter mudanças feitas à mão.
     pub fn undo<'a>(&self, places: impl IntoIterator<Item = &'a Place>) {
         for place in places {
-            git::undo_worktree(&self.repo, &place.dir, &place.branch);
+            if record(&place.dir).is_some_and(|r| r.kept) {
+                keep(&place.dir);
+            } else {
+                git::undo_worktree(&self.repo, &place.dir, &place.branch);
+            }
         }
     }
 
@@ -154,6 +277,15 @@ impl Site {
             .filter(|p| git::remove_worktree(&self.repo, &p.dir, false).is_err())
             .map(|p| p.dir.clone())
             .collect()
+    }
+}
+
+/// Devolve a cópia à espera: a próxima tentativa igual a aproveita.
+fn keep(dir: &Path) {
+    let Some(mut found) = record(dir) else { return };
+    (found.waiting, found.kept) = (true, true);
+    if let Err(e) = save(dir, &found) {
+        eprintln!("enxame: não anotei a cópia em {}: {e:#}", dir.display());
     }
 }
 
@@ -316,15 +448,84 @@ mod tests {
     }
 
     #[test]
-    fn each_copy_is_prepared_or_undone() {
+    fn each_copy_is_prepared_or_kept() {
         let (_dir, mut site) = site("cp \"$PROJETO/.env\" .");
         let root = site.root("frete", &head(&site), &go()).unwrap();
         assert!(root.dir.join(".env").exists());
         approve(&mut site, "echo sem rede; exit 3");
         let error = format!("{:#}", site.root("outro", &head(&site), &go()).unwrap_err());
-        assert!(error.contains("sem rede"), "{error}");
-        assert!(!site.repo.join(".enxame/outro").exists());
-        sh(&site.repo, "! git rev-parse -q --verify enxame/outro");
+        assert!(error.contains("sem rede") && error.contains("etapa 1 de 1"), "{error}");
+        assert!(site.repo.join(".enxame/outro/a").exists());
+    }
+
+    #[test]
+    fn a_failed_step_is_retried_without_repeating_the_finished_ones() {
+        let (dir, mut site) = site("");
+        let (log, fixed) = (dir.path().join("ordem"), dir.path().join("consertado"));
+        let echo = |n: u8| format!("echo {n} >> '{}'", log.display());
+        let second = format!("{}; test -e '{}'", echo(2), fixed.display());
+        let recipe = format!("{}\n\n{second}\n{}", echo(1), echo(3));
+        approve(&mut site, &recipe);
+        let ran = || std::fs::read_to_string(&log).unwrap().replace('\n', "");
+
+        let error = format!("{:#}", site.root("frete", &head(&site), &go()).unwrap_err());
+        let copy = site.repo.join(".enxame/frete");
+        for part in ["etapa 2 de 3", "test -e", copy.to_str().unwrap()] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(ran(), "12");
+        std::fs::write(copy.join("a"), "mexido\n").unwrap();
+        std::fs::write(copy.join("solto"), "novo\n").unwrap();
+
+        // O app reabre: tudo o que ele sabe está no disco.
+        std::fs::write(&fixed, "").unwrap();
+        let again = Site { ..site.clone() };
+        let place = again.root("frete", &head(&site), &go()).unwrap();
+        assert_eq!((place.dir.as_path(), ran().as_str()), (copy.as_path(), "1223"));
+        assert_eq!(std::fs::read_to_string(copy.join("a")).unwrap(), "mexido\n");
+        assert_eq!(std::fs::read_to_string(copy.join("solto")).unwrap(), "novo\n");
+        // Desistir depois disso não apaga o que foi mexido à mão.
+        again.undo([&place]);
+        assert!(copy.join("solto").exists());
+        assert_eq!(again.root("frete", &head(&site), &go()).unwrap().dir, copy);
+        assert_eq!(ran(), "1223", "nada a repetir");
+        // Entregue a cópia, o mesmo título abre outra.
+        assert_ne!(again.root("frete", &head(&site), &go()).unwrap().dir, copy);
+    }
+
+    #[test]
+    fn a_changed_recipe_is_reviewed_and_resumes_at_the_first_new_line() {
+        let (dir, mut site) = site("");
+        let log = dir.path().join("ordem");
+        let echo = |n: u8| format!("echo {n} >> '{}'", log.display());
+        approve(&mut site, &format!("{}\nexit 1", echo(1)));
+        assert!(site.root("frete", &head(&site), &go()).is_err());
+        site.setup = format!("{}\n{}", echo(1), echo(2));
+        assert!(site.root("frete", &head(&site), &go()).unwrap_err().is::<Unapproved>());
+        let recipe = site.setup.clone();
+        approve(&mut site, &recipe);
+        let place = site.root("frete", &head(&site), &go()).unwrap();
+        assert_eq!(place.dir, site.repo.join(".enxame/frete"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "1\n2\n");
+    }
+
+    #[test]
+    fn a_retried_split_keeps_the_paths_that_were_ready() {
+        let (dir, mut site) = site("");
+        let root = site.root("frete", &head(&site), &go()).unwrap();
+        let log = dir.path().join("ordem");
+        // Falha só na segunda cópia, e uma vez só.
+        let recipe = format!(
+            "basename \"$PWD\" >> '{0}'\ncase \"$PWD\" in *-2) test -e '{0}.ok';; esac",
+            log.display()
+        );
+        approve(&mut site, &recipe);
+        let lanes = [("1.1".to_string(), 2), ("1.2".to_string(), 3)];
+        assert!(site.split(&root, &lanes).is_err());
+        std::fs::write(format!("{}.ok", log.display()), "").unwrap();
+        let places = site.split(&root, &lanes).unwrap();
+        assert_eq!(places.len(), 2);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "frete-caminho-1\nfrete-caminho-2\n");
     }
 
     #[test]
