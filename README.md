@@ -143,6 +143,18 @@ Cada projeto pode ter um quadro, para você e os agentes saberem o que falta, qu
 
 Um agente trabalha numa tarefa por vez e nunca dá uma por feita: isso é com você. Quem é aberto pelo play já recebe essas instruções. Para os outros, ponha no `AGENTS.md` do projeto: "antes de começar, veja `enxame quadro`".
 
+## Skill para os agentes
+
+A skill `enxame` ensina o agente a usar o quadro, seguir um fluxo conforme o tipo da tarefa, planejar e pilotar várias tarefas com ajudantes. Para instalar no projeto:
+
+```bash
+npx skills add RenanMev/enxame-skill
+```
+
+Com `-g`, ela vale para todos os seus projetos. `npx skills update enxame` atualiza e `npx skills remove enxame` tira. Depois, peça no terminal: "faz as tarefas do quadro, pode ir sozinho".
+
+A skill orienta, mas não obriga. Para garantir a ordem das etapas, use um fluxo.
+
 ## Conflitos, comandos e arquivo
 
 - Quando dois terminais do mesmo projeto mudam o mesmo arquivo, cada linha da barra lateral ganha um sinal, e o painel de alterações diz quem mais mexe nele. O triângulo coral quer dizer que os trechos se sobrepõem, ou que um dos dois criou, apagou ou trocou o arquivo inteiro. Só se compara quando os dois partiram do mesmo commit. Terminais na mesma pasta não contam.
