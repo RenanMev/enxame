@@ -385,10 +385,12 @@ impl Workspace {
         {
             return Err("O seu pedido anterior de abrir um ajudante ainda não terminou.".into());
         }
-        // Um fluxo que terminou não ocupa lugar; um agente ocupa enquanto está na lista.
+        // Um fluxo que terminou ou foi cancelado não ocupa lugar; um agente ocupa enquanto está na lista.
         let working = |id: &i64| {
             self.task(*id).is_some()
-                && self.runs.get(id).is_none_or(|l| l.run.progress != Progress::Finished)
+                && self.runs.get(id).is_none_or(|l| {
+                    !matches!(l.run.progress, Progress::Finished | Progress::Cancelled)
+                })
         };
         let mine = self.openers.iter().filter(|(_, by)| **by == caller.id);
         if mine.filter(|(id, _)| working(id)).count() >= rules::MAX_OPENED {
@@ -454,6 +456,9 @@ impl Workspace {
                 return Err(format!("Escolha o fluxo com --fluxo. Há: {}.", known()));
             }
         };
+        if let Some(why) = found.flow.rival_loop(|id| self.harness(id)) {
+            return Err(why);
+        }
         let steps = found.flow.steps.iter();
         let missing = steps
             .filter(|s| matches!(s.kind, Kind::Agent | Kind::Join))
@@ -728,7 +733,8 @@ impl Workspace {
         let flow = self.flows.iter().find(|f| f.id == flow).context("o fluxo foi apagado")?;
         let request = board.flow_request(card);
         // O fluxo pode ter sido editado enquanto a cópia era preparada.
-        if let Some(why) = flow.flow.refuses(&request) {
+        let rival = || flow.flow.rival_loop(|id| self.harness(id));
+        if let Some(why) = flow.flow.refuses(&request).or_else(rival) {
             anyhow::bail!(why);
         }
         let run = Run::new(flow.flow.clone(), request, place.clone());

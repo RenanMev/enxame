@@ -46,6 +46,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// Quanto do resumo de cada etapa vai para a anotação no quadro.
 const MAX_SAID: usize = 700;
 const TICK: Duration = Duration::from_millis(500);
+/// De quanto em quanto tempo o prazo gasto é gravado quando nada mais acontece.
+const SAVE_CLOCK: Duration = Duration::from_secs(30);
 
 /// Um pedido esperando a hora de ser colado no terminal.
 struct Letter {
@@ -69,6 +71,11 @@ pub struct LiveRun {
     /// Avisos que estão sendo conferidos no git.
     checking: HashSet<(StepId, u32)>,
     asked: HashMap<StepId, Instant>,
+    /// Até quando o tempo já foi contado no prazo, e quando o andamento foi gravado.
+    beat: Instant,
+    saved: Instant,
+    /// O primeiro clique em cancelar já foi dado.
+    cancelling: bool,
 }
 
 impl LiveRun {
@@ -80,7 +87,13 @@ impl LiveRun {
             .iter()
             .map(|s| {
                 let field = cx.new(|cx| {
-                    TextareaState::new(window, cx).placeholder("Resposta ou detalhes (opcional)")
+                    // Num teste, o texto só serve para uma nova hipótese, e ela é obrigatória.
+                    let hint = if s.kind == Kind::Command {
+                        "Nova hipótese para o agente"
+                    } else {
+                        "Resposta ou detalhes (opcional)"
+                    };
+                    TextareaState::new(window, cx).placeholder(hint)
                 });
                 (s.id, field)
             })
@@ -96,6 +109,9 @@ impl LiveRun {
             outbox: HashMap::new(),
             checking: HashSet::new(),
             asked: HashMap::new(),
+            beat: Instant::now(),
+            saved: Instant::now(),
+            cancelling: false,
         }
     }
 
@@ -104,6 +120,7 @@ impl LiveRun {
             Progress::Paused => Status::NeedsReply,
             Progress::Running if self.run.needs().next().is_some() => Status::NeedsReply,
             Progress::Running => Status::Working,
+            Progress::Cancelled => Status::Exited(0),
             Progress::Finished if self.seen => Status::Exited(0),
             Progress::Finished => Status::Done,
         }
@@ -280,21 +297,74 @@ impl Workspace {
             .collect();
         Some(match live.run.progress {
             Progress::Finished => "terminou".into(),
+            Progress::Cancelled => "cancelado pela pessoa".into(),
             Progress::Paused => "pausado, a pessoa precisa continuar".into(),
             Progress::Running => now.join(", "),
         })
     }
 
     fn resume_run(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        // O tempo em pausa não entra no prazo.
+        self.beat(task, window, cx);
         let Some(live) = self.runs.get_mut(&task) else { return };
         let actions = live.run.resume();
         self.act(task, actions, window, cx);
         self.watch_runs(window, cx);
     }
 
+    /// O primeiro clique pergunta; o segundo cancela. Nenhum processo é encerrado.
+    fn cancel_run(&mut self, task: i64, cx: &mut Context<Self>) {
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        cx.notify();
+        if !std::mem::take(&mut live.cancelling) {
+            live.cancelling = true;
+            return;
+        }
+        if !live.run.cancel() {
+            return;
+        }
+        // Um pedido que ainda não foi colado não sai mais.
+        live.outbox.clear();
+        match self.store.save_run(task, &live.run) {
+            Ok(()) => {
+                self.say("Fluxo cancelado. O trabalho e os terminais continuam aqui.", false, cx)
+            }
+            Err(e) => self.say(
+                format!("Cancelei, mas não gravei: ao reabrir, o fluxo volta pausado ({e:#})."),
+                true,
+                cx,
+            ),
+        }
+    }
+
     // ---- motor ----
 
+    /// Conta no prazo o tempo desde a última batida.
+    fn beat(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        let ran = live.beat.elapsed();
+        live.beat += ran;
+        let (spent, left) = (live.run.spent_ms, minutes_left(&live.run));
+        let actions = live.run.on(Event::Clock { ran });
+        if !actions.is_empty() {
+            self.act(task, actions, window, cx);
+            return;
+        }
+        if minutes_left(&live.run) != left {
+            cx.notify();
+        }
+        // Gravar a cada ronda seria escrever no disco duas vezes por segundo.
+        if live.run.spent_ms != spent && live.saved.elapsed() >= SAVE_CLOCK {
+            live.saved = Instant::now();
+            if let Err(e) = self.store.save_run(task, &live.run) {
+                eprintln!("enxame: não gravei o prazo do fluxo: {e:#}");
+            }
+        }
+    }
+
     fn tell(&mut self, task: i64, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        // O prazo pode ter acabado entre duas rondas: ele vale antes do que chegou agora.
+        self.beat(task, window, cx);
         let Some(live) = self.runs.get_mut(&task) else { return };
         let before = live.run.clone();
         let actions = live.run.on(event);
@@ -314,6 +384,7 @@ impl Workspace {
     ) {
         // Grava antes de agir: se o app cair, o que começou aparece como interrompido.
         if let Some(live) = self.runs.get_mut(&task) {
+            live.saved = Instant::now();
             if let Err(e) = self.store.save_run(task, &live.run) {
                 live.run.pause();
                 self.say(
@@ -497,6 +568,10 @@ impl Workspace {
         let (Some(def), Some(place)) = (live.run.flow.step(step), live.run.place(step)) else {
             anyhow::bail!("a pasta desta etapa não existe mais");
         };
+        // A declaração pode ter mudado com o fluxo pausado ou andando.
+        if let Some(why) = live.run.flow.rival_loop(|id| self.harness(id)) {
+            anyhow::bail!(why);
+        }
         let (def, dir) = (def.clone(), place.dir.clone());
         if !dir.is_dir() {
             anyhow::bail!("a pasta {} não existe mais", dir.display());
@@ -654,6 +729,7 @@ impl Workspace {
     }
 
     fn round_of(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.beat(task, window, cx);
         let Some(live) = self.runs.get(&task) else { return };
         let steps: Vec<(StepId, u32, Kind)> = live
             .run
@@ -797,6 +873,16 @@ impl Workspace {
         let Some(live) = self.runs.get(&task) else { return };
         let Some(reply) = live.replies.get(&step).cloned() else { return };
         let text = reply.read(cx).value().to_string();
+        if choice == Choice::Hypothesis && text.trim().is_empty() {
+            self.say("Escreva a hipótese antes: sem ela o agente repetiria o mesmo.", false, cx);
+            return;
+        }
+        // Rodar o teste de novo não usa o texto: a hipótese em rascunho fica.
+        let command = live.run.flow.step(step).is_some_and(|s| s.kind == Kind::Command);
+        if command && choice != Choice::Hypothesis {
+            self.tell(task, Event::Choose { step, choice, text: String::new() }, window, cx);
+            return;
+        }
         reply.update(cx, |r, cx| r.set_value("", window, cx));
         self.tell(task, Event::Choose { step, choice, text }, window, cx);
     }
@@ -992,7 +1078,11 @@ impl Workspace {
             .p(px(16.))
             .flex()
             .flex_col()
-            .gap(px(14.));
+            .gap(px(14.))
+            .children(
+                ralph_line(&live.run)
+                    .map(|line| div().text_size(px(12.5)).text_color(muted()).child(line)),
+            );
         if !others.is_empty() {
             panel = panel.child(
                 div()
@@ -1006,11 +1096,16 @@ impl Workspace {
         let Some(def) = step.and_then(|s| live.run.flow.step(s)) else {
             let text = match live.run.progress {
                 Progress::Finished => "O fluxo terminou. Clique numa etapa para ver o resumo dela.",
+                Progress::Cancelled => {
+                    "O fluxo foi cancelado e nada mais começa. O trabalho continua na pasta e na \
+                     branch."
+                }
                 _ => "Clique numa etapa para ver o que ela recebeu e o que respondeu.",
             };
             return panel
                 .child(paragraph("Tarefa", live.run.request.clone()))
                 .child(div().text_size(px(12.5)).text_color(faint()).child(text))
+                .children(self.render_cancel(task, live, cx))
                 .into_any_element();
         };
         let id = def.id;
@@ -1038,11 +1133,10 @@ impl Workspace {
         );
         if let State::Needs(need) = &state.state {
             // Só pede texto quando alguma das escolhas usa o texto.
-            let writes = need
-                .choices
-                .iter()
-                .any(|c| matches!(c, Choice::Adjust | Choice::Retry | Choice::Again))
-                && def.kind != Kind::Command;
+            let writes = need.choices.iter().any(|c| {
+                matches!(c, Choice::Adjust | Choice::Retry | Choice::Again | Choice::Extend)
+            }) && def.kind != Kind::Command
+                || need.choices.contains(&Choice::Hypothesis);
             let buttons = need.choices.iter().enumerate().map(|(i, choice)| {
                 let choice = *choice;
                 let go = cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
@@ -1063,6 +1157,9 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .children(need.cause.map(|c| {
+                        div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(c.label())
+                    }))
                     .child(div().text_size(px(13.)).line_height(px(20.)).child(need.why.clone()))
                     .when(running, |d| {
                         d.children(
@@ -1092,8 +1189,65 @@ impl Workspace {
                 cx.listener(move |this, _, window, cx| this.show_step(task, id, window, cx)),
             )));
         }
-        panel.into_any_element()
+        panel.children(self.render_cancel(task, live, cx)).into_any_element()
     }
+
+    fn render_cancel(
+        &self,
+        task: i64,
+        live: &LiveRun,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(live.run.progress, Progress::Running | Progress::Paused) {
+            return None;
+        }
+        let cancel = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            this.cancel_run(task, cx);
+        });
+        let area = div().pt(px(14.)).border_t_1().border_color(line()).flex().flex_col();
+        if !live.cancelling {
+            let button = secondary("cancelar-fluxo", "Cancelar fluxo", cancel);
+            return Some(area.child(div().flex().child(button)).into_any_element());
+        }
+        Some(
+            area.gap(px(10.))
+                .child(div().text_size(px(13.)).line_height(px(20.)).child(
+                    "Nenhuma etapa nova vai começar, e não dá para retomar. O que está aberto \
+                     continua aberto, e os arquivos e commits ficam.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(secondary(
+                            "nao-cancelar",
+                            "Voltar",
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(live) = this.runs.get_mut(&task) {
+                                    live.cancelling = false;
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(primary("confirmar-cancelar", "Cancelar de vez", cancel)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Minutos que restam do prazo, arredondados para cima: "0 min" só quando acabou.
+fn minutes_left(run: &Run) -> Option<u64> {
+    run.remaining().map(|left| left.as_millis().div_ceil(60_000) as u64)
+}
+
+/// Em que tentativa um Ralph está e quanto resta do prazo.
+fn ralph_line(run: &Run) -> Option<String> {
+    let (now, total) = run.attempt()?;
+    let open = matches!(run.progress, Progress::Running | Progress::Paused);
+    let left = minutes_left(run).filter(|_| open).map(|m| format!(" · restam {m} min de trabalho"));
+    Some(format!("Tentativa {now} de {total}{}", left.unwrap_or_default()))
 }
 
 fn paragraph(label: &'static str, text: String) -> gpui::Div {
@@ -1132,6 +1286,7 @@ fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)
             Some(why) => (if why.good() { green() } else { muted() }, true, why.label().into()),
             None => (green(), true, "terminou".into()),
         },
+        _ if live.run.progress == Progress::Cancelled => (muted(), true, "cancelada".into()),
         State::Needs(_) => (coral(), true, "precisa de você".into()),
         _ if paused => (muted(), true, "interrompida".into()),
         State::Preparing => (text(), true, "criando a cópia".into()),

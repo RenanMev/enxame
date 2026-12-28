@@ -296,7 +296,9 @@ impl Session {
         }
         let line = std::fs::read(format!("/proc/{group}/cmdline")).ok()?;
         let args = line.split(|b| *b == 0).filter(|a| !a.is_empty());
-        Some(args.map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+        let args: Vec<_> = args.map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        // Quem acabou de sair ainda tem número, mas já não tem linha de comando.
+        (!args.is_empty()).then_some(args)
     }
 
     /// Texto visível na parte ativa da tela, uma linha por linha.

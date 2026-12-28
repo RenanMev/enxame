@@ -98,6 +98,9 @@ Um fluxo encadeia agentes: um faz, outro revisa, outro abre o PR. Desenhe em **F
 - Cada agente avisa que terminou por um comando que o Enxame cria em `.enxame/`, fora do git. Se ele parar sem avisar, recebe um lembrete; se continuar parado, o fluxo chama você. Perguntas e permissões sempre esperam a sua resposta.
 - Revisões e testes podem devolver o trabalho até o limite de cada etapa (3, se você não mudar).
 - **Novo Ralph** cria um fluxo de um agente e um teste, para uma tarefa por vez. Você escolhe o comando do teste e quantas tentativas cabem no total (3, se você não mudar; 1 é uma só, sem volta). O teste só roda depois do aviso do agente, e só a saída 0 encerra. A cada falha o agente recomeça numa conversa nova, na mesma pasta, com o fim da saída do teste. Quando as tentativas acabam, o fluxo chama você e o trabalho fica na branch.
+  - Ele também para e chama você quando o teste falha duas vezes seguidas do mesmo jeito (horas, durações e caminhos temporários não contam), quando o comando do teste não existe ou não pode ser executado (não gasta tentativa) e quando o prazo acaba (60 minutos de trabalho, se você não mudar; a espera por você não conta). Dá para escrever uma nova hipótese, rodar só o teste ou dar mais prazo. Nenhum processo é encerrado pelo prazo.
+  - Se o agente tem o próprio loop, ligue **Já repete sozinho** em Agentes: o Enxame não começa um Ralph com ele.
+- **Cancelar fluxo**, no painel da execução, impede qualquer etapa nova. Os terminais, os arquivos e os commits continuam onde estão.
 - O fluxo em andamento usa uma cópia do desenho: editar depois não muda o que já começou.
 - Se o Enxame fechar no meio, o fluxo volta pausado. Ao retomar, a etapa interrompida recomeça numa conversa nova, na mesma pasta.
 
