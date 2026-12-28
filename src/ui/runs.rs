@@ -1111,6 +1111,10 @@ fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)
             (muted(), true, text.into())
         }
         State::Working if s.resolving => (text(), true, "resolvendo conflito".into()),
+        State::Working if live.run.flow.attempts.is_some() => {
+            let (now, total) = live.run.attempt().unwrap_or((1, 1));
+            (text(), true, format!("tentativa {now} de {total}").into())
+        }
         State::Working if s.round > 1 => {
             (text(), true, format!("trabalhando, {}ª vez", s.round).into())
         }

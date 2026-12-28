@@ -264,8 +264,13 @@ pub fn draw(board: &Board, flow: &Flow, extra: Extra, look: impl Fn(&Step) -> Lo
         .filter(|l| l.back || extra.editable)
         .map(|l| {
             let (x, y) = at(l.mid);
-            let max = flow.step(l.from).map_or(0, |s| s.max_returns);
-            badge(x, y, z, (l.back && l.exit == Exit::No).then_some(max))
+            let max = || match (flow.attempts, flow.step(l.from).map_or(0, |s| s.max_returns)) {
+                (Some(1), _) => "1 tentativa".to_string(),
+                (Some(n), _) => format!("até {n} tentativas"),
+                (None, 1) => "volta até 1 vez".into(),
+                (None, n) => format!("volta até {n} vezes"),
+            };
+            badge(x, y, z, (l.back && l.exit == Exit::No).then(max))
         })
         .collect();
     let pulled = extra.pulling.and_then(|(id, exit, to)| {
@@ -375,7 +380,7 @@ fn paint(
 }
 
 /// No meio da ligação: o limite de voltas, ou o ponto onde se insere uma etapa.
-fn badge(x: f32, y: f32, z: f32, max: Option<u32>) -> Div {
+fn badge(x: f32, y: f32, z: f32, max: Option<String>) -> Div {
     let (w, h) = if max.is_some() { (100. * z, 22. * z) } else { (20. * z, 20. * z) };
     div()
         .absolute()
@@ -393,8 +398,7 @@ fn badge(x: f32, y: f32, z: f32, max: Option<u32>) -> Div {
         .text_size(px(11. * z))
         .text_color(muted())
         .map(|d| match max {
-            Some(1) => d.child("volta até 1 vez"),
-            Some(n) => d.child(format!("volta até {n} vezes")),
+            Some(text) => d.child(text),
             None => d.child(Icon::new(Lucide::Plus).size(px(11. * z))),
         })
 }

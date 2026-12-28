@@ -24,7 +24,7 @@ use super::{
     workspace::*,
 };
 use crate::{
-    flow::model::{Exit, Flow, Kind, Problem, Step, StepId},
+    flow::model::{self, Exit, Flow, Kind, Problem, Step, StepId},
     store::SavedFlow,
 };
 
@@ -577,6 +577,17 @@ impl Workspace {
                         this.create_flow(Flow::empty("Novo fluxo"), window, cx)
                     })),
             )
+            .child(
+                chip("novo-ralph", false)
+                    .gap(px(6.))
+                    .text_color(muted())
+                    .child(Icon::new(IconName::Plus).size(px(13.)))
+                    .child("Novo Ralph")
+                    .tooltip(tip("Um agente e um teste, até o teste passar ou o limite acabar"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.create_flow(model::ralph(), window, cx)
+                    })),
+            )
     }
 
     pub fn render_flows(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -963,9 +974,15 @@ impl Workspace {
                 icon,
                 tip,
                 cx.listener(move |t, _, w, cx| {
-                    t.set_step(id, None, w, cx, |s| {
-                        s.max_returns = s.max_returns.saturating_add_signed(by).clamp(1, 20)
-                    })
+                    // No Ralph o limite é do fluxo inteiro e conta a primeira tentativa.
+                    t.edit(None, w, cx, |f| {
+                        if let Some(n) = &mut f.attempts {
+                            *n = n.saturating_add_signed(by).clamp(1, model::MAX_ATTEMPTS);
+                        } else if let Some(s) = f.step_mut(id) {
+                            s.max_returns = s.max_returns.saturating_add_signed(by).clamp(1, 20);
+                        }
+                        Ok(())
+                    });
                 }),
             )
         };
@@ -1097,10 +1114,17 @@ impl Workspace {
                             .items_center()
                             .gap(px(4.))
                             .text_size(px(13.))
-                            .child(div().flex_1().child("Devoluções antes de chamar você"))
+                            .child(div().flex_1().child(if e.flow.attempts.is_some() {
+                                "Tentativas no total"
+                            } else {
+                                "Devoluções antes de chamar você"
+                            }))
                             .child(step_count("menos", Icon::new(IconName::Minus), "Menos", -1))
                             .child(
-                                div().w(px(20.)).text_center().child(def.max_returns.to_string()),
+                                div()
+                                    .w(px(20.))
+                                    .text_center()
+                                    .child(e.flow.attempts.unwrap_or(def.max_returns).to_string()),
                             )
                             .child(step_count("mais", Icon::new(IconName::Plus), "Mais", 1)),
                     )
