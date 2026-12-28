@@ -1,6 +1,8 @@
 //! Quais agentes existem e como cada um é iniciado. O Enxame só executa o CLI
 //! oficial que a pessoa instalou; login e assinatura ficam com ele.
 
+mod capabilities;
+
 use std::{
     io::Read as _,
     path::{Path, PathBuf},
@@ -102,12 +104,6 @@ impl Harness {
         }
     }
 
-    /// Todos os agentes que vêm com o app aceitam `--model`; de um próprio não dá para saber.
-    /// Decidido pelo `id` para valer também para configurações já salvas.
-    pub fn takes_model(&self) -> bool {
-        builtin().iter().any(|b| b.id == self.id)
-    }
-
     /// Sugestões, da mais nova para a mais antiga. Vazio: a pessoa digita.
     pub fn models(&self) -> Vec<String> {
         match self.id.as_str() {
@@ -127,7 +123,7 @@ impl Harness {
     /// Libera só o comando de aviso, para o agente não parar pedindo permissão. O resto
     /// segue as regras da pessoa. Com `=`: separado, o Claude leria o pedido como regra.
     pub fn allowing(mut self, command: &Path) -> Self {
-        if self.id == "claude" {
+        if self.id == "claude" && self.is_official() {
             self.args.push(format!(
                 "--allowedTools=Bash({} *)",
                 crate::text::shell_quote(&command.to_string_lossy())
