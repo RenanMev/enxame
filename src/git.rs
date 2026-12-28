@@ -53,6 +53,11 @@ pub fn repo_root(path: &Path) -> Option<PathBuf> {
         .map(|s| PathBuf::from(s.trim_end_matches('\n')))
 }
 
+/// De onde o repositório veio; `None` sem um remoto `origin`.
+pub fn origin(repo: &Path) -> Option<String> {
+    git(repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim_end_matches('\n').to_string())
+}
+
 pub fn head_commit(path: &Path) -> Result<String> {
     git(path, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string()).map_err(|_| {
         anyhow!("o repositório ainda não tem commits; faça o primeiro e tente de novo")

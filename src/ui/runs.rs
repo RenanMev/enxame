@@ -152,7 +152,9 @@ impl Workspace {
 
     pub fn site(&self, project: i64) -> Option<Site> {
         let p = self.project(project)?;
-        Some(Site { repo: p.path.clone(), setup: p.setup.clone() })
+        // Sem conseguir ler a aprovação, o preparo não roda.
+        let approved = self.store.setup_approval(project).ok().flatten();
+        Some(Site { repo: p.path.clone(), setup: p.setup.clone(), approved })
     }
 
     fn site_of(&self, task: i64) -> Option<Site> {

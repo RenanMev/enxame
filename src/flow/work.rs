@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{bail, Context as _, Result};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     engine::{Event, Place, Run},
@@ -24,9 +25,52 @@ const SETUP: Duration = Duration::from_secs(1800);
 pub struct Site {
     pub repo: PathBuf,
     pub setup: String,
+    /// A receita que a pessoa revisou, como `digest` a resume.
+    pub approved: Option<String>,
 }
 
+/// Resume o que a pessoa aprovou: o projeto, de onde ele veio e o texto da receita. O que
+/// os scripts chamados por ela fazem fica de fora.
+pub fn digest(repo: &Path, origin: Option<&str>, setup: &str) -> String {
+    let repo = repo.canonicalize().unwrap_or_else(|_| repo.into());
+    let mut sum = Sha256::new();
+    for part in [repo.as_os_str().as_encoded_bytes(), origin.unwrap_or("").as_bytes()] {
+        // O tamanho na frente: duas divisões diferentes não dão o mesmo resumo.
+        sum.update((part.len() as u64).to_le_bytes());
+        sum.update(part);
+    }
+    sum.update(setup.trim().as_bytes());
+    sum.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// O projeto tem um preparo que ninguém revisou, ou que mudou desde a revisão.
+#[derive(Clone, Copy, Debug)]
+pub struct Unapproved;
+
+impl std::fmt::Display for Unapproved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "o preparo deste projeto ainda não foi aprovado, ou mudou. Revise e aprove em Novo \
+             terminal, escolhendo um fluxo, no campo Preparo",
+        )
+    }
+}
+
+impl std::error::Error for Unapproved {}
+
 impl Site {
+    /// Recusa uma receita sem aprovação antes de criar ou rodar qualquer coisa.
+    fn allowed(&self) -> Result<()> {
+        if self.setup.trim().is_empty() {
+            return Ok(());
+        }
+        let now = digest(&self.repo, git::origin(&self.repo).as_deref(), &self.setup);
+        if self.approved.as_ref() != Some(&now) {
+            return Err(Unapproved.into());
+        }
+        Ok(())
+    }
+
     /// Cria a cópia do tronco no commit que a pessoa conferiu e a prepara. Se o preparo
     /// falhar ou a pessoa cancelar, não deixa nada para trás.
     pub fn root(&self, title: &str, base: &str, cancel: &git::Cancel) -> Result<Place> {
@@ -45,6 +89,7 @@ impl Site {
     }
 
     fn place_unless(&self, title: &str, commit: String, cancel: &git::Cancel) -> Result<Place> {
+        self.allowed()?;
         let tree = git::create_worktree_at(&self.repo, title, commit)?;
         let ready =
             cancel.check().and_then(|_| self.prepare(&tree.path)).and_then(|_| cancel.check());
@@ -59,6 +104,7 @@ impl Site {
         if self.setup.trim().is_empty() {
             return Ok(());
         }
+        self.allowed()?;
         let mut cmd = Command::new(harness::shell());
         cmd.args(["-c", &self.setup])
             .current_dir(dir)
@@ -210,8 +256,15 @@ mod tests {
                    git config commit.gpgsign false; echo .env > .gitignore; echo um > a; git add -A;
                    git commit -qm i; echo segredo > .env",
         );
-        let site = Site { repo, setup: setup.into() };
+        let mut site = Site { repo, setup: String::new(), approved: None };
+        approve(&mut site, setup);
         (dir, site)
+    }
+
+    /// Troca a receita e a aprova, como a pessoa faria na janela.
+    fn approve(site: &mut Site, setup: &str) {
+        site.setup = setup.into();
+        site.approved = Some(digest(&site.repo, git::origin(&site.repo).as_deref(), setup));
     }
 
     fn go() -> git::Cancel {
@@ -262,11 +315,41 @@ mod tests {
         let (_dir, mut site) = site("cp \"$PROJETO/.env\" .");
         let root = site.root("frete", &head(&site), &go()).unwrap();
         assert!(root.dir.join(".env").exists());
-        site.setup = "echo sem rede; exit 3".into();
+        approve(&mut site, "echo sem rede; exit 3");
         let error = format!("{:#}", site.root("outro", &head(&site), &go()).unwrap_err());
         assert!(error.contains("sem rede"), "{error}");
         assert!(!site.repo.join(".enxame/outro").exists());
         sh(&site.repo, "! git rev-parse -q --verify enxame/outro");
+    }
+
+    #[test]
+    fn a_setup_only_runs_after_the_person_approves_that_text_from_that_origin() {
+        let (dir, mut site) = site("");
+        let log = dir.path().join("ordem");
+        let recipe = format!("echo um >> '{}'", log.display());
+        let ran = || std::fs::read_to_string(&log).unwrap_or_default();
+        let refused = |site: &Site| {
+            assert!(site.root("frete", &head(site), &go()).unwrap_err().is::<Unapproved>());
+            assert!(!site.repo.join(".enxame").join("frete").exists());
+        };
+        site.setup = recipe.clone();
+        refused(&site);
+        assert_eq!(ran(), "");
+
+        approve(&mut site, &recipe);
+        site.root("frete", &head(&site), &go()).unwrap();
+        assert_eq!(ran(), "um\n");
+
+        // Receita alterada.
+        site.setup = format!("{recipe}; echo dois");
+        assert!(site.root("outro", &head(&site), &go()).unwrap_err().is::<Unapproved>());
+        // A mesma receita, de outra origem.
+        site.setup = recipe.clone();
+        sh(&site.repo, "git remote add origin https://example.com/outro.git");
+        assert!(site.root("outro", &head(&site), &go()).unwrap_err().is::<Unapproved>());
+        assert_eq!(ran(), "um\n");
+        let other = digest(dir.path(), None, &recipe);
+        assert_ne!(other, digest(&site.repo, None, &recipe), "cada projeto tem a sua");
     }
 
     /// Do pedido ao fim com git de verdade; no lugar dos agentes, comandos de shell.

@@ -105,6 +105,10 @@ impl Store {
                 project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,
                 line TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS setup_approval (
+                project_id INTEGER PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+                digest TEXT NOT NULL
              );",
         )?;
         crate::commands::proof::prepare(&db)?;
@@ -196,6 +200,22 @@ impl Store {
     pub fn set_setup(&self, project: i64, setup: &str) -> Result<()> {
         self.db.execute("UPDATE project SET setup = ?2 WHERE id = ?1", params![project, setup])?;
         Ok(())
+    }
+
+    /// Uma aprovação por projeto: aprovar outra receita substitui a anterior.
+    pub fn approve_setup(&self, project: i64, digest: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO setup_approval (project_id, digest) VALUES (?1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET digest = excluded.digest",
+            params![project, digest],
+        )?;
+        Ok(())
+    }
+
+    pub fn setup_approval(&self, project: i64) -> Result<Option<String>> {
+        let mut q = self.db.prepare("SELECT digest FROM setup_approval WHERE project_id = ?1")?;
+        let mut rows = q.query_map([project], |r| r.get(0))?;
+        Ok(rows.next().transpose()?)
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
@@ -302,6 +322,8 @@ mod tests {
         };
         store.add_task(&mut t).unwrap();
         store.set_setup(p.id, "npm install").unwrap();
+        store.approve_setup(p.id, "antiga").unwrap();
+        store.approve_setup(p.id, "nova").unwrap();
         let mut flow = store.flows().unwrap().remove(0);
         flow.flow.name = "Meu".into();
         store.save_flow(flow.id, &flow.flow).unwrap();
@@ -314,6 +336,7 @@ mod tests {
         let store = Store::open(&file).unwrap();
         assert_eq!(store.tasks().unwrap(), vec![t.clone()]);
         assert_eq!(store.projects().unwrap()[0].setup, "npm install");
+        assert_eq!(store.setup_approval(p.id).unwrap().as_deref(), Some("nova"));
         let flows = store.flows().unwrap();
         assert_eq!(
             flows.len(),
@@ -323,6 +346,7 @@ mod tests {
         assert_eq!(flows[0], flow);
         assert_eq!(store.runs().unwrap(), vec![(t.id, run)]);
         store.remove_project(p.id).unwrap();
+        assert_eq!(store.setup_approval(p.id).unwrap(), None);
         assert!(store.runs().unwrap().is_empty());
         assert!(store.tasks().unwrap().is_empty());
     }
