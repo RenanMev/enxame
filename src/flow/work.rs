@@ -182,7 +182,7 @@ pub fn tail(text: &str, lines: usize) -> String {
 mod tests {
     use super::*;
     use crate::flow::{
-        engine::{Action, Choice, Progress},
+        engine::{Action, Cause, Choice, Progress},
         model::{examples, ralph, Exit},
         notice::{self, Notice, Outcome},
     };
@@ -387,6 +387,26 @@ mod tests {
         assert!(need.why.contains("leu 1"));
         assert_eq!(commits(&run), "1");
         assert_eq!(std::fs::read_to_string(run.place(2).unwrap().dir.join("a")).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn a_ralph_that_repeats_the_same_failure_stops_early() {
+        let (_dir, site) = site("");
+        let mut run = ralph_run(&site, 5);
+        run.flow.step_mut(3).unwrap().text = "date +%H:%M:%S.%N; echo frete errado; exit 1".into();
+        assert_eq!(play_ralph(&mut run, WRITE_N), 2);
+        assert_eq!(run.needs().next().unwrap().1.cause, Some(Cause::Repeated));
+        assert_eq!(commits(&run), "2");
+    }
+
+    #[test]
+    fn a_ralph_without_the_test_command_calls_the_agent_once() {
+        let (_dir, site) = site("");
+        let mut run = ralph_run(&site, 5);
+        run.flow.step_mut(3).unwrap().text = "comando-que-nao-existe-xyz".into();
+        assert_eq!(play_ralph(&mut run, WRITE_N), 1);
+        assert_eq!(run.needs().next().unwrap().1.cause, Some(Cause::Environment));
+        assert_eq!((run.attempt(), commits(&run).as_str()), (Some((1, 5)), "1"));
     }
 
     #[test]
