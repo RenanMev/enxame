@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -77,6 +78,8 @@ struct Record {
     waiting: bool,
     /// Sobreviveu a uma falha e pode ter mudanças de alguém: o Enxame não a apaga mais.
     kept: bool,
+    /// A porta sugerida para o servidor desta cópia.
+    port: Option<u16>,
 }
 
 const RECORD: &str = "enxame-copia.json";
@@ -97,6 +100,96 @@ fn save(dir: &Path, record: &Record) -> Result<()> {
     std::fs::write(&temp, serde_json::to_vec(record)?)?;
     std::fs::rename(temp, folder.join(RECORD))?;
     Ok(())
+}
+
+/// A primeira porta sugerida.
+const PORTS: u16 = 4100;
+
+/// A porta sugerida à cópia; `None` fora de uma cópia de fluxo.
+pub fn port_of(dir: &Path) -> Option<u16> {
+    record(dir)?.port
+}
+
+/// Só abre e fecha a porta: não toca em quem a usa.
+fn bindable(port: u16) -> bool {
+    TcpListener::bind(("0.0.0.0", port)).is_ok()
+        && !TcpListener::bind(("::1", port))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// Dá à cópia a primeira porta livre que nenhuma outra cópia do projeto recebeu, e que
+/// não seja a que ela já tinha.
+fn give_port(repo: &Path, dir: &Path, record: &mut Record) -> Result<u16> {
+    // Duas criações ao mesmo tempo não podem ler a mesma lista.
+    static GIVE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = GIVE.lock();
+    let taken: BTreeSet<u16> = std::fs::read_dir(git::worktrees_of(repo))?
+        .flatten()
+        .filter(|e| e.path() != dir)
+        .filter_map(|e| port_of(&e.path()))
+        .chain(record.port)
+        .collect();
+    let port = (PORTS..=u16::MAX)
+        .find(|p| !taken.contains(p) && bindable(*p))
+        .context("não há porta livre para sugerir")?;
+    record.port = Some(port);
+    save(dir, record)?;
+    Ok(port)
+}
+
+/// Troca a porta sugerida. Quem ocupa a antiga continua lá.
+pub fn change_port(repo: &Path, dir: &Path) -> Result<u16> {
+    let mut found = record(dir).context("esta pasta não é uma cópia de fluxo")?;
+    give_port(repo, dir, &mut found)
+}
+
+/// O que se constata na porta de uma cópia.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Server {
+    /// Ninguém escuta nela.
+    Free,
+    /// Quem escuta é um processo que está dentro da cópia.
+    Active,
+    /// Outro programa, ou um que não dá para identificar.
+    Taken,
+}
+
+/// Só lê o `/proc`; nenhum processo recebe sinal nem conexão.
+pub fn server(dir: &Path, port: u16) -> Server {
+    let mut sockets = BTreeSet::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let text = std::fs::read_to_string(table).unwrap_or_default();
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(&"0A"), Some(inode)) =
+                (fields.get(1), fields.get(3), fields.get(9))
+            else {
+                continue;
+            };
+            let number = local.rsplit_once(':').and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+            if number == Some(port) {
+                sockets.insert(PathBuf::from(format!("socket:[{inode}]")));
+            }
+        }
+    }
+    if sockets.is_empty() {
+        return Server::Free;
+    }
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.into());
+    let ours = std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|process| {
+        let process = process.path();
+        std::fs::read_link(process.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&dir))
+            && std::fs::read_dir(process.join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| sockets.contains(&to)))
+    });
+    if ours {
+        Server::Active
+    } else {
+        Server::Taken
+    }
 }
 
 /// As cópias que estão sendo preparadas agora: duas tentativas não dividem a mesma.
@@ -179,6 +272,10 @@ impl Site {
             }
         };
         let ready = save(&tree.path, &record)
+            .and_then(|_| match record.port {
+                Some(_) => Ok(()),
+                None => give_port(&self.repo, &tree.path, &mut record).map(drop),
+            })
             .and_then(|_| cancel.check())
             .and_then(|_| self.prepare(&tree.path, &mut record, cancel))
             .and_then(|_| cancel.check())
@@ -225,6 +322,9 @@ impl Site {
                 .current_dir(dir)
                 .env("PATH", harness::login_path())
                 .env("PROJETO", &self.repo);
+            if let Some(port) = record.port {
+                cmd.env("PORTA", port.to_string());
+            }
             let out = process::run(cmd, SETUP).with_context(context)?;
             if !out.ok {
                 bail!("{}\n{}", context(), tail(&out.all(), 6));
@@ -422,6 +522,48 @@ mod tests {
         sh(&site.repo, "! git rev-parse -q --verify enxame/frete");
         let place = site.root("frete", &head(&site), &go()).unwrap();
         assert_eq!(git::head_commit(&place.dir).unwrap(), head(&site));
+    }
+
+    #[test]
+    fn each_copy_is_offered_its_own_port_and_an_occupied_one_is_left_alone() {
+        let (dir, mut site) = site("");
+        let log = dir.path().join("porta");
+        // Alguém já está na primeira porta que seria sugerida.
+        let other = (PORTS..).find_map(|p| TcpListener::bind(("0.0.0.0", p)).ok()).unwrap();
+        let busy = other.local_addr().unwrap().port();
+        approve(&mut site, &format!("echo \"$PORTA\" >> '{}'", log.display()));
+        let one = site.root("frete", &head(&site), &go()).unwrap();
+        let two = site.root("carrinho", &head(&site), &go()).unwrap();
+        let (first, second) = (port_of(&one.dir).unwrap(), port_of(&two.dir).unwrap());
+        assert!(first != second && first != busy && second != busy);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{first}\n{second}\n"));
+        assert_eq!(port_of(&site.repo), None);
+
+        let new = change_port(&site.repo, &one.dir).unwrap();
+        assert!(new != first && new != second && new != busy);
+        assert_eq!(port_of(&one.dir), Some(new));
+        let client = std::net::TcpStream::connect(("127.0.0.1", busy)).unwrap();
+        assert!(other.accept().is_ok(), "quem ocupava a porta continua atendendo");
+        drop(client);
+    }
+
+    #[test]
+    fn a_server_is_only_active_when_a_process_of_the_copy_is_listening() {
+        let (_dir, site) = site("");
+        let copy = site.root("frete", &head(&site), &go()).unwrap().dir;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // O teste escuta, mas está fora da cópia.
+        assert_eq!(server(&copy, port), Server::Taken);
+        let socket = std::os::fd::OwnedFd::from(listener.try_clone().unwrap());
+        let mut child =
+            Command::new("sleep").arg("30").current_dir(&copy).stdin(socket).spawn().unwrap();
+        let seen = server(&copy, port);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(seen, Server::Active);
+        drop(listener);
+        assert_eq!(server(&copy, port), Server::Free);
     }
 
     #[test]

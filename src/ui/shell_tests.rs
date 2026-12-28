@@ -15,6 +15,7 @@ use super::{
     workspace::{Paths, Workspace},
 };
 use crate::{
+    flow::work::{self, Site},
     git, harness,
     store::{Store, Task},
 };
@@ -434,4 +435,20 @@ fn a_setup_is_reviewed_before_a_flow_and_refusing_keeps_the_shell(cx: &mut TestA
     assert_eq!(w.made(), (1, 0, 0));
     assert!(!log.exists());
     assert_eq!(run_git(&project, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[gpui::test]
+fn a_terminal_in_a_flow_copy_receives_its_port(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let site = Site { repo: project.clone(), setup: String::new(), approved: None };
+    let place = site.root_from("frete", &project).unwrap();
+    let port = work::port_of(&place.dir).unwrap();
+    home.terminal(&project, &place.dir);
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-t");
+    w.wait(&format!("cwd={}", place.dir.display()));
+    w.wait(&format!("porta={port}"));
 }
