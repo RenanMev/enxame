@@ -43,6 +43,11 @@ pub fn digest(repo: &Path, origin: Option<&str>, setup: &str) -> String {
     sum.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// As etapas de um preparo: cada linha que diz alguma coisa.
+pub fn steps(setup: &str) -> impl Iterator<Item = &str> {
+    setup.lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
 /// O projeto tem um preparo que ninguém revisou, ou que mudou desde a revisão.
 #[derive(Clone, Copy, Debug)]
 pub struct Unapproved;

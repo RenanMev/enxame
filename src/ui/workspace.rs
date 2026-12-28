@@ -1201,6 +1201,10 @@ impl Workspace {
 
     /// Como `new_task_failed`; se a base mudou, mostra a nova e espera outro clique.
     pub fn creation_failed(&mut self, what: &str, e: anyhow::Error, cx: &mut Context<Self>) {
+        // O remoto pode ter mudado com a janela aberta: a revisão mostra o de agora.
+        if e.is::<crate::flow::work::Unapproved>() {
+            self.load_origin(cx);
+        }
         let moved = e.is::<git::BaseMoved>() && self.new_task_form().is_some_and(|f| f.busy);
         if moved {
             self.load_base(cx);

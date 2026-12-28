@@ -364,3 +364,74 @@ fn a_direct_shell_keeps_the_suggested_agent(cx: &mut TestAppContext) {
     assert_eq!(suggested, "codex");
     assert_eq!(w.made(), (2, 0, 0));
 }
+
+#[gpui::test]
+fn a_setup_is_reviewed_before_a_flow_and_refusing_keeps_the_shell(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let store = home.store();
+    let id = store.add_project("loja", &project).unwrap().id;
+    let log = home.root.join("rodou");
+    store.set_setup(id, &format!("echo um >> '{}'", log.display())).unwrap();
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-n");
+    w.cx.update(|window, cx| {
+        w.ws.update(cx, |ws, cx| {
+            let flow = ws.flows[0].id;
+            ws.choose_flow(flow, window, cx);
+            let Some(Modal::NewTask(form)) = &ws.modal else { panic!("o formulário não abriu") };
+            form.prompt.clone().update(cx, |p, cx| p.set_value("frete", window, cx));
+        })
+    });
+    let limit = Instant::now() + Duration::from_secs(20);
+    while w.read(|ws, _| {
+        !matches!(&ws.modal, Some(Modal::NewTask(f))
+            if !f.checking && f.origin.is_some() && f.shown_base().is_some())
+    }) {
+        assert!(Instant::now() < limit, "o formulário não conferiu o projeto");
+        w.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asks = |w: &mut Window| {
+        w.cx.run_until_parked();
+        w.read(|ws, cx| match &ws.modal {
+            Some(Modal::NewTask(form)) => ws.setup_unapproved(form, cx),
+            _ => panic!("o formulário fechou"),
+        })
+    };
+
+    assert!(asks(&mut w));
+    w.keys("ctrl-enter");
+    w.cx.run_until_parked();
+    let said = w.read(|ws, _| match &ws.modal {
+        Some(Modal::NewTask(form)) => form.error.clone().unwrap(),
+        _ => panic!("o formulário fechou"),
+    });
+    assert!(said.contains("aprove o preparo"), "{said}");
+    assert_eq!(w.made(), (0, 0, 0));
+
+    w.click("aprovar-preparo");
+    assert!(!asks(&mut w));
+    let approved = w.read(|ws, _| ws.site(id).unwrap().approved);
+    assert!(approved.is_some());
+    // Editar o campo pede outra revisão; a aprovação gravada continua a do texto antigo.
+    w.cx.update(|window, cx| {
+        w.ws.update(cx, |ws, cx| {
+            let Some(Modal::NewTask(form)) = &ws.modal else { panic!() };
+            form.setup.clone().update(cx, |s, cx| s.set_value("echo dois", window, cx));
+        })
+    });
+    assert!(asks(&mut w));
+    assert!(w.cx.debug_bounds("aprovar-preparo").is_some());
+
+    // Recusar é fechar: nada foi criado nem rodou, e o shell abre.
+    w.keys("escape");
+    assert!(w.read(|ws, _| ws.modal.is_none()), "o Escape não fechou");
+    w.keys("ctrl-shift-t a");
+    w.wait("a\n");
+    assert_eq!(w.made(), (1, 0, 0));
+    assert!(!log.exists());
+    assert_eq!(run_git(&project, &["worktree", "list"]).lines().count(), 1);
+}
