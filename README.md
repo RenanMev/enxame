@@ -103,6 +103,16 @@ Um fluxo encadeia agentes: um faz, outro revisa, outro abre o PR. Desenhe em **F
 
 Fluxos exigem um projeto git com pelo menos um commit.
 
+## O que cada agente oferece
+
+Em **Agentes** (Ctrl Shift H), cada um mostra se a configuração é de fábrica ou o que você mudou, e quatro recursos: modelo, ID de sessão, eventos e uso.
+
+- **Verificado**: o fabricante documenta o recurso; **fonte** abre a página. Não quer dizer que a sua versão foi testada, nem que o Enxame já o usa.
+- **Desconhecido**: sem confirmação. É sempre assim num agente próprio ou com o comando trocado. O Enxame não acrescenta `--model` nem outra opção por conta própria; o que você escrever nos argumentos continua valendo.
+- **Ausente**: não existe, como no shell.
+
+A versão só é lida quando você clica em **Verificar versão**, que executa o agente com `--version`, por até 5 segundos e sem as chaves de API. O login não é lido.
+
 ## Controle pelos agentes
 
 Num terminal aberto pelo Enxame, o comando `enxame` fala com o app. Diga ao agente que ele existe, por exemplo no `AGENTS.md` do projeto: "use `enxame ajuda` para trabalhar com os outros agentes".

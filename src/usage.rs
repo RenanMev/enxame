@@ -5,7 +5,6 @@
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::process::CommandExt as _,
-    path::Path,
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -56,8 +55,7 @@ pub fn tightest(limits: &[Limit]) -> Option<&Limit> {
 
 /// Só os programas oficiais: um comando trocado pela pessoa não saberia responder.
 pub fn supports(h: &Harness) -> bool {
-    let name = Path::new(&h.command).file_name().and_then(|n| n.to_str());
-    matches!(h.id.as_str(), "claude" | "codex") && name == Some(h.id.as_str())
+    matches!(h.id.as_str(), "claude" | "codex") && h.is_official()
 }
 
 pub fn read(h: &Harness, path: &str) -> Result<Vec<Limit>> {
