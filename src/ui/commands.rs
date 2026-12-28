@@ -1,6 +1,6 @@
 //! Comandos do projeto: a lista do Ctrl Shift M e as abas em que eles rodam.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Entity, EntityId, FontWeight, ScrollHandle,
@@ -8,14 +8,20 @@ use gpui::{
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
+    switch::Switch,
     IconName,
 };
 use gpui_kit_assets::IconName as Lucide;
 
 use super::{modals::Modal, theme::*, widgets::*, workspace::*};
 use crate::{
-    commands::{self, Command, Suggestion},
-    harness,
+    commands::{
+        self,
+        proof::{standing, Standing},
+        Command, Suggestion,
+    },
+    git, harness,
+    store::Task,
     term::{Launch, Status, TerminalView},
 };
 
@@ -23,6 +29,17 @@ use crate::{
 pub struct Comandos {
     /// Que comando roda em cada aba. A aba fica depois que ele termina.
     tabs: HashMap<EntityId, i64>,
+    /// Verificações que ainda rodam, pela aba.
+    proofs: HashMap<EntityId, LiveProof>,
+    /// Terminal e comando de uma verificação pedida, enquanto o código é lido: um segundo
+    /// clique não abre outra.
+    starting: HashSet<(i64, i64)>,
+}
+
+struct LiveProof {
+    run: i64,
+    /// O terminal de origem, que pode já não ser o que está à frente.
+    task: Task,
 }
 
 impl Comandos {
@@ -55,6 +72,7 @@ struct Form {
     edit: Option<i64>,
     name: Entity<InputState>,
     line: Entity<InputState>,
+    verify: bool,
     error: Option<SharedString>,
     _subs: [Subscription; 2],
 }
@@ -183,7 +201,7 @@ impl Workspace {
             // Uma sugestão vem de um arquivo do repositório: mostra o comando antes.
             Some(Row::Suggested(i)) => {
                 let Some(s) = p.suggestions.as_ref().map(|s| s[*i].clone()) else { return };
-                self.edit_command(None, &s.name, &s.line, window, cx);
+                self.edit_command(None, &s.name, &s.line, s.looks_like_test(), window, cx);
             }
             None => {}
         }
@@ -194,6 +212,7 @@ impl Workspace {
         edit: Option<i64>,
         name: &str,
         line: &str,
+        verify: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -216,6 +235,7 @@ impl Workspace {
                 edit,
                 name: name_input,
                 line: line_input,
+                verify,
                 error: None,
                 _subs: [a, b],
             });
@@ -234,7 +254,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let saved = self.store.save_command(p.project, form.edit, &name, &line);
+        let saved = self.store.save_command(p.project, form.edit, &name, &line, form.verify);
         let id = match saved.and_then(|id| Ok((id, self.store.commands(p.project)?))) {
             Ok((id, list)) => {
                 p.saved = list;
@@ -246,6 +266,9 @@ impl Workspace {
                 return;
             }
         };
+        if self.changes_open {
+            self.refresh_changes(cx);
+        }
         if run {
             self.run_command_tab(id, false, window, cx);
         } else {
@@ -297,7 +320,11 @@ impl Workspace {
 
     /// A aba da tarefa ativa em que este comando roda ou rodou.
     fn command_tab(&self, command: i64) -> Option<(usize, Entity<TerminalView>)> {
-        let set = self.terminals.get(&self.active?)?;
+        self.command_tab_of(self.active?, command)
+    }
+
+    fn command_tab_of(&self, task: i64, command: i64) -> Option<(usize, Entity<TerminalView>)> {
+        let set = self.terminals.get(&task)?;
         set.tabs
             .iter()
             .enumerate()
@@ -336,8 +363,10 @@ impl Workspace {
             Ok(None) => return self.say("Esse comando foi apagado.", false, cx),
             Err(e) => return self.say(format!("Não li o comando: {e:#}"), true, cx),
         };
-        let old = self.command_tab(id);
-        if !restart && old.as_ref().is_some_and(|(_, v)| running(v, cx)) {
+        if self.commands.starting.contains(&(task.id, id)) {
+            return;
+        }
+        if !restart && self.command_tab(id).is_some_and(|(_, v)| running(&v, cx)) {
             if !matches!(self.modal, Some(Modal::Comandos(_))) {
                 self.open_commands(window, cx);
             }
@@ -346,17 +375,65 @@ impl Workspace {
         }
         self.modal = None;
         self.page = Page::Task;
+        if !command.verify {
+            self.open_command(task, command, None, window, cx);
+            return;
+        }
+        // O código é lido antes de o comando começar, para o resultado dizer o que examinou.
+        self.commands.starting.insert((task.id, id));
+        let origin = task.clone();
+        let work = cx.background_spawn(async move {
+            git::repo_root(&origin.dir).map(|_| read_version(&origin).ok())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let seen = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.commands.starting.remove(&(task.id, id));
+                // Enquanto isso o terminal ou o comando pode ter saído da lista.
+                if this.task(task.id).is_some() && matches!(this.store.command(id), Ok(Some(_))) {
+                    this.open_command(task, command, seen, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// `seen` é o código que o comando vai examinar, `Some(None)` se não deu para ler. Sem
+    /// `seen`, roda sem deixar prova.
+    fn open_command(
+        &mut self,
+        task: Task,
+        command: Command,
+        seen: Option<Option<git::Version>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = command.id;
+        let old = self.command_tab_of(task.id, id);
+        let start = |v: Option<git::Version>| {
+            self.store.start_proof(task.id, &command, &task.dir, v.as_ref())
+        };
+        let run = match seen.map(start).transpose() {
+            Ok(run) => run,
+            Err(e) => return self.say(format!("Não registrei a verificação: {e:#}"), true, cx),
+        };
         // Interativo e de login, para achar node, cargo e o que mais o shell configura.
         let launch = Launch {
             program: harness::shell(),
             args: vec!["-ilc".into(), command.line],
-            cwd: task.dir,
+            cwd: task.dir.clone(),
             path_env: Some(harness::login_path().into()),
             env: vec![],
             unset_env: vec![],
         };
         if let Err(e) = self.open_terminal(task.id, launch, Role::Command(command.name), window, cx)
         {
+            if let Some(run) = run {
+                self.interrupt_proof(run, cx);
+            }
             self.say(format!("O comando não abriu: {e:#}"), true, cx);
             return;
         }
@@ -372,8 +449,183 @@ impl Workspace {
                 self.panels.replace_tab(view.entity_id(), new);
             }
         }
-        self.focus_terminal(window, cx);
+        let front = self.active == Some(task.id) && self.page == Page::Task;
+        if let Some(run) = run {
+            self.commands.proofs.insert(new, LiveProof { run, task });
+        }
+        self.drop_proofs();
+        if front {
+            self.focus_terminal(window, cx);
+        }
         cx.notify();
+    }
+
+    /// O processo de uma aba saiu. O resultado só vale para o código que está lá agora, e
+    /// só se for o mesmo do começo.
+    pub fn command_ended(
+        &mut self,
+        view: &Entity<TerminalView>,
+        code: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(LiveProof { run, task }) = self.commands.proofs.remove(&view.entity_id()) else {
+            return;
+        };
+        if view.read(cx).cancelled(code) {
+            self.interrupt_proof(run, cx);
+            cx.notify();
+            return;
+        }
+        let id = task.id;
+        let work = cx.background_spawn(async move { read_version(&task).ok() });
+        cx.spawn(async move |this, cx| {
+            let now = work.await;
+            this.update(cx, |this, cx| {
+                if let Err(e) = this.store.finish_proof(run, code, now.as_ref()) {
+                    this.say(format!("Não gravei o resultado: {e:#}"), true, cx);
+                }
+                if this.active == Some(id) && this.changes_open {
+                    this.refresh_changes(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn interrupt_proof(&mut self, run: i64, cx: &mut Context<Self>) {
+        if let Err(e) = self.store.interrupt_proof(run) {
+            self.say(format!("Não gravei a interrupção: {e:#}"), true, cx);
+        }
+    }
+
+    /// Interrompe as verificações cuja aba já não existe.
+    pub fn drop_proofs(&mut self) {
+        let open: HashSet<EntityId> =
+            self.terminals.values().flat_map(|s| &s.tabs).map(|t| t.view.entity_id()).collect();
+        let store = &self.store;
+        self.commands.proofs.retain(|view, live| {
+            let alive = open.contains(view);
+            if !alive {
+                if let Err(e) = store.interrupt_proof(live.run) {
+                    eprintln!("enxame: não gravei a interrupção: {e:#}");
+                }
+            }
+            alive
+        });
+    }
+
+    pub fn has_checks(&self, project: i64) -> bool {
+        self.store.commands(project).is_ok_and(|all| all.iter().any(|c| c.verify))
+    }
+
+    /// Cada verificação do projeto e quanto ela vale para o código do terminal à frente.
+    fn checks(&self) -> anyhow::Result<Vec<(Command, Standing)>> {
+        let Some(task) = self.active_task() else { return Ok(vec![]) };
+        let mut out = vec![];
+        for command in self.store.commands(task.project_id)?.into_iter().filter(|c| c.verify) {
+            let state = if self.commands.starting.contains(&(task.id, command.id)) {
+                Standing::Running
+            } else {
+                let proof = self.store.proof(task.id, command.id)?;
+                standing(proof.as_ref(), &command, &task.dir, &self.changes.version)
+            };
+            out.push((command, state));
+        }
+        Ok(out)
+    }
+
+    /// Acima do diff: o que já foi verificado neste código. Uma linha por comando, para um
+    /// resultado bom não esconder um ruim.
+    pub fn render_checks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Sem git, ou sem a pasta, não há código a que ligar um resultado.
+        if matches!(self.changes.files, Some(Err(_))) {
+            return None;
+        }
+        self.active_task()?;
+        let row = || {
+            div()
+                .flex_none()
+                .min_h(px(32.))
+                .pl(px(18.))
+                .pr(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.5))
+        };
+        let note =
+            |text: String| div().flex_1().min_w_0().truncate().text_color(faint()).child(text);
+        let rows: Vec<AnyElement> = match self.checks() {
+            Err(e) => {
+                vec![row().child(note(format!("Não li as verificações: {e:#}"))).into_any_element()]
+            }
+            Ok(all) if all.is_empty() => vec![row()
+                .child(note("Nenhum comando verifica este código.".into()))
+                .child(
+                    quiet(
+                        "escolher-verificacao",
+                        "Escolher",
+                        cx.listener(|this, _, window, cx| this.open_commands(window, cx)),
+                    )
+                    .debug_selector(|| "escolher-verificacao".into()),
+                )
+                .into_any_element()],
+            Ok(all) => all
+                .into_iter()
+                .map(|(command, state)| {
+                    let (id, running) = (command.id, state == Standing::Running);
+                    let (color, filled, said) = check_mark(state);
+                    let key = format!("verificar-{id}");
+                    row()
+                        .child(dot(DOT, color, filled))
+                        .child(div().min_w_0().truncate().child(command.name))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("estado-{id}")))
+                                .debug_selector(|| format!("estado-{id}-{}", said.0))
+                                .flex_none()
+                                .text_color(color)
+                                .tooltip(tip(said.1))
+                                .child(match state {
+                                    Standing::Failed(code) => format!("falhou, código {code}"),
+                                    _ => said.0.to_string(),
+                                }),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            quiet(
+                                SharedString::from(key.clone()),
+                                if running { "Ver a aba" } else { "Rodar" },
+                                cx.listener(move |this, _, window, cx| {
+                                    if running {
+                                        this.show_command_tab(id, window, cx)
+                                    } else {
+                                        this.run_command_tab(id, false, window, cx)
+                                    }
+                                }),
+                            )
+                            .debug_selector(|| key),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        Some(
+            div()
+                .id("verificacoes")
+                .flex_none()
+                .max_h(px(136.))
+                .overflow_y_scroll()
+                .border_b_1()
+                .border_color(line())
+                .pb(px(4.))
+                .flex()
+                .flex_col()
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// Na aba: rodando, deu certo ou falhou.
@@ -488,14 +740,14 @@ impl Workspace {
             .enumerate()
             .map(|(i, row)| {
                 let on = i == p.index;
-                let (name, line, detail, id) = match row {
+                let (name, line, detail, id, verify) = match row {
                     Row::Saved(at) => {
                         let c = &p.saved[*at];
-                        (c.name.clone(), c.line.clone(), String::new(), Some(c.id))
+                        (c.name.clone(), c.line.clone(), String::new(), Some(c.id), c.verify)
                     }
                     Row::Suggested(at) => {
                         let s = &p.suggestions.as_deref().unwrap_or_default()[*at];
-                        (s.name.clone(), s.line.clone(), s.detail.clone(), None)
+                        (s.name.clone(), s.line.clone(), s.detail.clone(), None, false)
                     }
                 };
                 let saved = id.is_some();
@@ -574,7 +826,7 @@ impl Workspace {
                                 "Editar",
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.edit_command(Some(id), &name, &line, window, cx)
+                                    this.edit_command(Some(id), &name, &line, verify, window, cx)
                                 }),
                             )))
                             .child(small(icon_button(
@@ -660,7 +912,7 @@ impl Workspace {
                     .child(secondary(
                         "novo-comando",
                         "Novo comando",
-                        cx.listener(|this, _, window, cx| this.edit_command(None, "", "", window, cx)),
+                        cx.listener(|this, _, window, cx| this.edit_command(None, "", "", false, window, cx)),
                     )),
             )
             .into_any_element()
@@ -697,6 +949,44 @@ impl Workspace {
                 "Roda no seu shell, na pasta do terminal atual, só quando você pedir. O Preparo \
                  dos fluxos é outra coisa e roda sozinho em cada cópia.",
             ))
+            .child(
+                div()
+                    .id("verifica-o-codigo")
+                    .debug_selector(|| "verifica-o-codigo".into())
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(ring)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(13.)).child("Verifica o código"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(faint())
+                                    .child(
+                                        "O resultado aparece nas Alterações e só vale para o \
+                                         código que o comando examinou.",
+                                    ),
+                            ),
+                    )
+                    // Só mostra o estado; quem recebe o clique é a linha.
+                    .child(Switch::new("verifica-estado").checked(form.verify).tab_stop(false))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(Modal::Comandos(p)) = &mut this.modal {
+                            if let Screen::Form(form) = &mut p.screen {
+                                form.verify = !form.verify;
+                                cx.notify();
+                            }
+                        }
+                    })),
+            )
             .children(
                 form.error.clone().map(|e| div().text_size(px(13.)).text_color(coral()).child(e)),
             )
@@ -722,6 +1012,23 @@ impl Workspace {
     }
 }
 
+/// Cor, preenchimento, palavra e explicação de um estado.
+fn check_mark(state: Standing) -> (gpui::Hsla, bool, (&'static str, &'static str)) {
+    match state {
+        Standing::Missing => (muted(), false, ("ausente", "Ainda não rodou neste terminal")),
+        Standing::Checking => (muted(), false, ("conferindo", "Lendo o código de agora")),
+        Standing::Running => (muted(), false, ("rodando", "O resultado ainda não saiu")),
+        Standing::Passed => (green(), true, ("passou", "Saiu com 0 neste mesmo código")),
+        Standing::Failed(_) => (coral(), true, ("falhou", "Falhou neste mesmo código")),
+        Standing::Interrupted => {
+            (muted(), true, ("interrompido", "Parou antes de dar um resultado"))
+        }
+        Standing::Stale => {
+            (muted(), true, ("desatualizado", "O código ou o comando mudou; rode de novo"))
+        }
+    }
+}
+
 fn name_of(p: &Panel, id: i64) -> String {
     p.saved.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default()
 }
@@ -742,3 +1049,6 @@ fn question(
         .child(div().pt(px(4.)).flex().justify_end().gap(px(8.)).child(back).child(go))
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests;

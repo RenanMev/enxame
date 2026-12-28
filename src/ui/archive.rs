@@ -111,6 +111,7 @@ impl Workspace {
         }
         self.pause_queue(id);
         self.terminals.remove(&id);
+        self.drop_proofs();
         if self.renaming.as_ref().is_some_and(|r| r.task == id) {
             self.renaming = None;
         }

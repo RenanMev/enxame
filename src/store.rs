@@ -107,6 +107,7 @@ impl Store {
                 line TEXT NOT NULL
              );",
         )?;
+        crate::commands::proof::prepare(&db)?;
         extras::init(&db)?;
         queue::prepare(&db)?;
         opened::prepare(&db)?;

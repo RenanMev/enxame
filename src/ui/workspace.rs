@@ -32,6 +32,7 @@ use super::{
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::{
+    commands::proof::Reading,
     flow::model::StepId,
     git::{self, DiffLine, FileChange},
     harness::{self, Harness, Start},
@@ -166,6 +167,8 @@ pub struct Changes {
     pub files: Option<Result<Vec<FileChange>, SharedString>>,
     pub selected: Option<String>,
     pub lines: std::rc::Rc<Vec<DiffLine>>,
+    /// O código de agora, para saber quais verificações ainda valem.
+    pub version: Reading,
 }
 
 #[derive(Clone)]
@@ -259,6 +262,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Result<Self> {
         let store = Store::open(&paths.data.join("enxame.db"))?;
+        store.interrupt_proofs()?;
         let (harnesses, warning) = match harness::load(&paths.config.join("harnesses.json")) {
             Ok(h) => (h, None),
             Err(e) => (harness::builtin(), Some(format!("Usando os agentes padrão: {e:#}"))),
@@ -373,6 +377,11 @@ impl Workspace {
                 if let Some(tab) = this.active_tab() {
                     tab.view.clone().update(cx, |v, cx| v.mark_seen(cx));
                 }
+            }
+            // Atrás de outra janela o painel não acompanha o código: um “passou” antigo não
+            // pode receber a pessoa de volta.
+            if window.is_window_active() && this.changes_open && this.page == Page::Task {
+                this.refresh_changes(cx);
             }
             cx.notify();
         })
@@ -680,8 +689,13 @@ impl Workspace {
         };
         let step = if let Role::Step(id, _) = role { Some(id) } else { None };
         let tab = Tab { view, agent: role == Role::Agent, step, label, _sub: sub };
-        // Um agente aberto a pedido de outro começa ao fundo.
-        let behind = role == Role::Agent && self.active != Some(task);
+        // Um agente aberto a pedido de outro começa ao fundo. Uma verificação também, se a
+        // pessoa saiu dali enquanto o código era lido.
+        let behind = match role {
+            Role::Agent => self.active != Some(task),
+            Role::Command(_) => self.active != Some(task) || self.page != Page::Task,
+            _ => false,
+        };
         // Uma aba pedida pela pessoa entra no painel em foco.
         self.panels.request |= !behind && !matches!(role, Role::Step(..));
         match role {
@@ -835,8 +849,14 @@ impl Workspace {
         if !set.tabs[index].agent {
             // Um shell encerrado com `exit` fecha a própria aba; a de um comando fica,
             // mostrando o resultado.
-            if matches!(status, Status::Exited(_)) {
+            if let Status::Exited(code) = status {
                 if self.commands.is_command(view) {
+                    let view = set.tabs[index].view.clone();
+                    // O terminal ainda está no meio da própria atualização.
+                    let weak = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        weak.update(cx, |this, cx| this.command_ended(&view, code, cx)).ok();
+                    });
                     self.refresh_totals(task, cx);
                     cx.notify();
                 } else {
@@ -954,6 +974,7 @@ impl Workspace {
         if set.tabs.is_empty() {
             self.terminals.remove(&task);
         }
+        self.drop_proofs();
         if self.active == Some(task) && self.modal.is_none() {
             self.focus_terminal(window, cx);
         }
@@ -1145,6 +1166,7 @@ impl Workspace {
         for tab in self.terminals.remove(&id).into_iter().flat_map(|set| set.tabs) {
             tab.view.update(cx, |v, _| v.close());
         }
+        self.drop_proofs();
     }
 
     /// Fecha a janela que pediu a operação, não outra aberta enquanto ela rodava.
@@ -1406,6 +1428,8 @@ impl Workspace {
         if self.changes_open {
             self.changes_opened = Some(std::time::Instant::now());
             self.page = Page::Task;
+            // Fechado, o painel não acompanhava o código.
+            self.changes.version = Reading::Pending;
             self.refresh_changes(cx);
         }
         if self.modal.is_none() {
@@ -1445,8 +1469,15 @@ impl Workspace {
         let Some(task) = self.active_task().cloned() else { return };
         let id = task.id;
         let selected = self.changes.selected.clone();
+        // Sem verificação escolhida, não há o que conferir.
+        let checks = self.has_checks(task.project_id);
         let work = cx.background_spawn(async move {
             let files = read_changes(&task)?;
+            let version = match checks.then(|| read_version(&task)) {
+                Some(Ok(version)) => Reading::At(version),
+                Some(Err(_)) => Reading::Unreadable,
+                None => Reading::Pending,
+            };
             let file = files
                 .iter()
                 .find(|f| Some(&f.path) == selected.as_ref())
@@ -1456,7 +1487,7 @@ impl Workspace {
                 Some(f) => git::file_diff(&task.dir, &base_of(&task), f)?,
                 None => vec![],
             };
-            anyhow::Ok((files, file.map(|f| f.path), lines))
+            anyhow::Ok((files, file.map(|f| f.path), lines, version))
         });
         self.changes_job = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -1466,10 +1497,11 @@ impl Workspace {
                     return;
                 }
                 match result {
-                    Ok((files, selected, lines)) => {
+                    Ok((files, selected, lines, version)) => {
                         this.totals.insert(id, sum(&files));
                         this.note_files(id, &files, false, cx);
-                        let same = this.changes.selected == selected
+                        let same = this.changes.version == version
+                            && this.changes.selected == selected
                             && *this.changes.lines == lines
                             && matches!(&this.changes.files, Some(Ok(f)) if *f == files);
                         if same {
@@ -1478,10 +1510,12 @@ impl Workspace {
                         this.changes.files = Some(Ok(files));
                         this.changes.selected = selected;
                         this.changes.lines = lines.into();
+                        this.changes.version = version;
                     }
                     Err(e) => {
                         this.changes = Changes {
                             files: Some(Err(format!("{e:#}").into())),
+                            version: Reading::Unreadable,
                             ..Default::default()
                         }
                     }
@@ -1543,6 +1577,10 @@ impl Workspace {
 /// Compara com o ponto de partida do worktree; sem worktree, com o último commit.
 pub(super) fn base_of(task: &Task) -> String {
     task.base_commit.clone().unwrap_or_else(|| "HEAD".into())
+}
+
+pub(super) fn read_version(task: &Task) -> Result<git::Version> {
+    git::version(&task.dir, &base_of(task))
 }
 
 pub(super) fn read_changes(task: &Task) -> Result<Vec<FileChange>> {

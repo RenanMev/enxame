@@ -110,6 +110,8 @@ pub struct Session {
     pub dims: Dims,
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
+    /// Alguém o encerrou com um sinal; o código sozinho pareceria uma falha comum.
+    stopped: Arc<AtomicBool>,
     /// Marcado pela thread de leitura e limpo pela interface: junta várias
     /// leituras num único redesenho.
     pub dirty: Arc<AtomicBool>,
@@ -220,10 +222,14 @@ impl Session {
         };
 
         let exited = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
         {
-            let exited = exited.clone();
+            let (exited, stopped) = (exited.clone(), stopped.clone());
             std::thread::Builder::new().name("pty-fim".into()).spawn(move || {
-                let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
+                let end = child.wait();
+                let by = end.as_ref().ok().and_then(|s| s.signal());
+                stopped.store(end.is_err() || by.is_some_and(asks_to_stop), Ordering::Release);
+                let code = end.map(|s| s.exit_code() as i32).unwrap_or(-1);
                 exited.store(true, Ordering::Release);
                 // Dá à leitura a chance de entregar as últimas linhas.
                 for _ in 0..20 {
@@ -244,10 +250,16 @@ impl Session {
             dims,
             pid,
             exited,
+            stopped,
             dirty,
             rang,
         };
         Ok((session, ui_rx))
+    }
+
+    /// O programa não terminou sozinho: um sinal o encerrou.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// `false`: o programa fechou e ninguém vai ler.
@@ -373,6 +385,15 @@ impl Drop for Session {
     }
 }
 
+/// Os sinais de quem manda parar, pelo nome que o sistema dá; os outros são defeitos do
+/// próprio programa.
+fn asks_to_stop(name: &str) -> bool {
+    [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGKILL].iter().any(|s| {
+        let known = unsafe { libc::strsignal(*s) };
+        !known.is_null() && unsafe { std::ffi::CStr::from_ptr(known) }.to_string_lossy() == name
+    })
+}
+
 fn readable(fd: Option<i32>, timeout_ms: i32) -> bool {
     let Some(fd) = fd else { return true };
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -423,6 +444,20 @@ mod tests {
         let (s, rx) = sh("printf 'ol\\303\\241 \\033[31mverm\\033[0m'; exit 3");
         assert_eq!(wait_exit(&rx), 3);
         assert_eq!(s.screen_text().lines().next(), Some("olá verm"));
+    }
+
+    #[test]
+    fn a_signal_is_told_apart_from_a_failure() {
+        let run = |script: &str| {
+            let (s, rx) = sh(script);
+            (wait_exit(&rx), s.stopped())
+        };
+        for signal in ["HUP", "INT", "QUIT", "TERM", "KILL"] {
+            assert_eq!(run(&format!("ulimit -c 0; kill -{signal} $$")), (1, true), "{signal}");
+        }
+        assert_eq!(run("ulimit -c 0; kill -SEGV $$"), (1, false));
+        assert_eq!(run("exit 1"), (1, false));
+        assert_eq!(run("exit 0"), (0, false));
     }
 
     #[test]
