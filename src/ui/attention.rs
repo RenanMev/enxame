@@ -158,6 +158,19 @@ impl Workspace {
         Ok((queue.items.len(), queue.paused))
     }
 
+    /// Tira da fila um pedido com este texto, se ele ainda não começou a sair.
+    pub fn drop_queued(&mut self, task: i64, text: &str, cx: &mut Context<Self>) {
+        if self.attention.landing.contains_key(&task) {
+            return;
+        }
+        let Some(queue) = self.attention.queues.get_mut(&task) else { return };
+        let Some(at) = queue.items.iter().position(|p| p.text == text) else { return };
+        if self.store.dequeue(queue.items[at].id).is_ok() {
+            queue.items.remove(at);
+            cx.notify();
+        }
+    }
+
     pub fn takes_queue(&self, task: i64) -> bool {
         self.task(task)
             .is_some_and(|t| t.harness != harness::TERMINAL && t.harness != harness::FLOW)
@@ -309,6 +322,17 @@ impl Workspace {
         .detach();
     }
 
+    /// Num fluxo com várias etapas abertas, vai direto à que perguntou.
+    fn open_question(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_task(task, window, cx);
+        let tab = self.terminals.get(&task).and_then(|t| {
+            t.tabs.iter().rposition(|t| t.step.is_some() && t.view.read(cx).asking())
+        });
+        if let Some(tab) = tab {
+            self.select_tab(tab, window, cx);
+        }
+    }
+
     /// A linha de “Ativos” e, se o agente perguntou, o bloco embaixo. Devolve a altura a mais.
     pub fn render_active_item(
         &self,
@@ -343,7 +367,7 @@ impl Workspace {
             .text_color(muted())
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.select_task(id, window, cx)
+                this.open_question(id, window, cx)
             }));
         let header = div()
             .h(px(LINE_H))

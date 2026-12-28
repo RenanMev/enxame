@@ -1,13 +1,15 @@
 ---
 name: enxame
-description: Trabalhar dentro do Enxame, com o quadro de tarefas do projeto e os outros agentes. Use quando a variável ENXAME_CONTROLE existir e a pessoa falar do quadro, pedir para fazer as tarefas sozinho (pilotar), quebrar um objetivo em tarefas ou usar outro agente ou terminal.
+description: Trabalhar dentro do Enxame, com o quadro de tarefas do projeto e os outros agentes. Use quando a pessoa falar do quadro, pedir para fazer as tarefas sozinho (pilotar), quebrar um objetivo em tarefas ou usar outro agente ou terminal.
 ---
 
 # Enxame
 
 O Enxame abre agentes em terminais lado a lado, muitos deles num worktree próprio. O comando `enxame` liga o seu terminal aos outros e ao quadro do projeto.
 
-Comece por `enxame ajuda`: a lista de comandos de lá é a que vale. Se o comando não existir ou `ENXAME_CONTROLE` estiver vazia, você está fora do Enxame: diga isso e siga o trabalho normalmente.
+Comece por `enxame ajuda`: a lista de comandos de lá é a que vale. Se o comando não existir, ou responder que só funciona num terminal do Enxame, diga isso e siga o trabalho normalmente.
+
+Rode um comando `enxame` por vez, sem variáveis, laços nem outros comandos junto. Assim a permissão que a pessoa deu para `enxame` vale, e ela não é interrompida à toa.
 
 ## Qual caminho
 

@@ -10,7 +10,7 @@ use gpui::{div, prelude::*, px, AnyElement, App, Context, SystemNotification, Wi
 
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
-    control::{mailbox, rules, Changed, Neighbor, Reply, Request, FOLDER_ENV, PASS_ENV},
+    control::{mailbox, rules, Changed, Neighbor, Reply, Request, State, FOLDER_ENV, PASS_ENV},
     flow::{
         engine::{Place, Progress, Run},
         model::Kind,
@@ -248,7 +248,11 @@ impl Workspace {
             }
             Request::State { terminal } => {
                 self.other(&caller, terminal)?;
-                Reply::State(self.control_state(terminal, cx))
+                let state = self.control_state(terminal, cx);
+                if state == State::Ready {
+                    self.forget_finish(caller.id, terminal, cx);
+                }
+                Reply::State(state)
             }
             Request::Send { terminal, text } => {
                 self.other(&caller, terminal)?;
@@ -558,6 +562,37 @@ impl Workspace {
             self.control.pilots.push(ask.from.seat.pass.clone());
         }
         self.open_helper(ask, window, cx);
+    }
+
+    fn finish_text(&self, helper: i64) -> Option<String> {
+        let title = &self.task(helper)?.title;
+        let text =
+            "O fluxo que você mandou executar terminou. Leia a tarefa no quadro e continue de \
+                    onde parou.";
+        Some(rules::sign(title, helper, text))
+    }
+
+    /// Quem parou para esperar a pessoa não fica olhando: o fim do fluxo o chama de volta.
+    pub fn wake_pilot(&mut self, helper: i64, cx: &mut Context<Self>) {
+        let Some(pilot) = self.openers.get(&helper).copied().filter(|p| self.takes_queue(*p))
+        else {
+            return;
+        };
+        let Some(text) = self.finish_text(helper) else { return };
+        if let Err(e) = self.enqueue(pilot, text, cx) {
+            self.say(format!("Não avisei quem abriu este fluxo: {e:#}"), true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ele acabou de ver que o fluxo terminou: o aviso só gastaria uma vez à toa.
+    fn forget_finish(&mut self, pilot: i64, helper: i64, cx: &mut Context<Self>) {
+        if self.openers.get(&helper) != Some(&pilot) {
+            return;
+        }
+        if let Some(text) = self.finish_text(helper) {
+            self.drop_queued(pilot, &text, cx);
+        }
     }
 
     pub fn is_pilot(&self, task: i64) -> bool {

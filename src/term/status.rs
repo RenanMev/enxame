@@ -23,11 +23,19 @@ pub struct Tracker {
     burst_start: Option<Instant>,
     last_output: Option<Instant>,
     last_input: Option<Instant>,
+    /// Desde quando a tela mostra uma pergunta sem ficar em silêncio.
+    asking_since: Option<Instant>,
 }
 
 impl Default for Tracker {
     fn default() -> Self {
-        Self { status: Status::Idle, burst_start: None, last_output: None, last_input: None }
+        Self {
+            status: Status::Idle,
+            burst_start: None,
+            last_output: None,
+            last_input: None,
+            asking_since: None,
+        }
     }
 }
 
@@ -36,6 +44,7 @@ impl Tracker {
     /// em seguida é eco, não trabalho.
     pub fn input(&mut self, now: Instant) {
         self.last_input = Some(now);
+        self.asking_since = None;
         if matches!(self.status, Status::NeedsReply | Status::Done) {
             self.status = Status::Idle;
         }
@@ -63,7 +72,8 @@ impl Tracker {
             return;
         }
         let start = *self.burst_start.get_or_insert(now);
-        if now - start >= WARMUP {
+        // Com uma pergunta aberta, quem diz se ela sumiu é a tela, em `tick`.
+        if now - start >= WARMUP && self.status != Status::NeedsReply {
             self.status = Status::Working;
         }
     }
@@ -85,9 +95,22 @@ impl Tracker {
 
     pub fn tick(&mut self, now: Instant, screen: impl FnOnce() -> String) {
         let Some(last) = self.last_output else { return };
-        if now - last < QUIET || matches!(self.status, Status::Exited(_)) {
+        if matches!(self.status, Status::Exited(_)) {
             return;
         }
+        if now - last < QUIET {
+            // O Claude pisca um sinal acima da pergunta: o silêncio nunca chega.
+            if super::question::read(&screen()).is_none() {
+                self.asking_since = None;
+                if self.status == Status::NeedsReply {
+                    self.status = Status::Working;
+                }
+            } else if now - *self.asking_since.get_or_insert(now) >= QUIET {
+                self.status = Status::NeedsReply;
+            }
+            return;
+        }
+        self.asking_since = None;
         self.last_output = None;
         self.burst_start = None;
         if asks_for_reply(&screen()) {
@@ -191,6 +214,29 @@ mod tests {
         assert_eq!(t.status, Status::NeedsReply);
         t.input(s + Duration::from_millis(3000));
         assert_eq!(t.status, Status::Idle);
+    }
+
+    #[test]
+    fn a_question_counts_even_if_the_screen_keeps_blinking() {
+        // Como o Claude Code 2.1.358 mostra, com um sinal piscando mais acima.
+        let menu = " Bash command\n Run shell command\n │ npm test\n \
+                    A variable in this command can't be checked before it runs\n \
+                    Do you want to proceed?\n ❯ 1. Yes\n   \
+                    2. Yes, and switch to auto mode · auto mode handles these prompts for you\n   \
+                    3. No\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel";
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        let mut blink = |from: u64, to: u64, screen: &str| {
+            for ms in (from..to).step_by(400) {
+                let now = s + Duration::from_millis(ms);
+                t.output(now);
+                t.tick(now + Duration::from_millis(100), || screen.into());
+            }
+            t.status
+        };
+        assert_eq!(blink(0, 1600, menu), Status::Working, "pode estar só passando");
+        assert_eq!(blink(1600, 4000, menu), Status::NeedsReply);
+        assert_eq!(blink(4000, 8000, menu), Status::NeedsReply, "não pisca o aviso");
+        assert_eq!(blink(8000, 8400, "● Rodando…"), Status::Working);
     }
 
     #[test]

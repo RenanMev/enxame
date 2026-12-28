@@ -404,7 +404,9 @@ impl Workspace {
                     if let Some(live) = self.runs.get_mut(&task) {
                         live.seen = watching;
                     }
-                    if !helped {
+                    if helped {
+                        self.wake_pilot(task, cx);
+                    } else {
                         self.notify_run(task, "O fluxo terminou.".into(), window, cx);
                     }
                 }
