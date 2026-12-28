@@ -102,7 +102,7 @@ Um fluxo encadeia agentes: um faz, outro revisa, outro abre o PR. Desenhe em **F
   - Se o agente tem o próprio loop, ligue **Já repete sozinho** em Agentes: o Enxame não começa um Ralph com ele.
 - **Cancelar fluxo**, no painel da execução, impede qualquer etapa nova. Os terminais, os arquivos e os commits continuam onde estão.
 - O fluxo em andamento usa uma cópia do desenho: editar depois não muda o que já começou.
-- Se o Enxame fechar no meio, o fluxo volta pausado. Ao retomar, a etapa interrompida recomeça numa conversa nova, na mesma pasta.
+- Se o Enxame fechar no meio, o fluxo volta pausado. As tentativas gastas e o prazo continuam contando, e nada recomeça sozinho. Ao retomar, o Enxame confere a pasta, a branch, os commits e os processos. Se algo mudou, ou se não dá para saber como um comando terminou, ele mostra o motivo e espera você conferir de novo, continuar assim mesmo ou cancelar. Sem a pasta, ou com o processo ainda aberto, não dá para continuar. A saída dos testes não é gravada.
 
 Fluxos exigem um projeto git com pelo menos um commit.
 
