@@ -25,7 +25,10 @@ use super::{
     widgets::*,
     workspace::*,
 };
-use crate::{flow::model::Kind, git, harness};
+use crate::{
+    flow::{model::Kind, work},
+    git, harness,
+};
 
 pub enum Modal {
     NewTask(NewTaskForm),
@@ -67,8 +70,12 @@ pub struct NewTaskForm {
     pub harness: String,
     /// Em vez de um agente só, um fluxo inteiro.
     pub flow: Option<i64>,
-    /// Comando que prepara cada cópia do projeto; só os fluxos usam.
-    pub setup: Entity<InputState>,
+    /// Comandos que preparam cada cópia do projeto, um por linha; só os fluxos usam.
+    pub setup: Entity<TextareaState>,
+    /// O remoto do projeto, para a revisão do preparo. `None` enquanto não foi lido.
+    pub origin: Option<Option<String>>,
+    /// O resumo da receita que a pessoa já aprovou neste projeto.
+    pub approved: Option<String>,
     /// Pedidos só quando o git ainda não sabe quem assina os commits.
     pub author_name: Entity<InputState>,
     pub author_email: Entity<InputState>,
@@ -89,7 +96,7 @@ pub struct NewTaskForm {
     pub cancel: git::Cancel,
     pub error: Option<SharedString>,
     pub extra: Extra,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl NewTaskForm {
@@ -192,15 +199,25 @@ impl Workspace {
                 _ => {}
             },
         );
+        let setup = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("cp \"$PROJETO/.env\" .\nnpm install")
+        });
+        // A revisão acompanha o que está escrito.
+        let setup_sub = cx.subscribe_in(&setup, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let mut plain = |hint: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
-        let setup = plain("cp \"$PROJETO/.env\" . && npm install", cx);
         let author_name = plain("Seu nome", cx);
         let author_email = plain("Seu e-mail", cx);
         let form = NewTaskForm {
             flow: None,
             setup,
+            origin: None,
+            approved: None,
             author_name,
             author_email,
             needs_author: false,
@@ -219,7 +236,7 @@ impl Workspace {
             cancel: Default::default(),
             error: None,
             extra: Extra::default(),
-            _subs: [sub, model_sub],
+            _subs: [sub, model_sub, setup_sub],
         };
         self.load_prompts(cx);
         self.open_modal(Modal::NewTask(form), window, cx);
@@ -277,6 +294,8 @@ impl Workspace {
     pub(super) fn choose_project(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project(id).cloned() else { return };
         let path = project.path;
+        // Sem conseguir ler a aprovação, pede outra.
+        let approved = self.store.setup_approval(id).ok().flatten();
         if let Some(Modal::NewTask(form)) = &mut self.modal {
             form.project = id;
             form.checking = true;
@@ -284,7 +303,9 @@ impl Workspace {
             // O que ainda vier é do projeto anterior.
             form.base_ask = 0;
             form.setup.update(cx, |s, cx| s.set_value(project.setup, window, cx));
+            form.approved = approved;
         }
+        self.load_origin(cx);
         let work = cx.background_spawn(async move {
             (git::head_commit(&path).is_ok(), git::has_identity(&path))
         });
@@ -320,6 +341,127 @@ impl Workspace {
             },
             _ => None,
         }
+    }
+
+    /// Lê o remoto do projeto escolhido, que faz parte do que a pessoa aprova.
+    pub(super) fn load_origin(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.new_task_form() else { return };
+        form.origin = None;
+        let project = form.project;
+        let Some(path) = self.project(project).map(|p| p.path.clone()) else { return };
+        let work = cx.background_spawn(async move { git::origin(&path) });
+        cx.spawn(async move |this, cx| {
+            let origin = work.await;
+            this.update(cx, |this, cx| {
+                if let Some(form) = this.new_task_form().filter(|f| f.project == project) {
+                    form.origin = Some(origin);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// O resumo do preparo que está no campo; `None` com o campo vazio ou antes de ler o
+    /// remoto.
+    fn setup_digest(&self, form: &NewTaskForm, cx: &gpui::App) -> Option<String> {
+        let setup = form.setup.read(cx).value();
+        let project = self.project(form.project)?;
+        let origin = form.origin.as_ref()?;
+        (!setup.trim().is_empty())
+            .then(|| work::digest(&project.path, origin.as_deref(), setup.trim()))
+    }
+
+    /// Se o que está no campo ainda precisa da aprovação da pessoa.
+    pub(super) fn setup_unapproved(&self, form: &NewTaskForm, cx: &gpui::App) -> bool {
+        !form.setup.read(cx).value().trim().is_empty()
+            && (form.origin.is_none() || self.setup_digest(form, cx) != form.approved)
+    }
+
+    /// Grava a receita que está na tela e a aprovação dela.
+    fn approve_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::NewTask(form)) = &self.modal else { return };
+        let Some(digest) = self.setup_digest(form, cx) else { return };
+        let (project, setup) = (form.project, form.setup.read(cx).value().trim().to_string());
+        let saved = self
+            .store
+            .set_setup(project, &setup)
+            .and_then(|_| self.store.approve_setup(project, &digest));
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project) {
+            p.setup = setup;
+        }
+        if let Some(Modal::NewTask(form)) = &mut self.modal {
+            // O botão vai sumir, e o teclado não pode sumir com ele.
+            form.prompt.update(cx, |p, cx| p.focus(window, cx));
+            match saved {
+                Ok(()) => (form.approved, form.error) = (Some(digest), None),
+                Err(e) => form.error = Some(format!("Não consegui salvar: {e:#}").into()),
+            }
+        }
+        cx.notify();
+    }
+
+    /// O que vai rodar, de onde veio e onde, antes de a pessoa aprovar.
+    fn render_setup_review(&self, form: &NewTaskForm, cx: &mut Context<Self>) -> gpui::Div {
+        let setup = form.setup.read(cx).value();
+        if setup.trim().is_empty() {
+            return div();
+        }
+        let Some(project) = self.project(form.project) else { return div() };
+        let Some(origin) = &form.origin else { return div().child(hint("Lendo o remoto…")) };
+        if !self.setup_unapproved(form, cx) {
+            return div().child(hint("Preparo aprovado para este texto e esta origem."));
+        }
+        let folder = project.path.display();
+        let origin = origin.clone().unwrap_or_else(|| "sem remoto origin".into());
+        let steps: Vec<_> = work::steps(&setup)
+            .enumerate()
+            .map(|(i, line)| {
+                div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .child(format!("{}. {line}", i + 1))
+            })
+            .collect();
+        let text = |t: String| div().text_size(px(12.)).line_height(px(18.)).child(t);
+        div()
+            .p(px(10.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(coral().opacity(0.5))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(text("Revise antes de aprovar: isto roda com o seu usuário.".into()))
+            .child(text(format!(
+                "Origem: campo Preparo do projeto {} · pasta {folder} · remoto {origin}",
+                project.name
+            )))
+            .child(text(format!("Onde roda: em cada cópia nova, dentro de {folder}/.enxame/")))
+            .child(
+                div()
+                    .id("comandos-do-preparo")
+                    .max_h(px(110.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(steps),
+            )
+            .child(hint(
+                "A aprovação cobre este texto, não o que os scripts chamados por ele fazem.",
+            ))
+            .child(
+                div().flex().child(
+                    secondary(
+                        "aprovar-preparo",
+                        "Aprovar preparo",
+                        cx.listener(|this, _, window, cx| this.approve_setup(window, cx)),
+                    )
+                    .debug_selector(|| "aprovar-preparo".into()),
+                ),
+            )
     }
 
     /// Lê de novo o commit e o que ficaria fora da cópia. Não mexe no que a pessoa escolheu.
@@ -532,7 +674,9 @@ impl Workspace {
         };
         let read = |i: &Entity<InputState>| i.read(cx).value().trim().to_string();
         let request = form.prompt.read(cx).value().trim().to_string();
-        let (name, setup, project) = (read(&form.name), read(&form.setup), form.project);
+        let (name, project) = (read(&form.name), form.project);
+        let setup = form.setup.read(cx).value().trim().to_string();
+        let unapproved = self.setup_unapproved(form, cx);
         let author = (read(&form.author_name), read(&form.author_email));
         let reached = flow.analyze().lanes;
         // Quem o fluxo vai chamar e não está instalado.
@@ -547,6 +691,8 @@ impl Workspace {
             Some(why)
         } else if !form.can_isolate {
             Some("Um fluxo precisa de um projeto com git e pelo menos um commit.".into())
+        } else if unapproved {
+            Some("Revise e aprove o preparo antes de começar, ou apague o campo.".into())
         } else if let Some(name) = missing {
             Some(format!("{name} não está instalado, e este fluxo usa ele."))
         } else if let Some(why) = flow.rival_loop(|id| self.harness(id)) {
@@ -844,10 +990,17 @@ impl Workspace {
                 d.child(line_of(
                     "Preparo",
                     "opcional",
-                    div().flex().flex_col().gap(px(6.)).child(Input::new(&form.setup)).child(hint(
-                        "Comando que roda em cada worktree que o fluxo cria. $PROJETO é a pasta \
-                         original.",
-                    )),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(Textarea::new(&form.setup).h(px(58.)))
+                        .child(hint(
+                            "Um comando por linha, em cada worktree que o fluxo cria. Cada linha \
+                             roda no seu shell: cd e variáveis não passam para a seguinte. \
+                             $PROJETO é a pasta original.",
+                        ))
+                        .child(self.render_setup_review(form, cx)),
                 ))
                 .when(form.needs_author, |d| {
                     d.child(line_of(

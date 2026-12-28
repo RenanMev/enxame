@@ -39,7 +39,8 @@ fn lab() -> Lab {
     std::fs::write(home.folder("config").join("harnesses.json"), saved.to_string()).unwrap();
 
     let head = git::head_commit(&project).unwrap();
-    let site = Site { repo: project.clone(), setup: String::new() };
+    let site =
+        Site { repo: project.clone(), setup: String::new(), approved: None, projects: vec![] };
     let place = site.root("frete", &head, &git::Cancel::default()).unwrap();
     let dir = place.dir.clone();
     let mut flow = ralph();

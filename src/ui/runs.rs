@@ -30,7 +30,7 @@ use crate::{
         model::{Kind, StepId},
         notice,
         recovery::{self, Check, Pending},
-        work::{self, Site},
+        work::{self, Server, Site},
     },
     git,
     harness::{self, Start},
@@ -48,8 +48,38 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// Quanto do resumo de cada etapa vai para a anotação no quadro.
 const MAX_SAID: usize = 700;
 const TICK: Duration = Duration::from_millis(500);
+const PORT_TICK: Duration = Duration::from_secs(1);
 /// De quanto em quanto tempo o prazo gasto é gravado quando nada mais acontece.
 const SAVE_CLOCK: Duration = Duration::from_secs(30);
+
+/// Confere a porta só da tarefa de fluxo à frente, e fora da thread da interface.
+pub fn watch_port(window: &mut Window, cx: &mut Context<Workspace>) -> gpui::Task<()> {
+    cx.spawn_in(window, async move |this, cx| loop {
+        let Ok(front) = this.update_in(cx, |this, window, _| {
+            let task = this.active_task().filter(|t| this.runs.contains_key(&t.id))?;
+            let shown = this.page == Page::Task && window.is_window_active();
+            shown.then(|| (task.id, task.dir.clone()))
+        }) else {
+            break;
+        };
+        if let Some((task, dir)) = front {
+            let work = cx.background_spawn(async move {
+                work::port_of(&dir).map(|port| (task, port, work::server(&dir, port)))
+            });
+            let found = work.await;
+            let alive = this.update(cx, |this, cx| {
+                if this.port != found {
+                    this.port = found;
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        }
+        cx.background_executor().timer(PORT_TICK).await;
+    })
+}
 
 /// Um pedido esperando a hora de ser colado no terminal.
 struct Letter {
@@ -169,7 +199,58 @@ impl Workspace {
 
     pub fn site(&self, project: i64) -> Option<Site> {
         let p = self.project(project)?;
-        Some(Site { repo: p.path.clone(), setup: p.setup.clone() })
+        // Sem conseguir ler a aprovação, o preparo não roda.
+        let approved = self.store.setup_approval(project).ok().flatten();
+        let projects = self.projects.iter().map(|p| p.path.clone()).collect();
+        Some(Site { repo: p.path.clone(), setup: p.setup.clone(), approved, projects })
+    }
+
+    /// “Ativo” só quando um processo da cópia foi visto escutando na porta.
+    pub fn port_chip(&self, task: i64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, port, state) = self.port.filter(|(t, ..)| *t == task)?;
+        let (key, label, color, note) = match state {
+            Server::Free => (
+                "porta-livre",
+                format!("porta {port}"),
+                muted(),
+                "Porta sugerida a esta cópia, em PORTA. Ninguém escuta nela.",
+            ),
+            Server::Active => (
+                "porta-ativa",
+                format!("servidor ativo em {port}"),
+                green(),
+                "Um processo desta cópia está escutando na porta.",
+            ),
+            Server::Taken => (
+                "porta-ocupada",
+                format!("porta {port} ocupada · trocar"),
+                coral(),
+                "Outro programa usa a porta, e nada é encerrado. Clique para receber outra.",
+            ),
+        };
+        let chip = path_chip("porta", IconName::Globe, label, color, note)
+            .debug_selector(|| key.into())
+            .when(state == Server::Taken, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_port(task, cx)))
+            });
+        Some(still().child(chip).into_any_element())
+    }
+
+    fn change_port(&mut self, task: i64, cx: &mut Context<Self>) {
+        let Some(owner) = self.any_task(task) else { return };
+        let (Some(site), dir) = (self.site(owner.project_id), owner.dir.clone()) else { return };
+        match site.change_port(&dir) {
+            Ok(port) => {
+                self.port = None;
+                let said = format!(
+                    "Porta trocada para {port}. Abas já abertas continuam com a antiga em PORTA."
+                );
+                self.say(said, false, cx)
+            }
+            Err(e) => self.say(format!("Não consegui trocar a porta: {e:#}"), true, cx),
+        }
+        cx.notify();
     }
 
     fn site_of(&self, task: i64) -> Option<Site> {

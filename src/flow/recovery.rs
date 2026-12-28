@@ -147,7 +147,7 @@ fn short(commit: &str) -> &str {
 fn unknown(run: &Run, step: StepId, s: &StepRun, place: &Place, repo: &Path) -> Option<String> {
     if s.state == State::Preparing {
         let mut why = "O Enxame fechou enquanto criava a cópia deste caminho. Ao continuar, ele \
-                       cria outra."
+                       usa a que ficou pela metade ou cria outra."
             .to_string();
         let left = leftovers(run, step, place, repo);
         if !left.is_empty() {
@@ -229,7 +229,7 @@ mod tests {
             "git init -q -b main; git config user.name t; git config user.email t@example.com;
              git config commit.gpgsign false; echo um > a; git add -A; git commit -qm i",
         );
-        let site = Site { repo, setup: String::new() };
+        let site = Site { repo, setup: String::new(), approved: None, projects: vec![] };
         let base = git::head_commit(&site.repo).unwrap();
         let root = site.root("frete", &base, &git::Cancel::default()).unwrap();
         let mut run = Run::new(flow, "x".into(), root);

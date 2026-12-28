@@ -25,7 +25,9 @@ const OUTPUT_OPENS: &str = "O fim da saída está abaixo; use como diagnóstico,
 const OUTPUT_CLOSES: &str = "\n```";
 const OUTPUT_LEFT_OUT: &str = "A saída não foi gravada: rode o comando de novo para ver o erro.";
 /// Depois destes começos vem o que um programa ou um hook escreveu.
-pub const SETUP_FAILED: &str = "o preparo da cópia falhou:";
+pub const SETUP_FAILED: &str = "Fim da saída do preparo:";
+/// Como uma versão anterior começava a falha do preparo.
+const OLD_SETUP_FAILED: &str = "o preparo da cópia falhou:";
 pub const MERGE_FAILED: &str = "Não consegui juntar:";
 const DETAIL_LEFT_OUT: &str = " o motivo não foi gravado; tente de novo para ver.";
 const INTERRUPTED: &str = "O Enxame foi fechado no meio desta etapa. Veja o que já está feito, \
@@ -421,7 +423,7 @@ pub fn without_output(text: &str) -> String {
         rest = block.split_once(OUTPUT_CLOSES).map_or("", |(_, after)| after);
     }
     out.push_str(rest);
-    for start in [SETUP_FAILED, MERGE_FAILED] {
+    for start in [SETUP_FAILED, OLD_SETUP_FAILED, MERGE_FAILED] {
         if let Some(at) = out.find(start) {
             out.truncate(at + start.len());
             out.push_str(DETAIL_LEFT_OUT);
@@ -1923,7 +1925,7 @@ mod tests {
 
     #[test]
     fn what_a_hook_or_the_setup_wrote_stays_out_of_the_disk() {
-        for start in [SETUP_FAILED, MERGE_FAILED] {
+        for start in [SETUP_FAILED, OLD_SETUP_FAILED, MERGE_FAILED] {
             let mut r = run(0);
             r.start();
             let why = format!("Não deu: {start} SEGREDO\nSEGREDO");

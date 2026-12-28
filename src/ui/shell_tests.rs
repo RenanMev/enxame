@@ -20,7 +20,8 @@ use super::{
 use crate::{
     flow::{
         engine::{Place, Run},
-        model::{Exit, Flow, Kind, Step},
+        model::{examples, Exit, Flow, Kind, Step},
+        work::{self, Site},
     },
     git,
     harness::{self, Start},
@@ -689,4 +690,133 @@ fn a_flow_notifies_without_what_the_program_wrote(cx: &mut TestAppContext) {
     w.until("o fluxo chamar", |ws, _| ws.runs[&3].run.needs().next().is_some());
     let last = w.told().pop().unwrap();
     assert_eq!(last.body, "Uma etapa do fluxo parou e precisa de você.");
+}
+
+#[gpui::test]
+fn a_setup_is_reviewed_before_a_flow_and_refusing_keeps_the_shell(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let store = home.store();
+    let id = store.add_project("loja", &project).unwrap().id;
+    let log = home.root.join("rodou");
+    store.set_setup(id, &format!("echo um >> '{}'", log.display())).unwrap();
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-n");
+    w.cx.update(|window, cx| {
+        w.ws.update(cx, |ws, cx| {
+            let flow = ws.flows[0].id;
+            ws.choose_flow(flow, window, cx);
+            let Some(Modal::NewTask(form)) = &ws.modal else { panic!("o formulário não abriu") };
+            form.prompt.clone().update(cx, |p, cx| p.set_value("frete", window, cx));
+        })
+    });
+    let limit = Instant::now() + Duration::from_secs(20);
+    while w.read(|ws, _| {
+        !matches!(&ws.modal, Some(Modal::NewTask(f))
+            if !f.checking && f.origin.is_some() && f.shown_base().is_some())
+    }) {
+        assert!(Instant::now() < limit, "o formulário não conferiu o projeto");
+        w.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asks = |w: &mut Window| {
+        w.cx.run_until_parked();
+        w.read(|ws, cx| match &ws.modal {
+            Some(Modal::NewTask(form)) => ws.setup_unapproved(form, cx),
+            _ => panic!("o formulário fechou"),
+        })
+    };
+
+    assert!(asks(&mut w));
+    w.keys("ctrl-enter");
+    w.cx.run_until_parked();
+    let said = w.read(|ws, _| match &ws.modal {
+        Some(Modal::NewTask(form)) => form.error.clone().unwrap(),
+        _ => panic!("o formulário fechou"),
+    });
+    assert!(said.contains("aprove o preparo"), "{said}");
+    assert_eq!(w.made(), (0, 0, 0));
+
+    w.click("aprovar-preparo");
+    assert!(!asks(&mut w));
+    let approved = w.read(|ws, _| ws.site(id).unwrap().approved);
+    assert!(approved.is_some());
+    // Editar o campo pede outra revisão; a aprovação gravada continua a do texto antigo.
+    w.cx.update(|window, cx| {
+        w.ws.update(cx, |ws, cx| {
+            let Some(Modal::NewTask(form)) = &ws.modal else { panic!() };
+            form.setup.clone().update(cx, |s, cx| s.set_value("echo dois", window, cx));
+        })
+    });
+    assert!(asks(&mut w));
+    assert!(w.cx.debug_bounds("aprovar-preparo").is_some());
+
+    // Recusar é fechar: nada foi criado nem rodou, e o shell abre.
+    w.keys("escape");
+    assert!(w.read(|ws, _| ws.modal.is_none()), "o Escape não fechou");
+    w.keys("ctrl-shift-t a");
+    w.wait("a\n");
+    assert_eq!(w.made(), (1, 0, 0));
+    assert!(!log.exists());
+    assert_eq!(run_git(&project, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[gpui::test]
+fn a_terminal_in_a_flow_copy_receives_its_port(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let projects = vec![];
+    let site = Site { repo: project.clone(), setup: String::new(), approved: None, projects };
+    let place = site.root_from("frete", &project).unwrap();
+    let port = work::port_of(&place.dir).unwrap();
+    home.terminal(&project, &place.dir);
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-t");
+    w.wait(&format!("cwd={}", place.dir.display()));
+    w.wait(&format!("porta={port}"));
+}
+
+#[gpui::test]
+fn the_header_tells_the_port_of_a_flow_task_and_offers_another(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let projects = vec![];
+    let site = Site { repo: project.clone(), setup: String::new(), approved: None, projects };
+    let place = site.root_from("frete", &project).unwrap();
+    home.task(&project, &place.dir, harness::FLOW);
+    let store = home.store();
+    let task = store.tasks().unwrap()[0].id;
+    let mut run = Run::new(examples().remove(0), "frete".into(), place.clone());
+    run.start();
+    store.save_run(task, &run).unwrap();
+    let first = work::port_of(&place.dir).unwrap();
+
+    let mut w = home.open(cx);
+    w.cx.update(|window, _| window.activate_window());
+    let shows = |w: &mut Window, chip: &'static str| {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while w.cx.debug_bounds(chip).is_none() {
+            assert!(Instant::now() < limit, "falta {chip}");
+            w.cx.executor().advance_clock(Duration::from_secs(2));
+            w.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    shows(&mut w, "porta-livre");
+    // Um teste em paralelo pode estar de passagem pela mesma porta.
+    let other = loop {
+        if let Ok(found) = std::net::TcpListener::bind(("127.0.0.1", first)) {
+            break found;
+        }
+    };
+    shows(&mut w, "porta-ocupada");
+    w.click("porta-ocupada");
+    assert_ne!(work::port_of(&place.dir).unwrap(), first);
+    shows(&mut w, "porta-livre");
+    drop(other);
 }

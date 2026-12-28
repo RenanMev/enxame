@@ -258,6 +258,9 @@ pub struct Workspace {
     prefs_job: Option<Job<()>>,
     pub(super) changes_job: Option<Job<()>>,
     _poll: Job<()>,
+    /// A porta da tarefa de fluxo à frente e o que se constatou nela.
+    pub port: Option<(i64, u16, crate::flow::work::Server)>,
+    _ports: Job<()>,
     pub attention: super::attention::Attention,
     pub usage: super::usage::Usage,
     pub control: Control,
@@ -292,6 +295,7 @@ impl Workspace {
             }
         });
 
+        let ports = super::runs::watch_port(window, cx);
         let mut this = Self {
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
@@ -346,6 +350,8 @@ impl Workspace {
             prefs_job: None,
             changes_job: None,
             _poll: poll,
+            port: None,
+            _ports: ports,
             attention: Default::default(),
             usage: Default::default(),
             control: Default::default(),
@@ -662,6 +668,10 @@ impl Workspace {
             anyhow::bail!("a pasta {} não existe mais", launch.cwd.display());
         }
         self.give_control(task, &mut launch);
+        // Numa cópia de fluxo, o terminal sabe a porta sugerida a ela.
+        if let Some(port) = crate::flow::work::port_of(&launch.cwd) {
+            launch.env.push(("PORTA".into(), port.to_string()));
+        }
         let parts = TerminalView::prepare(&launch)?;
         let view = cx.new(|cx| TerminalView::new(parts, cx));
         let sub = cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
@@ -1163,6 +1173,10 @@ impl Workspace {
 
     /// Como `new_task_failed`; se a base mudou, mostra a nova e espera outro clique.
     pub fn creation_failed(&mut self, what: &str, e: anyhow::Error, cx: &mut Context<Self>) {
+        // O remoto pode ter mudado com a janela aberta: a revisão mostra o de agora.
+        if e.is::<crate::flow::work::Unapproved>() {
+            self.load_origin(cx);
+        }
         let moved = e.is::<git::BaseMoved>() && self.new_task_form().is_some_and(|f| f.busy);
         if moved {
             self.load_base(cx);

@@ -9,4 +9,5 @@ case "$1" in
         ;;
 esac
 echo "cwd=$(pwd)"
+echo "porta=$PORTA"
 exec cat
