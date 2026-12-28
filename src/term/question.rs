@@ -44,8 +44,9 @@ impl PartialEq for Question {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
     whole: u64,
-    /// Só as respostas: o que ainda vale depois que mudar o tamanho rearruma a tela.
-    pub replies: u64,
+    /// A última palavra e as respostas: o que não muda quando a tela estreita e a pergunta
+    /// quebra em outro lugar.
+    pub ending: u64,
 }
 
 impl Question {
@@ -54,7 +55,11 @@ impl Question {
         let text = Some(&self.text).filter(|t| !self.context.lines().any(|l| l == *t));
         let context = self.context.lines().chain(text.map(String::as_str)).filter_map(steady);
         let replies = self.choices.iter().map(|c| c.full.clone());
-        Key { whole: digest(context.chain(replies.clone())), replies: digest(replies) }
+        let last = self.text.split_whitespace().last().map(String::from);
+        Key {
+            whole: digest(context.chain(replies.clone())),
+            ending: digest(last.into_iter().chain(replies)),
+        }
     }
 }
 
@@ -68,7 +73,7 @@ pub fn loose_key(screen: &str) -> Key {
         .filter_map(|l| steady(l.s.trim_start().trim_start_matches(['❯', '›', '▶', '>', '→'])))
         .take(8)
         .collect();
-    Key { whole: digest(lines), replies: 0 }
+    Key { whole: digest(lines), ending: 0 }
 }
 
 /// Espaços não contam: uma linha que quebra em outro lugar continua a mesma.

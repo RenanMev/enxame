@@ -273,7 +273,7 @@ impl Tracker {
         self.asked.as_ref().is_some_and(|a| {
             let resized = self.last_resize.is_some_and(|t| now - t < REFLOW);
             let back = a.gone.is_none_or(|t| now - t < BLINK);
-            back && (a.key == key || resized && !a.touched && a.key.replies == key.replies)
+            back && (a.key == key || resized && !a.touched && a.key.ending == key.ending)
         })
     }
 
@@ -577,6 +577,11 @@ mod tests {
         // Mais estreita, a pergunta quebra em duas linhas.
         t.resized(at(s, 2500));
         assert_eq!(draw(&mut t, s, 2510, "Do you want to\nproceed?\n❯ 1. Yes\n  2. No\n"), first);
+        // Outra pergunta com as mesmas respostas não se confunde com a que quebrou.
+        let mut other = Tracker::default();
+        let id = draw(&mut other, s, 0, MENU);
+        other.resized(at(s, 2500));
+        assert_ne!(draw(&mut other, s, 2510, &MENU.replace("proceed", "delete")), id);
         // As setas mexem no menu, mas ele continua aberto.
         let moved = MENU.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
         t.input(at(s, 6000));
