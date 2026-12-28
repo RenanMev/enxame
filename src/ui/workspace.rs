@@ -9,11 +9,12 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui::{
     actions, prelude::*, App, Context, Entity, FocusHandle, KeyBinding, SharedString, Subscription,
-    SystemNotification, Task as Job, UniformListScrollHandle, Window,
+    Task as Job, UniformListScrollHandle, Window,
 };
 
 use super::{
     archive::Arquivo,
+    attention::Alert,
     commands::Comandos,
     compare::Launcher,
     conflict::Radar,
@@ -37,6 +38,7 @@ use crate::{
     harness::{self, Harness, Start},
     store::{Project, SavedFlow, Store, Task},
     term::{session, Launch, Origin, Status, TerminalEvent, TerminalView},
+    waiting::Place,
 };
 
 actions!(
@@ -374,18 +376,13 @@ impl Workspace {
         // Clicar na notificação leva ao terminal que chamou.
         let (weak, handle) = (cx.entity().downgrade(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
-            let Some(id) = response.tag.strip_prefix("tarefa-").and_then(|t| t.parse().ok()) else {
-                return;
-            };
             let weak = weak.clone();
             cx.defer(move |cx| {
                 handle
                     .update(cx, |_, window, cx| {
                         window.activate_window();
                         weak.update(cx, |this, cx| {
-                            if this.modal.is_none() && this.task(id).is_some() {
-                                this.select_task(id, window, cx);
-                            }
+                            this.follow_notification(&response.tag, window, cx)
                         })
                         .ok();
                     })
@@ -805,7 +802,16 @@ impl Workspace {
     ) {
         let Some(set) = self.terminals.get(&task) else { return };
         let Some(index) = set.tabs.iter().position(|t| t.view.entity_id() == view) else { return };
+        let event = set.tabs[index].view.read(cx).event();
         if let Some(step) = set.tabs[index].step {
+            // Sem esperar a ronda, que não vê uma pergunta trocada por outra.
+            let tab = Place::Tab { task, tab: view.as_u64() };
+            if self.run_waits(task, cx).iter().any(|i| i.place == tab) {
+                if let Some(event) = event.filter(|_| status == Status::NeedsReply) {
+                    let tab = Some(view.as_u64());
+                    self.notify_person(task, tab, event, Alert::StepQuestion, window, cx);
+                }
+            }
             // O terminal ainda está no meio da própria atualização.
             cx.defer_in(window, move |this, window, cx| {
                 this.on_step_status(task, step, view, status, window, cx)
@@ -835,19 +841,12 @@ impl Workspace {
                 // O terminal ainda está no meio da própria atualização.
                 cx.defer(move |cx| view.update(cx, |v, cx| v.mark_seen(cx)));
             }
-            Status::Done | Status::NeedsReply if !window.is_window_active() => {
-                let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
-                let body = match status {
-                    Status::Done => "O terminal parou de escrever. Pode ter terminado.",
-                    _ => "O terminal está esperando uma resposta.",
-                };
-                cx.show_system_notification(SystemNotification {
-                    tag: format!("tarefa-{task}").into(),
-                    title: title.into(),
-                    body: body.into(),
-                    actions: vec![],
-                });
-                window.request_attention();
+            Status::Done | Status::NeedsReply => {
+                let done = status == Status::Done;
+                let alert = if done { Alert::Ended } else { Alert::Question };
+                if let Some(event) = event {
+                    self.notify_person(task, Some(view.as_u64()), event, alert, window, cx);
+                }
             }
             _ => {}
         }

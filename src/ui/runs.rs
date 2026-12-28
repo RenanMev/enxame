@@ -8,8 +8,7 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla, SharedString,
-    SystemNotification, Window,
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla, SharedString, Window,
 };
 use gpui_component::{
     input::{Textarea, TextareaState},
@@ -17,6 +16,7 @@ use gpui_component::{
 };
 
 use super::{
+    attention::Alert,
     board::{self, Board, Extra, Look},
     flows::zoom_controls,
     shell::still,
@@ -412,19 +412,7 @@ impl Workspace {
                     self.tell_later(task, window, cx, async move { vec![work.await] });
                 }
                 Action::Drop { lanes } => self.drop_lanes(task, lanes, window, cx),
-                Action::Call { step, why } => {
-                    if let Some(live) = self.runs.get_mut(&task) {
-                        live.calls.insert(step, term::Event::new(Instant::now()));
-                        // Quem já está respondendo a uma etapa continua nela.
-                        let answering = live
-                            .selected
-                            .is_some_and(|s| matches!(live.run.state(s), State::Needs(_)));
-                        if !answering {
-                            live.selected = Some(step);
-                        }
-                    }
-                    self.notify_run(task, why, window, cx);
-                }
+                Action::Call { step, .. } => self.call_person(task, step, window, cx),
                 Action::Finish => {
                     self.finish_card(task, cx);
                     // Quem confere o trabalho de um ajudante é quem o abriu.
@@ -434,14 +422,15 @@ impl Workspace {
                         || self.active == Some(task)
                             && self.page == Page::Task
                             && window.is_window_active();
+                    let event = term::Event::new(Instant::now());
                     if let Some(live) = self.runs.get_mut(&task) {
                         live.seen = watching;
-                        live.stopped = term::Event::new(Instant::now());
+                        live.stopped = event;
                     }
                     if helped {
                         self.wake_pilot(task, cx);
                     } else {
-                        self.notify_run(task, "O fluxo terminou.".into(), window, cx);
+                        self.notify_person(task, None, event, Alert::FlowEnded, window, cx);
                     }
                 }
             }
@@ -473,18 +462,33 @@ impl Workspace {
         .detach();
     }
 
-    fn notify_run(&mut self, task: i64, body: String, window: &mut Window, cx: &mut Context<Self>) {
-        if window.is_window_active() {
-            return;
+    /// Uma etapa precisa da pessoa.
+    fn call_person(
+        &mut self,
+        task: i64,
+        step: StepId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.step_tab(task, step).map(|(_, t)| t.view.clone());
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        let State::Needs(need) = live.run.state(step) else { return };
+        let alert = match need.cause {
+            _ if need.question => Alert::StepQuestion,
+            Cause::Decision => Alert::StepDecision,
+            Cause::Failure => Alert::StepFailure,
+        };
+        // A pergunta que some e volta à tela chama de novo, mas é o mesmo evento.
+        let asked = view.as_ref().filter(|_| need.question).and_then(|v| v.read(cx).question());
+        let event = asked.unwrap_or_else(|| term::Event::new(Instant::now()));
+        live.calls.insert(step, event);
+        // Quem já está respondendo a uma etapa continua nela.
+        let answering = live.selected.is_some_and(|s| matches!(live.run.state(s), State::Needs(_)));
+        if !answering {
+            live.selected = Some(step);
         }
-        let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
-        cx.show_system_notification(SystemNotification {
-            tag: format!("tarefa-{task}").into(),
-            title: title.into(),
-            body: body.chars().take(200).collect::<String>().into(),
-            actions: vec![],
-        });
-        window.request_attention();
+        let tab = view.map(|v| v.entity_id().as_u64());
+        self.notify_person(task, tab, event, alert, window, cx);
     }
 
     fn step_tab(&self, task: i64, step: StepId) -> Option<(usize, &Tab)> {

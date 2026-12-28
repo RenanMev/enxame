@@ -8,7 +8,8 @@ use std::{
 
 use gpui::{
     actions, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EntityId,
-    FontWeight, KeyBinding, MouseButton, SharedString, Stateful, Subscription, Task as Job, Window,
+    FontWeight, KeyBinding, MouseButton, SharedString, Stateful, Subscription, SystemNotification,
+    Task as Job, Window,
 };
 use gpui_component::{
     input::{Escape, InputEvent, Textarea, TextareaState},
@@ -25,7 +26,7 @@ use crate::{
     store::Task,
     term::{
         question::{self, Question, Reply},
-        Delivery, Status, TerminalView,
+        Delivery, Event, Status, TerminalView,
     },
     waiting::{Item, Kind, Place, Turn},
 };
@@ -47,6 +48,44 @@ const BUTTON_H: f32 = 24.;
 const GAP: f32 = 2.;
 const PADDING: f32 = 6.;
 
+/// Por que chamar a pessoa pela notificação do sistema. Só frases fixas: ela aparece fora do
+/// app, até na tela bloqueada, e o que o agente escreveu fica no terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    Question,
+    Ended,
+    StepQuestion,
+    StepDecision,
+    StepFailure,
+    FlowEnded,
+}
+
+impl Alert {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Question => "O terminal está esperando uma resposta.",
+            Self::Ended => "O terminal parou de escrever. Pode ter terminado.",
+            Self::StepQuestion => "Uma etapa do fluxo está esperando uma resposta.",
+            Self::StepDecision => "Uma etapa do fluxo precisa de uma decisão sua.",
+            Self::StepFailure => "Uma etapa do fluxo parou e precisa de você.",
+            Self::FlowEnded => "O fluxo terminou.",
+        }
+    }
+}
+
+/// De que terminal veio a notificação. A aba falta quando o assunto é a tarefa inteira.
+fn tag(task: i64, tab: Option<u64>) -> String {
+    tab.map_or_else(|| format!("tarefa-{task}"), |tab| format!("tarefa-{task}-aba-{tab}"))
+}
+
+fn read_tag(tag: &str) -> Option<(i64, Option<u64>)> {
+    let rest = tag.strip_prefix("tarefa-")?;
+    match rest.split_once("-aba-") {
+        Some((task, tab)) => Some((task.parse().ok()?, Some(tab.parse().ok()?))),
+        None => Some((rest.parse().ok()?, None)),
+    }
+}
+
 struct Field {
     input: Entity<TextareaState>,
     _sub: Subscription,
@@ -56,6 +95,8 @@ struct Field {
 pub struct Attention {
     /// O que o salto já percorreu e o que a pessoa adiou.
     turn: Turn,
+    /// Eventos que já viraram notificação: cada um avisa uma vez.
+    told: HashSet<u64>,
     /// Desde quando cada tarefa está no estado atual.
     since: HashMap<i64, (Status, Instant)>,
     /// Quando cada terminal de agente apareceu.
@@ -338,6 +379,51 @@ impl Workspace {
             live.selected = Some(step);
         }
         self.show_overview(window, cx);
+    }
+
+    /// Avisa pelo sistema, com a janela longe, e uma vez só para cada evento.
+    pub fn notify_person(
+        &mut self,
+        task: i64,
+        tab: Option<u64>,
+        event: Event,
+        alert: Alert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.is_window_active() || !self.attention.told.insert(event.id) {
+            return;
+        }
+        let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
+        cx.show_system_notification(SystemNotification {
+            tag: tag(task, tab).into(),
+            title: title.into(),
+            body: alert.text().into(),
+            actions: vec![],
+        });
+        window.request_attention();
+    }
+
+    /// Clicar na notificação leva à aba que chamou ou, se ela já fechou, à tarefa.
+    pub fn follow_notification(&mut self, from: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((task, tab)) = read_tag(from) else { return };
+        let Some(title) = self.task(task).map(|t| t.title.clone()) else { return };
+        // O que a pessoa estava preenchendo não se perde.
+        if self.modal.is_some() {
+            self.say(format!("“{title}” chamou você."), false, cx);
+            return;
+        }
+        let open = tab.filter(|tab| {
+            let mut tabs = self.terminals.get(&task).into_iter().flat_map(|set| &set.tabs);
+            tabs.any(|t| t.view.entity_id().as_u64() == *tab)
+        });
+        match open {
+            Some(tab) => self.open_place(Place::Tab { task, tab }, window, cx),
+            None if self.runs.contains_key(&task) => {
+                self.open_place(Place::Flow { task }, window, cx)
+            }
+            None => self.select_task(task, window, cx),
+        }
     }
 
     // ---- responder ----
@@ -1167,6 +1253,16 @@ pub fn elapsed(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_says_where_it_came_from() {
+        for (task, tab) in [(7, None), (7, Some(4294967301))] {
+            assert_eq!(read_tag(&tag(task, tab)), Some((task, tab)));
+        }
+        for other in ["tarefa-", "tarefa-x", "tarefa-7-aba-", "outra-7"] {
+            assert_eq!(read_tag(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn readable_durations() {

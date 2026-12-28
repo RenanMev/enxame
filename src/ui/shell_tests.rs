@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{prelude::*, Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    prelude::*, Entity, SystemNotification, SystemNotificationResponse, TestAppContext,
+    VisualTestContext,
+};
 use gpui_component::Root;
 
 use super::{
@@ -177,6 +180,26 @@ impl Window<'_> {
         self.update(|ws, window, cx| {
             ws.begin_run(task, Run::new(flow, "apagar".into(), place), window, cx)
         });
+    }
+
+    /// Deixa a janela longe, com o sistema aceitando avisos.
+    fn leave(&mut self) {
+        self.cx.update(|_, cx| cx.set_app_identity("enxame", "Enxame"));
+        self.cx.deactivate_window();
+    }
+
+    fn told(&mut self) -> Vec<SystemNotification> {
+        self.cx.shown_system_notifications()
+    }
+
+    /// Clica na notificação mais nova.
+    fn follow(&mut self) {
+        let tag = self.told().last().unwrap().tag.clone();
+        let response = SystemNotificationResponse { tag, action_id: None };
+        self.cx.simulate_system_notification_response(response);
+        // O clique espera a próxima volta do app.
+        self.cx.update(|_, _| {});
+        self.cx.run_until_parked();
     }
 
     /// A tarefa e a aba à frente.
@@ -578,4 +601,89 @@ fn a_deferred_question_stays_in_the_list(cx: &mut TestAppContext) {
     assert!(w.cx.debug_bounds("adiar-2").is_some());
     w.keys("ctrl-shift-j");
     assert_eq!(w.front().0, 2);
+}
+
+#[gpui::test]
+fn each_request_notifies_once_and_opens_its_tab(cx: &mut TestAppContext) {
+    let home = Home::new();
+    home.fake_agent();
+    let (shop, asks) = (home.folder("loja"), home.folder("loja/um"));
+    home.terminal(&shop, &shop);
+    home.task(&shop, &asks, FAKE);
+
+    let mut w = home.open(cx);
+    w.start(2);
+    w.update(|ws, window, cx| {
+        ws.select_task(2, window, cx);
+        ws.open_shell(window, cx);
+        ws.select_task(1, window, cx);
+    });
+    w.wait("cwd=");
+    w.leave();
+    let asking = |ws: &Workspace, cx: &gpui::App| view(ws, cx, 2, 0).status() == Status::NeedsReply;
+    show(&asks, MENU);
+    w.until("a pergunta", asking);
+    for _ in 0..3 {
+        // Um redesenho que apaga a pergunta por um instante.
+        show(&asks, "");
+        w.until("a pergunta sumir", |ws, cx| !asking(ws, cx));
+        show(&asks, MENU);
+        w.until("a pergunta voltar", asking);
+    }
+    assert_eq!(w.told().len(), 1);
+    show(&asks, &MENU.replace("a pasta", "senha-secreta"));
+    w.until("a outra pergunta", |ws, cx| view(ws, cx, 2, 0).text(0).contains("secreta"));
+    let limit = Instant::now() + Duration::from_secs(20);
+    while w.told().len() < 2 && Instant::now() < limit {
+        w.cx.executor().advance_clock(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let told = w.told();
+    assert_eq!(told.len(), 2, "uma pergunta nova volta a avisar");
+    let tab = w.read(|ws, _| ws.terminals[&2].tabs[0].view.entity_id().as_u64());
+    for one in &told {
+        assert_eq!(one.tag, format!("tarefa-2-aba-{tab}"));
+        assert_eq!(one.body, "O terminal está esperando uma resposta.");
+    }
+
+    // Uma janela aberta não se fecha por causa do clique.
+    w.keys("ctrl-shift-p");
+    w.follow();
+    assert!(w.read(|ws, _| ws.modal.is_some() && ws.toast.clone().unwrap().text.contains("chamou")));
+    assert_eq!(w.front().0, 1);
+    w.keys("escape");
+    w.follow();
+    assert_eq!(w.front(), (2, Some("Agente".into())));
+}
+
+#[gpui::test]
+fn a_flow_notifies_without_what_the_program_wrote(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let (shop, other) = (home.folder("loja"), home.folder("outra"));
+    std::fs::write(other.join("fala"), MENU).unwrap();
+    home.terminal(&shop, &shop);
+    home.task(&other, &other, harness::FLOW);
+    home.task(&shop, &shop, harness::FLOW);
+
+    let mut w = home.open(cx);
+    w.update(|ws, window, cx| ws.select_task(1, window, cx));
+    w.leave();
+    w.start_flow(2, &other, "tail -n +1 -f fala");
+    w.until("a etapa perguntar", |ws, cx| ws.waiting(cx) == 1);
+    show(&other, &MENU.replace("a pasta", "o banco"));
+    w.until("a segunda pergunta", |ws, cx| {
+        let v = view(ws, cx, 2, 0);
+        v.text(0).contains("banco") && v.quiet_for() > Duration::from_millis(2500)
+    });
+    let told = w.told();
+    assert_eq!(told.len(), 2);
+    assert!(told.iter().all(|n| n.body == "Uma etapa do fluxo está esperando uma resposta."));
+    w.follow();
+    assert_eq!(w.front(), (2, Some("Testes".into())));
+
+    w.leave();
+    w.start_flow(3, &shop, "echo senha-secreta; exit 3");
+    w.until("o fluxo chamar", |ws, _| ws.runs[&3].run.needs().next().is_some());
+    let last = w.told().pop().unwrap();
+    assert_eq!(last.body, "Uma etapa do fluxo parou e precisa de você.");
 }
