@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     flow::{
-        engine::{Action, Choice, Event, Progress, Run, State},
+        engine::{Action, Cause, Choice, Event, Progress, Run, State},
         model::{Kind, StepId},
         notice,
         work::{self, Site},
@@ -35,7 +35,8 @@ use crate::{
     harness::{self, Start},
     kanban::{self, Role as Column},
     store::Task,
-    term::{Delivery, Launch, Status},
+    term::{self, Delivery, Launch, Status},
+    waiting::{self, Item, Place},
 };
 
 /// Silêncio, sem aviso, que já conta como parado.
@@ -69,6 +70,10 @@ pub struct LiveRun {
     /// Avisos que estão sendo conferidos no git.
     checking: HashSet<(StepId, u32)>,
     asked: HashMap<StepId, Instant>,
+    /// O último chamado de cada etapa.
+    calls: HashMap<StepId, term::Event>,
+    /// Quando o fluxo pausou ou terminou.
+    stopped: term::Event,
 }
 
 impl LiveRun {
@@ -85,7 +90,11 @@ impl LiveRun {
                 (s.id, field)
             })
             .collect();
+        let now = Instant::now();
         Self {
+            // As etapas que já chamavam antes de o app fechar.
+            calls: run.needs().map(|(id, _)| (id, term::Event::new(now))).collect(),
+            stopped: term::Event::new(now),
             token: NEXT.fetch_add(1, Ordering::Relaxed),
             replies,
             seen: run.progress == Progress::Finished,
@@ -316,6 +325,7 @@ impl Workspace {
         if let Some(live) = self.runs.get_mut(&task) {
             if let Err(e) = self.store.save_run(task, &live.run) {
                 live.run.pause();
+                live.stopped = term::Event::new(Instant::now());
                 self.say(
                     format!("Pausei o fluxo: não consegui gravar o andamento ({e:#})."),
                     true,
@@ -404,6 +414,7 @@ impl Workspace {
                 Action::Drop { lanes } => self.drop_lanes(task, lanes, window, cx),
                 Action::Call { step, why } => {
                     if let Some(live) = self.runs.get_mut(&task) {
+                        live.calls.insert(step, term::Event::new(Instant::now()));
                         // Quem já está respondendo a uma etapa continua nela.
                         let answering = live
                             .selected
@@ -425,6 +436,7 @@ impl Workspace {
                             && window.is_window_active();
                     if let Some(live) = self.runs.get_mut(&task) {
                         live.seen = watching;
+                        live.stopped = term::Event::new(Instant::now());
                     }
                     if helped {
                         self.wake_pilot(task, cx);
@@ -762,6 +774,45 @@ impl Workspace {
             live.asked.insert(step, Instant::now());
             self.tell(task, Event::Silent { step, round }, window, cx);
         }
+    }
+
+    /// O que espera a pessoa num fluxo: perguntas nas abas das etapas, chamados no quadro.
+    pub fn run_waits(&self, task: i64, cx: &gpui::App) -> Vec<Item> {
+        let Some(live) = self.runs.get(&task) else { return vec![] };
+        let stopped =
+            Item { place: Place::Flow { task }, kind: waiting::Kind::Ready, event: live.stopped };
+        match live.run.progress {
+            Progress::Paused => return vec![stopped],
+            Progress::Finished if live.seen => return vec![],
+            Progress::Finished => return vec![stopped],
+            Progress::Running => {}
+        }
+        let wait = |step: StepId| {
+            let need = match live.run.state(step) {
+                State::Working => None,
+                State::Needs(need) => Some(need),
+                _ => return None,
+            };
+            let tab = self.step_tab(task, step).map(|(_, tab)| &tab.view);
+            // A pergunta na tela vale antes mesmo de a ronda passar por ela.
+            let asking = tab.filter(|v| {
+                v.read(cx).status() == Status::NeedsReply || need.is_some_and(|n| n.question)
+            });
+            let called = need.and_then(|_| live.calls.get(&step).copied());
+            if let Some(view) = asking {
+                return Some(Item {
+                    place: Place::Tab { task, tab: view.entity_id().as_u64() },
+                    kind: waiting::Kind::Question,
+                    event: view.read(cx).question().or(called)?,
+                });
+            }
+            let kind = match need?.cause {
+                Cause::Decision => waiting::Kind::Question,
+                Cause::Failure => waiting::Kind::Failure,
+            };
+            Some(Item { place: Place::Step { task, step }, kind, event: called? })
+        };
+        live.run.flow.steps.iter().filter_map(|s| wait(s.id)).collect()
     }
 
     // ---- tela ----

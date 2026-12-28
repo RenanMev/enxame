@@ -496,16 +496,6 @@ impl Workspace {
         self.ordered_tasks().into_iter().filter(shown).collect()
     }
 
-    /// Quantos terminais, fora o que está à frente, esperam a pessoa.
-    pub fn waiting(&self, cx: &App) -> usize {
-        let front = self.active.filter(|_| self.page == Page::Task);
-        self.tasks
-            .iter()
-            .filter(|t| Some(t.id) != front && Some(t.id) != self.task_beside())
-            .filter(|t| matches!(self.status(t.id, cx), Some(Status::NeedsReply | Status::Done)))
-            .count()
-    }
-
     // ---- memória da janela ----
 
     fn remember_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -840,7 +830,7 @@ impl Workspace {
             && self.page == Page::Task
             && window.is_window_active();
         match status {
-            Status::Done if watching => {
+            Status::Done | Status::Exited(_) if watching => {
                 let view = set.tabs[index].view.clone();
                 // O terminal ainda está no meio da própria atualização.
                 cx.defer(move |cx| view.update(cx, |v, cx| v.mark_seen(cx)));
@@ -1099,36 +1089,6 @@ impl Workspace {
     pub fn resume_agent(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.task(id).and_then(|t| t.model.clone());
         self.start_agent(id, Start::Resume { model: model.as_deref() }, window, cx);
-    }
-
-    /// Pula para a próxima tarefa que espera a pessoa.
-    pub fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.ordered_tasks();
-        let at = order.iter().position(|t| Some(*t) == self.active).map_or(0, |i| i + 1);
-        let next = (0..order.len())
-            .map(|i| order[(at + i) % order.len()])
-            .find(|id| matches!(self.status(*id, cx), Some(Status::NeedsReply | Status::Done)));
-        match next {
-            Some(id) => {
-                self.select_task(id, window, cx);
-                // Quem espera pode estar numa aba que não é a última vista.
-                let waits = |s: Status| matches!(s, Status::NeedsReply | Status::Done);
-                let tab = self.terminals.get(&id).and_then(|set| {
-                    let here = set.tabs.get(set.active)?;
-                    let in_front = self.runs.get(&id).is_none_or(|l| !l.overview);
-                    if in_front && waits(here.view.read(cx).status()) {
-                        return None;
-                    }
-                    set.tabs.iter().position(|t| {
-                        (t.agent || t.step.is_some()) && waits(t.view.read(cx).status())
-                    })
-                });
-                if let Some(tab) = tab {
-                    self.select_tab(tab, window, cx);
-                }
-            }
-            None => self.say("Nenhum terminal está esperando você.", false, cx),
-        }
     }
 
     fn close_terminals(&mut self, id: i64, cx: &mut Context<Self>) {

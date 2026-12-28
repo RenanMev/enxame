@@ -19,6 +19,7 @@ use gpui_kit_assets::IconName as Lucide;
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
     control::{rules, State},
+    flow::engine::Progress,
     harness,
     queue::{Next, Queue, Request, Signals},
     store::Task,
@@ -26,6 +27,7 @@ use crate::{
         question::{self, Question, Reply},
         Delivery, Status, TerminalView,
     },
+    waiting::{Item, Kind, Place, Turn},
 };
 
 actions!(attention, [ToggleQueue]);
@@ -52,6 +54,8 @@ struct Field {
 
 #[derive(Default)]
 pub struct Attention {
+    /// O que o salto já percorreu.
+    turn: Turn,
     /// Desde quando cada tarefa está no estado atual.
     since: HashMap<i64, (Status, Instant)>,
     /// Quando cada terminal de agente apareceu.
@@ -105,11 +109,7 @@ impl Workspace {
 
     /// Como o terminal está para quem espera por ele, contando a fila.
     pub fn control_state(&self, task: i64, cx: &App) -> State {
-        if self
-            .runs
-            .get(&task)
-            .is_some_and(|l| l.run.progress == crate::flow::engine::Progress::Finished)
-        {
+        if self.runs.get(&task).is_some_and(|l| l.run.progress == Progress::Finished) {
             return State::Ready;
         }
         let now = Instant::now();
@@ -255,6 +255,86 @@ impl Workspace {
         }
     }
 
+    // ---- quem espera ----
+
+    /// Tudo que espera a pessoa, na ordem da barra lateral. O salto e o contador usam esta
+    /// mesma lista. Abas de shell e de comando não entram.
+    pub fn waiting_items(&self, cx: &App) -> Vec<Item> {
+        self.ordered_tasks().into_iter().flat_map(|id| self.waits_in(id, cx)).collect()
+    }
+
+    fn waits_in(&self, task: i64, cx: &App) -> Vec<Item> {
+        if self.runs.contains_key(&task) {
+            return self.run_waits(task, cx);
+        }
+        let item = self.agent_view(task).and_then(|view| {
+            let terminal = view.read(cx);
+            let kind = match terminal.status() {
+                Status::NeedsReply => Kind::Question,
+                Status::Exited(_) => Kind::Failure,
+                Status::Done => Kind::Ready,
+                Status::Idle | Status::Working => return None,
+            };
+            let place = Place::Tab { task, tab: view.entity_id().as_u64() };
+            Some(Item { place, kind, event: terminal.event()? })
+        });
+        item.into_iter().collect()
+    }
+
+    /// O que a pessoa tem à frente, no painel em foco.
+    fn front_place(&self) -> Option<Place> {
+        let task = self.active.filter(|_| self.page == Page::Task && !self.picking())?;
+        if let Some(tab) = self.active_tab() {
+            return Some(Place::Tab { task, tab: tab.view.entity_id().as_u64() });
+        }
+        let live = self.runs.get(&task)?;
+        let step = live.selected.or_else(|| live.run.needs().next().map(|(id, _)| id));
+        Some(match step.filter(|_| live.run.progress == Progress::Running) {
+            Some(step) => Place::Step { task, step },
+            None => Place::Flow { task },
+        })
+    }
+
+    /// Quantos pedidos, fora os que estão à vista, esperam a pessoa.
+    pub fn waiting(&self, cx: &App) -> usize {
+        let front = self.front_place();
+        let beside = self.visible_beside().map(|v| v.as_u64());
+        let shown = |place: Place| {
+            Some(place) == front || matches!(place, Place::Tab { tab, .. } if Some(tab) == beside)
+        };
+        self.waiting_items(cx).iter().filter(|i| !shown(i.place)).count()
+    }
+
+    /// Pula para o próximo que espera a pessoa: perguntas, depois falhas, depois quem terminou.
+    pub fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.waiting_items(cx);
+        let front = self.front_place();
+        match self.attention.turn.next(&items, front) {
+            Some(next) => self.open_place(next.place, window, cx),
+            None if items.is_empty() => self.say("Nenhum terminal está esperando você.", false, cx),
+            None => self.say("Só o que está à frente espera você.", false, cx),
+        }
+    }
+
+    fn open_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let task = place.task();
+        self.select_task(task, window, cx);
+        if let Place::Tab { tab, .. } = place {
+            let at = self
+                .terminals
+                .get(&task)
+                .and_then(|set| set.tabs.iter().position(|t| t.view.entity_id().as_u64() == tab));
+            if let Some(at) = at {
+                self.select_tab(at, window, cx);
+            }
+            return;
+        }
+        if let (Place::Step { step, .. }, Some(live)) = (place, self.runs.get_mut(&task)) {
+            live.selected = Some(step);
+        }
+        self.show_overview(window, cx);
+    }
+
     // ---- responder ----
 
     fn answer_question(
@@ -322,14 +402,12 @@ impl Workspace {
         .detach();
     }
 
-    /// Num fluxo com várias etapas abertas, vai direto à que perguntou.
+    /// Num terminal com várias abas, vai direto à que perguntou.
     fn open_question(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_task(task, window, cx);
-        let tab = self.terminals.get(&task).and_then(|t| {
-            t.tabs.iter().rposition(|t| t.step.is_some() && t.view.read(cx).asking())
-        });
-        if let Some(tab) = tab {
-            self.select_tab(tab, window, cx);
+        let first = self.waits_in(task, cx).into_iter().min_by_key(|i| (i.kind, i.event.since));
+        match first {
+            Some(item) => self.open_place(item.place, window, cx),
+            None => self.select_task(task, window, cx),
         }
     }
 

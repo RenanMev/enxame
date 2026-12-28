@@ -15,8 +15,14 @@ use super::{
     workspace::{Paths, Workspace},
 };
 use crate::{
-    git, harness,
+    flow::{
+        engine::{Place, Run},
+        model::{Exit, Flow, Kind, Step},
+    },
+    git,
+    harness::{self, Start},
     store::{Store, Task},
+    term::{Status, TerminalView},
 };
 
 /// `SHELL` vale para o processo inteiro, então muda uma vez só, para todos os testes.
@@ -61,7 +67,8 @@ impl Home {
 
     fn task(&self, project: &Path, dir: &Path, harness: &str) {
         let store = self.store();
-        let project_id = store.add_project("loja", project).unwrap().id;
+        let known = store.projects().unwrap().into_iter().find(|p| p.path == project);
+        let project_id = known.unwrap_or_else(|| store.add_project("loja", project).unwrap()).id;
         let mut task = Task {
             id: 0,
             project_id,
@@ -73,6 +80,21 @@ impl Home {
             base_commit: None,
         };
         store.add_task(&mut task).unwrap();
+    }
+
+    /// Um agente que mostra o que o teste escrever em `fala`. Com `trabalho` na pasta, ele
+    /// antes escreve por mais de um segundo, como quem trabalha.
+    fn fake_agent(&self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = self.root.join("agente.sh");
+        let text =
+            "#!/bin/sh\nif [ -f trabalho ]; then\n  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; \
+                    do echo $i; sleep 0.1; done\nfi\ntouch fala\nexec tail -n +1 -f fala\n";
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = self.folder("config").join("harnesses.json");
+        let agent = serde_json::json!([{ "id": FAKE, "name": "Falso", "command": script }]);
+        std::fs::write(config, agent.to_string()).unwrap();
     }
 
     fn open<'a>(&self, cx: &'a mut TestAppContext) -> Window<'a> {
@@ -95,6 +117,9 @@ impl Home {
     }
 }
 
+const FAKE: &str = "falso";
+const MENU: &str = "Posso apagar a pasta?\n❯ 1. Sim\n  2. Não\n";
+
 struct Window<'a> {
     ws: Entity<Workspace>,
     cx: &'a mut VisualTestContext,
@@ -103,6 +128,52 @@ struct Window<'a> {
 impl Window<'_> {
     fn read<R>(&mut self, f: impl FnOnce(&Workspace, &gpui::App) -> R) -> R {
         self.cx.update(|_, cx| f(self.ws.read(cx), cx))
+    }
+
+    fn update<R>(
+        &mut self,
+        f: impl FnOnce(&mut Workspace, &mut gpui::Window, &mut gpui::Context<Workspace>) -> R,
+    ) -> R {
+        let ws = self.ws.clone();
+        self.cx.update(|window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)))
+    }
+
+    /// Espera pelos programas e pelo relógio do app, que no teste só anda aqui.
+    #[track_caller]
+    fn until(&mut self, what: &str, done: impl Fn(&Workspace, &gpui::App) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.cx.run_until_parked();
+            if self.read(&done) {
+                return;
+            }
+            assert!(Instant::now() < limit, "não aconteceu: {what}");
+            self.cx.executor().advance_clock(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn start(&mut self, task: i64) {
+        self.update(|ws, window, cx| {
+            ws.start_agent(task, Start::New { prompt: "", model: None }, window, cx)
+        });
+    }
+
+    /// Um fluxo de uma etapa só, que roda este comando.
+    fn start_flow(&mut self, task: i64, dir: &Path, command: &str) {
+        let first =
+            Step { links: [(Exit::Next, vec![2])].into(), ..Step::new(1, Kind::Start, 0., 0.) };
+        let step = Step { text: command.into(), ..Step::new(2, Kind::Command, 0., 0.) };
+        let flow = Flow { steps: vec![first, step], ..Default::default() };
+        let place = Place { dir: dir.into(), branch: "main".into(), base: String::new() };
+        self.update(|ws, window, cx| {
+            ws.begin_run(task, Run::new(flow, "apagar".into(), place), window, cx)
+        });
+    }
+
+    /// A tarefa e a aba à frente.
+    fn front(&mut self) -> (i64, Option<String>) {
+        self.read(|ws, _| (ws.active.unwrap(), ws.active_tab().map(|t| t.label.to_string())))
     }
 
     fn keys(&mut self, keys: &str) {
@@ -153,6 +224,11 @@ impl Window<'_> {
             (ws.store.tasks().unwrap().len(), ws.runs.len(), ws.store.runs().unwrap().len())
         })
     }
+}
+
+/// O terminal de uma aba, pela posição.
+fn view<'a>(ws: &'a Workspace, cx: &'a gpui::App, task: i64, tab: usize) -> &'a TerminalView {
+    ws.terminals[&task].tabs[tab].view.read(cx)
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -363,4 +439,101 @@ fn a_direct_shell_keeps_the_suggested_agent(cx: &mut TestAppContext) {
     });
     assert_eq!(suggested, "codex");
     assert_eq!(w.made(), (2, 0, 0));
+}
+
+/// Quem espera, em quatro terminais: um à frente com a tela dividida, dois que terminaram e
+/// um fluxo, num projeto recolhido, com a pergunta numa aba que não é a última vista.
+#[gpui::test]
+fn the_jump_answers_questions_first(cx: &mut TestAppContext) {
+    let home = Home::new();
+    home.fake_agent();
+    let (shop, other) = (home.folder("loja"), home.folder("outra"));
+    let (first, second) = (home.folder("loja/um"), home.folder("loja/dois"));
+    for dir in [&first, &second] {
+        std::fs::write(dir.join("trabalho"), "").unwrap();
+    }
+    std::fs::write(other.join("fala"), MENU).unwrap();
+    home.terminal(&shop, &shop);
+    home.task(&shop, &first, FAKE);
+    home.task(&shop, &second, FAKE);
+    home.task(&other, &other, harness::FLOW);
+
+    let mut w = home.open(cx);
+    w.update(|ws, window, cx| ws.select_task(1, window, cx));
+    w.wait("cwd=");
+    // Dois painéis, com um shell em cada.
+    w.keys("ctrl-shift-x ctrl-shift-t");
+    w.wait("cwd=");
+    w.start(2);
+    w.start(3);
+    w.until("os dois terminarem", |ws, cx| {
+        [2, 3].iter().all(|t| ws.status(*t, cx) == Some(Status::Done))
+    });
+    // A pergunta chega por último e, mesmo assim, vem antes.
+    w.start_flow(4, &other, "tail -n +1 -f fala");
+    w.update(|ws, window, cx| {
+        ws.select_task(4, window, cx);
+        ws.open_shell(window, cx);
+        ws.select_task(1, window, cx);
+        let project = ws.task(4).unwrap().project_id;
+        ws.toggle_project(project, cx);
+    });
+    w.until("a etapa perguntar", |ws, cx| view(ws, cx, 4, 0).status() == Status::NeedsReply);
+    assert_eq!(w.read(|ws, cx| (ws.collapsed.len(), ws.waiting(cx))), (1, 3));
+
+    // Com uma janela aberta, o atalho não faz nada.
+    let before = w.front();
+    w.keys("ctrl-shift-p ctrl-shift-j");
+    assert!(w.read(|ws, _| ws.modal.is_some()));
+    assert_eq!(w.front(), before);
+    w.keys("escape");
+
+    let question = |w: &mut Window| {
+        w.read(|ws, cx| {
+            let v = view(ws, cx, 4, 0);
+            (v.status(), v.event(), v.text(0).trim().to_string())
+        })
+    };
+    let asked = question(&mut w);
+    let step = Some(w.read(|ws, _| ws.terminals[&4].tabs[0].label.to_string()));
+    w.keys("ctrl-shift-j");
+    assert_eq!(w.front(), (4, step.clone()));
+    assert!(w.read(|ws, _| ws.collapsed.is_empty()));
+    assert_eq!(question(&mut w), asked, "ver não responde");
+    assert_eq!(w.read(|ws, cx| ws.waiting(cx)), 2);
+
+    // Entre os dois, o que espera há mais tempo.
+    let mut ended = [2, 3];
+    w.read(|ws, cx| ended.sort_by_key(|t| view(ws, cx, *t, 0).event().unwrap().since));
+    let mut seen = vec![];
+    for _ in 0..3 {
+        w.keys("ctrl-shift-j");
+        seen.push(w.front().0);
+    }
+    assert_eq!(seen, [ended[0], ended[1], 4], "sem laço na primeira, e a pergunta continua lá");
+    assert_eq!(question(&mut w), asked);
+}
+
+#[gpui::test]
+fn a_failure_waits_until_the_person_looks(cx: &mut TestAppContext) {
+    let home = Home::new();
+    home.fake_agent();
+    let shop = home.folder("loja");
+    home.terminal(&shop, &shop);
+    home.task(&shop, &shop, harness::FLOW);
+
+    let mut w = home.open(cx);
+    w.update(|ws, window, cx| ws.select_task(1, window, cx));
+    w.wait("cwd=");
+    w.keys("ctrl-shift-j");
+    assert!(w.read(|ws, _| ws.toast.clone().unwrap().text.contains("Nenhum terminal")));
+    w.start_flow(2, &shop, "exit 3");
+    w.until("o fluxo chamar", |ws, cx| ws.waiting(cx) == 1);
+    // Sem pergunta num terminal, a decisão se toma no quadro.
+    w.keys("ctrl-shift-j");
+    assert_eq!(w.front(), (2, None));
+    assert!(w.read(|ws, cx| ws.runs[&2].selected == Some(2) && ws.waiting(cx) == 0));
+    // Não há outro: o salto fica onde está.
+    w.keys("ctrl-shift-j");
+    assert_eq!(w.front(), (2, None));
 }

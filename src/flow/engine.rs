@@ -43,12 +43,25 @@ impl Choice {
     }
 }
 
+/// O que levou a etapa a chamar a pessoa. Falta no que foi gravado antes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// Falta uma resposta ou uma escolha dela.
+    #[default]
+    Decision,
+    /// Algo quebrou.
+    Failure,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Need {
     pub why: String,
     pub choices: Vec<Choice>,
     /// Some sozinho quando a pessoa responde no terminal.
     pub question: bool,
+    #[serde(default)]
+    pub cause: Cause,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -407,6 +420,7 @@ impl Run {
                         step,
                         "O agente parou e não avisou se terminou.",
                         &[Choice::Open, Choice::Accept, Choice::Retry],
+                        Cause::Decision,
                         &mut out,
                     );
                 } else {
@@ -419,7 +433,7 @@ impl Run {
             Event::Asking { step, .. } => {
                 if *self.state(step) == State::Working {
                     let why = "O agente fez uma pergunta no terminal.";
-                    self.need(step, why, &[Choice::Open], true, &mut out);
+                    self.need(step, why, &[Choice::Open], true, Cause::Decision, &mut out);
                 }
             }
             Event::Answered { step, .. } => {
@@ -435,6 +449,7 @@ impl Run {
                         "Há um texto seu sem enviar no terminal desta etapa. Envie ou apague, e \
                          depois tente de novo.",
                         &[Choice::Open, Choice::Retry],
+                        Cause::Decision,
                         &mut out,
                     );
                 }
@@ -450,12 +465,12 @@ impl Run {
                             &[Choice::Retry, Choice::Accept],
                         )
                     };
-                    self.call(step, why, choices, &mut out);
+                    self.call(step, why, choices, Cause::Failure, &mut out);
                 }
             }
             Event::Failed { step, why, .. } => {
                 if *self.state(step) != State::Done {
-                    self.call(step, &why, &[Choice::Retry], &mut out);
+                    self.call(step, &why, &[Choice::Retry], Cause::Failure, &mut out);
                 }
             }
             Event::Lanes { steps, places } => {
@@ -532,13 +547,14 @@ impl Run {
                 step,
                 &format!("O agente precisa de uma decisão: {}", notice.summary),
                 &[Choice::Open, Choice::Retry],
+                Cause::Decision,
                 out,
             );
             return;
         }
         if let Some(problem) = problem {
             if self.at(step).nagged {
-                self.call(step, &problem, &[Choice::Open, Choice::Retry], out);
+                self.call(step, &problem, &[Choice::Open, Choice::Retry], Cause::Failure, out);
             } else {
                 self.ask(step, &problem, false, out);
                 self.at(step).nagged = true;
@@ -655,9 +671,11 @@ impl Run {
         why: &str,
         choices: &[Choice],
         question: bool,
+        cause: Cause,
         out: &mut Actions,
     ) {
-        let need = State::Needs(Need { why: why.into(), choices: choices.to_vec(), question });
+        let choices = choices.to_vec();
+        let need = State::Needs(Need { why: why.into(), choices, question, cause });
         // O mesmo pedido outra vez não chama a pessoa de novo.
         if *self.state(step) == need {
             return;
@@ -666,8 +684,15 @@ impl Run {
         out.push(Action::Call { step, why: why.into() });
     }
 
-    fn call(&mut self, step: StepId, why: &str, choices: &[Choice], out: &mut Actions) {
-        self.need(step, why, choices, false, out);
+    fn call(
+        &mut self,
+        step: StepId,
+        why: &str,
+        choices: &[Choice],
+        cause: Cause,
+        out: &mut Actions,
+    ) {
+        self.need(step, why, choices, false, cause, out);
     }
 
     fn enter(&mut self, step: StepId, note: String, out: &mut Actions) {
@@ -693,7 +718,7 @@ impl Run {
                 let text = self.flow.step(step).map(|s| s.text.trim().to_string());
                 let why =
                     text.filter(|t| !t.is_empty()).unwrap_or("Confira antes de seguir.".into());
-                self.call(step, &why, &[Choice::Approve, Choice::Adjust], out);
+                self.call(step, &why, &[Choice::Approve, Choice::Adjust], Cause::Decision, out);
             }
             // Chegou pelo tronco: não há o que juntar.
             Kind::Join => self.leave(step, Exit::Next, None, note, out),
@@ -713,10 +738,13 @@ impl Run {
         self.at(step).summary = note.clone();
         self.at(step).ended = ended;
         if exit == Exit::No {
+            // Um teste que não passou é falha; uma revisão que pede ajustes, não.
+            let failed = ended == Some(Ended::Failed);
+            let cause = if failed { Cause::Failure } else { Cause::Decision };
             if targets.is_empty() {
                 let why =
                     format!("“{}” pediu ajustes e não há para onde devolver: {note}", def.name);
-                self.call(step, &clip(&why), &[Choice::Accept, Choice::Retry], out);
+                self.call(step, &clip(&why), &[Choice::Accept, Choice::Retry], cause, out);
                 return;
             }
             if let Some((tried, _)) = self.attempt().filter(|(tried, total)| tried >= total) {
@@ -731,7 +759,7 @@ impl Run {
                         format!("as {tried} tentativas acabaram")
                     }
                 );
-                self.call(step, &clip(&why), &[Choice::Open, Choice::Retry], out);
+                self.call(step, &clip(&why), &[Choice::Open, Choice::Retry], cause, out);
                 return;
             }
             let common = self.flow.attempts.is_none();
@@ -743,7 +771,7 @@ impl Run {
                     def.max_returns,
                     if def.max_returns == 1 { "vez" } else { "vezes" }
                 );
-                self.call(step, &clip(&why), &[Choice::Again, Choice::Accept], out);
+                self.call(step, &clip(&why), &[Choice::Again, Choice::Accept], cause, out);
                 return;
             }
             s.returns += 1;
@@ -1158,6 +1186,30 @@ mod tests {
         assert_eq!(short(&a), ["pede 2 r2"]);
         assert!(follow(&a).starts_with("Falta commit."));
         assert_eq!(short(&dirty(&mut r)), ["chama 2"]);
+    }
+
+    #[test]
+    fn each_call_says_if_something_broke() {
+        let cause = |r: &Run| r.needs().next().map(|(_, n)| n.cause);
+        let mut r = run(0);
+        r.start();
+        now(&mut r, 2, |step, round| Event::Asking { step, round });
+        assert_eq!(cause(&r), Some(Cause::Decision));
+        now(&mut r, 2, |step, round| Event::Closed { step, round });
+        assert_eq!(cause(&r), Some(Cause::Failure));
+        let mut r = run(0);
+        r.start();
+        say(&mut r, 2, Outcome::Stuck, "qual banco?");
+        assert_eq!(cause(&r), Some(Cause::Decision));
+        let mut r = ralph(1);
+        r.start();
+        say(&mut r, 2, Outcome::Ok, "feito");
+        test_ends(&mut r, 1);
+        assert_eq!(cause(&r), Some(Cause::Failure));
+
+        // Gravado antes de a causa existir.
+        let old = r#"{"why":"x","choices":["open"],"question":false}"#;
+        assert_eq!(serde_json::from_str::<Need>(old).unwrap().cause, Cause::Decision);
     }
 
     #[test]
