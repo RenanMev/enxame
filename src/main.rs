@@ -14,6 +14,7 @@ mod term;
 mod text;
 mod ui;
 mod usage;
+mod waiting;
 
 use std::borrow::Cow;
 
