@@ -23,7 +23,7 @@ use super::{
     element::{Metrics, TerminalElement},
     keys, palette,
     session::{Dims, Launch, Proxy, Session, SessionEvent},
-    status::{asks_for_reply, Status, Tracker},
+    status::{asks_for_reply, Origin, Status, Tracker},
 };
 
 use crate::ui::theme;
@@ -154,6 +154,11 @@ impl TerminalView {
         self.tracker.status
     }
 
+    /// Que sinal levou ao estado atual.
+    pub fn origin(&self) -> Option<Origin> {
+        self.tracker.origin()
+    }
+
     pub fn term(&self) -> Arc<FairMutex<Term<Proxy>>> {
         self.session.term.clone()
     }
@@ -282,6 +287,10 @@ impl TerminalView {
                     self.start_ticker(cx);
                 }
                 self.update_search(cx);
+            }
+            SessionEvent::Bell => {
+                self.session.rang.store(false, Ordering::Release);
+                self.with_status(cx, |t| t.bell(Instant::now()));
             }
             SessionEvent::CopyToClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
