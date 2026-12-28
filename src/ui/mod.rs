@@ -10,6 +10,8 @@ mod diff;
 pub mod flows;
 mod guests;
 mod harnesses;
+#[cfg(test)]
+mod harnesses_tests;
 mod issues;
 mod kanban;
 mod kanban_forms;

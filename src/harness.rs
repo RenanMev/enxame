@@ -4,6 +4,8 @@
 mod capabilities;
 pub mod version;
 
+pub use capabilities::{Capability, Support};
+
 use std::{
     io::Read as _,
     path::{Path, PathBuf},

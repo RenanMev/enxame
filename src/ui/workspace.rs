@@ -21,7 +21,7 @@ use super::{
     delivery::Entrega,
     flows::{Drag, Editor},
     guests::Guests,
-    harnesses::HarnessForm,
+    harnesses::{HarnessForm, VersionCheck},
     kanban::Kanban,
     modals::{Modal, NewTaskForm},
     panels::Panels,
@@ -192,6 +192,10 @@ pub struct Workspace {
     pub harnesses: Vec<Harness>,
     /// `None` enquanto o PATH do shell ainda está sendo lido.
     pub installed: Option<HashMap<String, PathBuf>>,
+    /// Só a última busca vale: uma resposta antiga falaria de outro comando.
+    detect_job: Option<Job<()>>,
+    /// As versões que a pessoa pediu para ver, por agente.
+    pub versions: HashMap<String, VersionCheck>,
     pub projects: Vec<Project>,
     pub tasks: Vec<Task>,
     /// Cada terminal aberto por um agente, e quem o abriu.
@@ -286,6 +290,8 @@ impl Workspace {
             store,
             harnesses,
             installed: None,
+            detect_job: None,
+            versions: HashMap::new(),
             projects,
             tasks,
             terminals: HashMap::new(),
@@ -346,7 +352,10 @@ impl Workspace {
         this.load_groups(cx);
         this.load_prompts(cx);
         this.start_attention(window, cx);
-        this.start_usage(window, cx);
+        // Ler a cota executa o Claude e o Codex instalados: um teste não pode fazer isso.
+        if !cfg!(test) {
+            this.start_usage(window, cx);
+        }
         this.start_control(window, cx);
         if let Some(w) = warning {
             this.say(w, true, cx);
@@ -604,7 +613,7 @@ impl Workspace {
     pub fn detect(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<(String, String)> =
             self.harnesses.iter().map(|h| (h.id.clone(), h.command.clone())).collect();
-        cx.spawn(async move |this, cx| {
+        self.detect_job = Some(cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
                     let path = harness::login_path();
@@ -615,12 +624,13 @@ impl Workspace {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                // Outro caminho é outro programa: a versão lida antes não é a dele.
+                this.versions.retain(|id, check| found.get(id) == Some(&check.path));
                 this.installed = Some(found);
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     pub fn open_terminal(

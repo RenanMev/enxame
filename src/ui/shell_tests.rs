@@ -27,20 +27,20 @@ fn use_fake_shell() {
     });
 }
 
-struct Home {
+pub struct Home {
     _dir: tempfile::TempDir,
-    root: PathBuf,
+    pub root: PathBuf,
 }
 
 impl Home {
-    fn new() -> Self {
+    pub fn new() -> Self {
         use_fake_shell();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         Self { _dir: dir, root }
     }
 
-    fn folder(&self, name: &str) -> PathBuf {
+    pub fn folder(&self, name: &str) -> PathBuf {
         let path = self.root.join(name);
         std::fs::create_dir_all(&path).unwrap();
         path
@@ -75,7 +75,7 @@ impl Home {
         store.add_task(&mut task).unwrap();
     }
 
-    fn open<'a>(&self, cx: &'a mut TestAppContext) -> Window<'a> {
+    pub fn open<'a>(&self, cx: &'a mut TestAppContext) -> Window<'a> {
         // O PTY responde por threads que o relógio do teste não conhece.
         cx.executor().allow_parking();
         cx.update(|cx| {
@@ -95,21 +95,21 @@ impl Home {
     }
 }
 
-struct Window<'a> {
-    ws: Entity<Workspace>,
-    cx: &'a mut VisualTestContext,
+pub struct Window<'a> {
+    pub ws: Entity<Workspace>,
+    pub cx: &'a mut VisualTestContext,
 }
 
 impl Window<'_> {
-    fn read<R>(&mut self, f: impl FnOnce(&Workspace, &gpui::App) -> R) -> R {
+    pub fn read<R>(&mut self, f: impl FnOnce(&Workspace, &gpui::App) -> R) -> R {
         self.cx.update(|_, cx| f(self.ws.read(cx), cx))
     }
 
-    fn keys(&mut self, keys: &str) {
+    pub fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
     }
 
-    fn click(&mut self, button: &'static str) {
+    pub fn click(&mut self, button: &'static str) {
         let place = self.cx.debug_bounds(button).unwrap_or_else(|| panic!("falta {button}"));
         self.cx.simulate_click(place.center(), Default::default());
     }
