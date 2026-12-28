@@ -234,7 +234,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let saved = self.store.save_command(p.project, form.edit, &name, &line);
+        let verify = p.saved.iter().any(|c| Some(c.id) == form.edit && c.verify);
+        let saved = self.store.save_command(p.project, form.edit, &name, &line, verify);
         let id = match saved.and_then(|id| Ok((id, self.store.commands(p.project)?))) {
             Ok((id, list)) => {
                 p.saved = list;

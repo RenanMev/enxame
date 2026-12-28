@@ -8,11 +8,15 @@ use rusqlite::params;
 
 use crate::store::Store;
 
+pub mod proof;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Command {
     pub id: i64,
     pub name: String,
     pub line: String,
+    /// A pessoa disse que ele verifica o código: só então o resultado vale como prova.
+    pub verify: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,21 +27,36 @@ pub struct Suggestion {
     pub detail: String,
 }
 
+impl Suggestion {
+    /// O nome diz que é um teste que termina. Só adianta a marca no formulário.
+    pub fn looks_like_test(&self) -> bool {
+        let words: Vec<String> = self
+            .name
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+        has(&["test", "tests", "testar", "teste", "testes", "pytest"])
+            && !has(&["watch", "ui", "dev"])
+    }
+}
+
+fn read_command(r: &rusqlite::Row) -> rusqlite::Result<Command> {
+    Ok(Command { id: r.get(0)?, name: r.get(1)?, line: r.get(2)?, verify: r.get(3)? })
+}
+
 impl Store {
     pub fn commands(&self, project: i64) -> Result<Vec<Command>> {
-        let mut q = self
-            .db
-            .prepare("SELECT id, name, line FROM command WHERE project_id = ?1 ORDER BY id")?;
-        let rows = q.query_map([project], |r| {
-            Ok(Command { id: r.get(0)?, name: r.get(1)?, line: r.get(2)? })
-        })?;
+        let mut q = self.db.prepare(
+            "SELECT id, name, line, verify FROM command WHERE project_id = ?1 ORDER BY id",
+        )?;
+        let rows = q.query_map([project], read_command)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn command(&self, id: i64) -> Result<Option<Command>> {
-        let mut q = self.db.prepare("SELECT id, name, line FROM command WHERE id = ?1")?;
-        let mut rows =
-            q.query_map([id], |r| Ok(Command { id: r.get(0)?, name: r.get(1)?, line: r.get(2)? }))?;
+        let mut q = self.db.prepare("SELECT id, name, line, verify FROM command WHERE id = ?1")?;
+        let mut rows = q.query_map([id], read_command)?;
         Ok(rows.next().transpose()?)
     }
 
@@ -48,19 +67,25 @@ impl Store {
         id: Option<i64>,
         name: &str,
         line: &str,
+        verify: bool,
     ) -> Result<i64> {
         match id {
             Some(id) => {
                 self.db.execute(
-                    "UPDATE command SET name = ?2, line = ?3 WHERE id = ?1",
-                    params![id, name, line],
+                    "UPDATE command SET name = ?2, line = ?3, verify = ?4 WHERE id = ?1",
+                    params![id, name, line, verify],
                 )?;
+                // Sem a marca ele roda sem registrar nada, e a prova antiga enganaria se a
+                // marca voltasse.
+                if !verify {
+                    self.db.execute("DELETE FROM proof WHERE command_id = ?1", [id])?;
+                }
                 Ok(id)
             }
             None => {
                 self.db.execute(
-                    "INSERT INTO command (project_id, name, line) VALUES (?1, ?2, ?3)",
-                    params![project, name, line],
+                    "INSERT INTO command (project_id, name, line, verify) VALUES (?1, ?2, ?3, ?4)",
+                    params![project, name, line, verify],
                 )?;
                 Ok(self.db.last_insert_rowid())
             }
@@ -254,6 +279,13 @@ mod tests {
     }
 
     #[test]
+    fn only_tests_that_end_come_marked() {
+        let marked = |name: &str| suggestion(name, "x", "").looks_like_test();
+        assert!(marked("Testar") && marked("test:unit") && marked("tests"));
+        assert!(!marked("Rodar") && !marked("test:watch") && !marked("latest"));
+    }
+
+    #[test]
     fn cargo_make_and_python() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
@@ -289,10 +321,10 @@ mod tests {
         let store = Store::open(&dir.path().join("d.db")).unwrap();
         let a = store.add_project("a", Path::new("/a")).unwrap();
         let b = store.add_project("b", Path::new("/b")).unwrap();
-        let id = store.save_command(a.id, None, "Rodar", "npm run dev").unwrap();
-        store.save_command(b.id, None, "Outro", "make").unwrap();
-        store.save_command(a.id, Some(id), "Subir", "pnpm dev").unwrap();
-        let got = Command { id, name: "Subir".into(), line: "pnpm dev".into() };
+        let id = store.save_command(a.id, None, "Rodar", "npm run dev", false).unwrap();
+        store.save_command(b.id, None, "Outro", "make", false).unwrap();
+        store.save_command(a.id, Some(id), "Subir", "pnpm dev", true).unwrap();
+        let got = Command { id, name: "Subir".into(), line: "pnpm dev".into(), verify: true };
         assert_eq!(store.commands(a.id).unwrap(), vec![got.clone()]);
         assert_eq!(store.command(id).unwrap(), Some(got));
         store.remove_project(a.id).unwrap();
