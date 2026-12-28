@@ -246,6 +246,10 @@ impl Workspace {
         }
         cx.notify();
         if error.is_none() {
+            // Como na lista, vale o último dos agentes.
+            if let Some(last) = attempts.last() {
+                self.remember_harness(last.harness.clone(), cx);
+            }
             self.create_attempts(project, attempts, model, request, window, cx);
         }
         true

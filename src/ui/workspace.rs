@@ -526,6 +526,16 @@ impl Workspace {
         self.write_prefs(next, cx);
     }
 
+    /// A última escolha no formulário; sem ela, o que o terminal mais novo roda.
+    pub fn usual_harness(&self) -> Option<String> {
+        let newest = || self.tasks.iter().rev().map(|t| &t.harness).find(|h| *h != harness::FLOW);
+        self.saved.last_harness.as_ref().or_else(newest).cloned()
+    }
+
+    pub fn remember_harness(&mut self, id: String, cx: &mut Context<Self>) {
+        self.write_prefs(Prefs { last_harness: Some(id), ..self.saved.clone() }, cx);
+    }
+
     /// Espera um instante antes de gravar: redimensionar gera dezenas de mudanças.
     fn write_prefs(&mut self, next: Prefs, cx: &mut Context<Self>) {
         if next == self.saved {
@@ -722,8 +732,15 @@ impl Workspace {
         }
     }
 
+    /// Uma aba na pasta da tarefa; sem tarefa à frente, um shell no projeto.
     pub fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(task) = self.active_task().cloned() else { return };
+        let Some(task) = self.active_task().cloned() else {
+            match self.projects.first().map(|p| p.id) {
+                Some(project) => self.open_project_shell(project, window, cx),
+                None => self.open_add_project(window, cx),
+            }
+            return;
+        };
         self.page = Page::Task;
         let program = harness::shell();
         let (args, env) = self.short_prompt(&program, &task).unwrap_or_default();
@@ -760,6 +777,10 @@ impl Workspace {
         if let Err(e) = self.store.add_task(&mut task) {
             self.say(format!("O terminal não abriu: {e:#}"), true, cx);
             return;
+        }
+        // Um shell avulso não muda o agente que o formulário sugere.
+        if let Some(usual) = self.usual_harness() {
+            self.remember_harness(usual, cx);
         }
         let id = task.id;
         self.tasks.push(task);
@@ -1042,11 +1063,7 @@ impl Workspace {
             return;
         }
         let Some(task) = self.active_task().cloned() else {
-            if self.projects.is_empty() {
-                self.open_add_project(window, cx);
-            } else {
-                self.open_new_task(None, window, cx);
-            }
+            self.open_shell(window, cx);
             return;
         };
         if self.runs.contains_key(&task.id) {

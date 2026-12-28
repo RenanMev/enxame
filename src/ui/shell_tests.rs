@@ -10,7 +10,10 @@ use std::{
 use gpui::{prelude::*, Entity, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 
-use super::workspace::{Paths, Workspace};
+use super::{
+    modals::Modal,
+    workspace::{Paths, Workspace},
+};
 use crate::{
     git, harness,
     store::{Store, Task},
@@ -53,13 +56,17 @@ impl Home {
 
     /// Um projeto e um terminal nele, na pasta pedida.
     fn terminal(&self, project: &Path, dir: &Path) {
+        self.task(project, dir, harness::TERMINAL);
+    }
+
+    fn task(&self, project: &Path, dir: &Path, harness: &str) {
         let store = self.store();
         let project_id = store.add_project("loja", project).unwrap().id;
         let mut task = Task {
             id: 0,
             project_id,
             title: "Terminal".into(),
-            harness: harness::TERMINAL.into(),
+            harness: harness.into(),
             model: None,
             dir: dir.into(),
             branch: None,
@@ -297,4 +304,62 @@ fn a_missing_folder_only_warns(cx: &mut TestAppContext) {
     assert_eq!((w.tabs(), w.made()), (0, (0, 0, 0)));
     let said = w.read(|ws, _| ws.toast.clone().unwrap());
     assert!(said.error && said.text.contains("não existe mais"), "{}", said.text);
+}
+
+#[gpui::test]
+fn the_shortcut_works_with_nothing_open(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    home.project(&project);
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-t a");
+    w.wait(&format!("cwd={}", project.display()));
+    w.wait("a\n");
+    assert_eq!((w.tabs(), w.made()), (1, (1, 0, 0)));
+    // Com um terminal à frente, o mesmo atalho só acrescenta uma aba.
+    w.keys("ctrl-shift-t");
+    assert_eq!((w.tabs(), w.made()), (2, (1, 0, 0)));
+}
+
+#[gpui::test]
+fn without_projects_the_shortcut_asks_for_one(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-t");
+    assert!(w.read(|ws, _| matches!(ws.modal, Some(Modal::AddProject(_)))));
+    assert_eq!(w.made(), (0, 0, 0));
+}
+
+#[gpui::test]
+fn enter_on_the_first_screen_opens_the_shell(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    home.project(&project);
+
+    let mut w = home.open(cx);
+    assert!(w.cx.debug_bounds("abrir-shell").is_some());
+    w.keys("enter a");
+    w.wait(&format!("cwd={}", project.display()));
+    w.wait("a\n");
+    assert_eq!(w.made(), (1, 0, 0));
+}
+
+#[gpui::test]
+fn a_direct_shell_keeps_the_suggested_agent(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    home.task(&project, &project, "codex");
+
+    let mut w = home.open(cx);
+    // Vale também numa máquina sem o Codex.
+    w.cx.update(|_, cx| w.ws.update(cx, |ws, _| ws.installed = None));
+    w.click("shell-em-1");
+    w.keys("ctrl-shift-n");
+    let suggested = w.read(|ws, _| match &ws.modal {
+        Some(Modal::NewTask(form)) => form.harness.clone(),
+        _ => panic!("o formulário não abriu"),
+    });
+    assert_eq!(suggested, "codex");
+    assert_eq!(w.made(), (2, 0, 0));
 }
