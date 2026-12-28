@@ -552,6 +552,8 @@ impl Workspace {
             Some("Um fluxo precisa de um projeto com git e pelo menos um commit.".into())
         } else if let Some(name) = missing {
             Some(format!("{name} não está instalado, e este fluxo usa ele."))
+        } else if let Some(why) = flow.rival_loop(|id| self.harness(id)) {
+            Some(why)
         } else if form.needs_author && (author.0.is_empty() || !author.1.contains('@')) {
             Some("Diga o nome e o e-mail que assinam os commits.".into())
         } else {

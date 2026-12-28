@@ -38,6 +38,9 @@ pub struct Harness {
     /// Chaves de API que fariam o CLI cobrar por uso em vez da assinatura.
     pub api_env: Vec<String>,
     pub subscription_only: bool,
+    /// A pessoa diz que este agente já repete sozinho até a tarefa ficar pronta (um Ralph
+    /// dentro do próprio CLI). Dois controladores na mesma tarefa não têm limite certo.
+    pub own_loop: bool,
 }
 
 impl Default for Harness {
@@ -52,6 +55,7 @@ impl Default for Harness {
             prompt: PromptStyle::Positional,
             api_env: vec![],
             subscription_only: true,
+            own_loop: false,
         }
     }
 }
@@ -594,6 +598,19 @@ mod tests {
         assert!(h.unset_env().contains(&"ANTHROPIC_API_KEY".into()));
         h.subscription_only = false;
         assert!(!h.unset_env().contains(&"ANTHROPIC_API_KEY".into()));
+    }
+
+    #[test]
+    fn a_native_loop_is_declared_and_saved() {
+        assert!(builtin().iter().all(|h| !h.own_loop), "ninguém adivinha");
+        let old: Harness = serde_json::from_str(r#"{"id":"claude","command":"claude"}"#).unwrap();
+        assert!(!old.own_loop);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h.json");
+        let mut all = load(&file).unwrap();
+        all[0].own_loop = true;
+        save(&file, &all).unwrap();
+        assert!(load(&file).unwrap()[0].own_loop);
     }
 
     #[test]

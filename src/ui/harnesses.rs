@@ -182,7 +182,7 @@ impl Workspace {
             Some(None) if h.command.is_empty() => ("diga qual é o comando".into(), text()),
             Some(None) => ("não instalado".into(), coral()),
         };
-        let (id, id2) = (h.id.clone(), h.id.clone());
+        let (id, id2, id3) = (h.id.clone(), h.id.clone(), h.id.clone());
         let title = match &form.name {
             Some(name) => div().w(px(200.)).child(Input::new(name)).into_any_element(),
             None => div()
@@ -243,6 +243,26 @@ impl Workspace {
                                         })),
                                 )
                             })
+                            .child(
+                                div()
+                                    .id(key("repete-texto"))
+                                    .text_size(px(12.5))
+                                    .text_color(muted())
+                                    .tooltip(tip(
+                                        "Ligue se este agente tem o próprio Ralph Loop. O Enxame \
+                                         não começa outro por cima.",
+                                    ))
+                                    .child("Já repete sozinho"),
+                            )
+                            .child(Switch::new(key("repete")).checked(h.own_loop).on_click(
+                                cx.listener(move |this, on: &bool, _, cx| {
+                                    if let Some(h) = this.harnesses.iter_mut().find(|h| h.id == id3)
+                                    {
+                                        h.own_loop = *on;
+                                        this.save_harnesses(cx);
+                                    }
+                                }),
+                            ))
                             .when(form.name.is_some(), |d| {
                                 d.child(icon_button(
                                     key("apagar"),

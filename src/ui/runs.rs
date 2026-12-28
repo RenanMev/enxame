@@ -490,6 +490,10 @@ impl Workspace {
         let (Some(def), Some(place)) = (live.run.flow.step(step), live.run.place(step)) else {
             anyhow::bail!("a pasta desta etapa não existe mais");
         };
+        // A declaração pode ter mudado com o fluxo pausado ou andando.
+        if let Some(why) = live.run.flow.rival_loop(|id| self.harness(id)) {
+            anyhow::bail!(why);
+        }
         let (def, dir) = (def.clone(), place.dir.clone());
         if !dir.is_dir() {
             anyhow::bail!("a pasta {} não existe mais", dir.display());

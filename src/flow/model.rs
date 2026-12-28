@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::Harness;
+
 pub type StepId = u32;
 
 /// Largura de uma etapa no quadro e espaço padrão entre duas.
@@ -387,6 +389,19 @@ impl Flow {
             return Some("Escreva a tarefa: é o pedido que todas as etapas recebem.".into());
         }
         self.blocker().map(|p| format!("{} Corrija em Fluxos.", p.text(self)))
+    }
+
+    /// Um Ralph só pode ter um controlador: não começa com um agente que já repete sozinho.
+    /// Num fluxo comum ele pode trabalhar, porque ali ninguém mais repete a tarefa.
+    pub fn rival_loop(&self, harness: impl Fn(&str) -> Harness) -> Option<String> {
+        self.attempts?;
+        let agents = self.steps.iter().filter(|s| s.kind == Kind::Agent);
+        let rival = agents.map(|s| harness(&s.harness)).find(|h| h.own_loop)?;
+        Some(format!(
+            "{} já repete sozinho, como está em Agentes, e um Ralph repetiria por cima. Escolha \
+             outro agente ou use um fluxo comum.",
+            rival.name
+        ))
     }
 
     fn crossings(&self) -> usize {
@@ -1008,6 +1023,23 @@ mod tests {
         }
         let old: Flow = serde_json::from_str(r#"{"name":"x","steps":[],"attempts":3}"#).unwrap();
         assert_eq!(old.minutes, None);
+    }
+
+    #[test]
+    fn an_agent_with_its_own_loop_cannot_be_in_a_ralph() {
+        let agent = |own_loop| {
+            move |id: &str| Harness {
+                id: id.into(),
+                name: "Meu CLI".into(),
+                own_loop,
+                ..Default::default()
+            }
+        };
+        assert!(tested(3).rival_loop(agent(true)).unwrap().contains("Meu CLI"));
+        assert_eq!(tested(3).rival_loop(agent(false)), None);
+        for f in examples().into_iter().chain(agent_flows()) {
+            assert_eq!(f.rival_loop(agent(true)), None, "{}", f.name);
+        }
     }
 
     #[test]

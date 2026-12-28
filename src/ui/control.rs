@@ -454,6 +454,9 @@ impl Workspace {
                 return Err(format!("Escolha o fluxo com --fluxo. Há: {}.", known()));
             }
         };
+        if let Some(why) = found.flow.rival_loop(|id| self.harness(id)) {
+            return Err(why);
+        }
         let steps = found.flow.steps.iter();
         let missing = steps
             .filter(|s| matches!(s.kind, Kind::Agent | Kind::Join))
@@ -728,7 +731,8 @@ impl Workspace {
         let flow = self.flows.iter().find(|f| f.id == flow).context("o fluxo foi apagado")?;
         let request = board.flow_request(card);
         // O fluxo pode ter sido editado enquanto a cópia era preparada.
-        if let Some(why) = flow.flow.refuses(&request) {
+        let rival = || flow.flow.rival_loop(|id| self.harness(id));
+        if let Some(why) = flow.flow.refuses(&request).or_else(rival) {
             anyhow::bail!(why);
         }
         let run = Run::new(flow.flow.clone(), request, place.clone());
