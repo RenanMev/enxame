@@ -120,7 +120,13 @@ pub struct Flow {
     /// Se um agente pode mandar executar este fluxo por conta própria.
     #[serde(default)]
     pub agents: bool,
+    /// Só no Ralph: quantas tentativas cabem no total, contando a primeira. Sem valor, é
+    /// um fluxo comum e quem limita a volta é o `max_returns` de cada etapa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
 }
+
+pub const MAX_ATTEMPTS: u32 = 20;
 
 /// Um caminho paralelo. Vazio é o tronco; cada divisão acrescenta `/etapa.saída.número`.
 pub type Lane = String;
@@ -163,12 +169,16 @@ pub enum Problem {
     Endless(StepId),
     Loose(Vec<StepId>),
     NoText(StepId),
+    /// Um Ralph com um teto de tentativas que não existe.
+    Attempts,
+    /// Um Ralph que deixou de ser um agente e um teste.
+    Shape,
 }
 
 impl Problem {
     pub fn step(&self) -> Option<StepId> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::Attempts | Self::Shape => None,
             Self::Crossed(s) | Self::Open(s) | Self::Endless(s) | Self::NoText(s) => Some(*s),
             Self::Loose(all) => all.first().copied(),
         }
@@ -191,6 +201,10 @@ impl Problem {
             }
             Self::Endless(s) => format!("“{}” está numa volta que nunca termina.", name(s)),
             Self::NoText(s) => format!("Falta o comando de “{}”.", name(s)),
+            Self::Attempts => format!("Escolha de 1 a {MAX_ATTEMPTS} tentativas no total."),
+            Self::Shape => "Um Ralph é a tarefa, um agente que altera arquivos e um teste que \
+                            devolve para ele. Para outras etapas, crie um fluxo comum."
+                .into(),
             Self::Loose(all) if all.len() == 1 => {
                 format!("“{}” não está ligada ao fluxo.", name(&all[0]))
             }
@@ -207,7 +221,11 @@ pub struct Analysis {
 
 impl Flow {
     pub fn empty(name: &str) -> Self {
-        Self { name: name.into(), steps: vec![Step::new(1, Kind::Start, 0., 40.)], agents: false }
+        Self {
+            name: name.into(),
+            steps: vec![Step::new(1, Kind::Start, 0., 40.)],
+            ..Default::default()
+        }
     }
 
     pub fn step(&self, id: StepId) -> Option<&Step> {
@@ -289,7 +307,35 @@ impl Flow {
         if !loose.is_empty() {
             out.problems.push(Problem::Loose(loose));
         }
+        if let Some(attempts) = self.attempts {
+            if !(1..=MAX_ATTEMPTS).contains(&attempts) {
+                out.problems.push(Problem::Attempts);
+            }
+            if !self.is_agent_and_test() {
+                out.problems.push(Problem::Shape);
+            }
+        }
         out
+    }
+
+    /// Tarefa, um agente que escreve e um comando que devolve para ele e, se passar, encerra.
+    fn is_agent_and_test(&self) -> bool {
+        let only = |kind| {
+            let mut all = self.steps.iter().filter(move |s| s.kind == kind);
+            all.next().filter(|_| all.next().is_none())
+        };
+        let (Some(start), Some(agent), Some(test)) =
+            (only(Kind::Start), only(Kind::Agent), only(Kind::Command))
+        else {
+            return false;
+        };
+        self.steps.len() == 3
+            && agent.writes
+            && !agent.review
+            && start.targets(Exit::Next) == [agent.id]
+            && agent.targets(Exit::Next) == [test.id]
+            && test.targets(Exit::Ok).is_empty()
+            && test.targets(Exit::No) == [agent.id]
     }
 
     /// Tira as etapas sem entrada ou sem saída até não sobrar nenhuma; o que resta é uma volta.
@@ -322,6 +368,14 @@ impl Flow {
     /// O que impede o fluxo de começar.
     pub fn blocker(&self) -> Option<Problem> {
         self.analyze().problems.into_iter().find(Problem::blocks)
+    }
+
+    /// Por que este fluxo não pode começar com este pedido.
+    pub fn refuses(&self, request: &str) -> Option<String> {
+        if request.trim().is_empty() {
+            return Some("Escreva a tarefa: é o pedido que todas as etapas recebem.".into());
+        }
+        self.blocker().map(|p| format!("{} Corrija em Fluxos.", p.text(self)))
     }
 
     fn crossings(&self) -> usize {
@@ -605,6 +659,7 @@ pub fn examples() -> Vec<Flow> {
                 pr(4, col(3.), 40.),
             ],
             agents: false,
+            attempts: None,
         },
         Flow {
             name: "Corrigir bug com testes".into(),
@@ -632,6 +687,7 @@ pub fn examples() -> Vec<Flow> {
                 pr(5, col(4.), 40.),
             ],
             agents: false,
+            attempts: None,
         },
         Flow {
             name: "Dividir e juntar".into(),
@@ -669,8 +725,39 @@ pub fn examples() -> Vec<Flow> {
                 ),
             ],
             agents: false,
+            attempts: None,
         },
     ]
+}
+
+/// Um agente e um teste, repetidos até o teste passar ou as tentativas acabarem. O comando
+/// nasce vazio: quem usa escolhe o que prova que a tarefa está pronta.
+pub fn ralph() -> Flow {
+    let col = |n: f32| n * (WIDTH + GAP);
+    let step = |id, kind, x, links: &[(Exit, StepId)]| Step {
+        links: links.iter().map(|(e, t)| (*e, vec![*t])).collect(),
+        ..Step::new(id, kind, x, 40.)
+    };
+    Flow {
+        name: "Ralph".into(),
+        steps: vec![
+            step(1, Kind::Start, 0., &[(Exit::Next, 2)]),
+            Step {
+                name: "Fazer".into(),
+                text: "Implemente a tarefa e faça commits pequenos. Um teste roda depois do seu \
+                       aviso e é ele que decide se acabou."
+                    .into(),
+                ..step(2, Kind::Agent, col(1.), &[(Exit::Next, 3)])
+            },
+            Step {
+                name: "Teste".into(),
+                text: String::new(),
+                ..step(3, Kind::Command, col(2.), &[(Exit::No, 2)])
+            },
+        ],
+        agents: false,
+        attempts: Some(3),
+    }
 }
 
 /// Os que o agente pode executar numa tarefa do quadro. Nenhum sobe PR: quem pediu junta.
@@ -691,7 +778,7 @@ pub fn agent_flows() -> Vec<Flow> {
                 step.links.insert(No, vec![maker]);
             }
         }
-        Flow { name: name.into(), steps: all, agents: true }
+        Flow { name: name.into(), steps: all, agents: true, attempts: None }
     };
     let step = |id, name: &str, text: &str| Step {
         name: name.into(),
@@ -863,5 +950,62 @@ mod tests {
         assert_eq!(bug.step(5).unwrap().targets(Exit::No), [3]);
         assert_eq!(bug.step(4).unwrap().targets(Exit::Ok), [5]);
         assert!(examples().iter().all(|f| !f.agents), "os que sobem PR não são do agente");
+    }
+
+    fn tested(attempts: u32) -> Flow {
+        let mut f = ralph();
+        f.attempts = Some(attempts);
+        f.step_mut(3).unwrap().text = "cargo test".into();
+        f
+    }
+
+    #[test]
+    fn a_ralph_only_starts_with_a_test_and_a_request() {
+        assert_eq!(ralph().analyze().problems, vec![Problem::NoText(3)], "a pessoa escolhe");
+        let mut blank = ralph();
+        blank.step_mut(3).unwrap().text = " \n ".into();
+        assert_eq!(blank.blocker(), Some(Problem::NoText(3)));
+        assert!(blank.refuses("frete").unwrap().contains("Falta o comando"));
+
+        assert_eq!(tested(3).refuses("frete"), None);
+        assert!(tested(3).refuses(" \n").unwrap().contains("Escreva a tarefa"));
+    }
+
+    #[test]
+    fn a_ralph_needs_at_least_one_attempt() {
+        for ok in [1, 3, MAX_ATTEMPTS] {
+            assert_eq!(tested(ok).analyze().problems, vec![], "{ok}");
+        }
+        for bad in [0, MAX_ATTEMPTS + 1] {
+            assert_eq!(tested(bad).blocker(), Some(Problem::Attempts), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_ralph_is_one_agent_and_one_test() {
+        let broken: [fn(&mut Flow); 6] = [
+            |f| assert!(f.add(Kind::Human, Some((3, Exit::Ok)), None).is_ok()),
+            |f| assert!(f.add(Kind::Agent, None, None).is_ok()),
+            |f| f.unlink(3, Exit::No, 2),
+            |f| f.step_mut(2).unwrap().writes = false,
+            |f| f.step_mut(2).unwrap().review = true,
+            |f| assert!(f.remove(2)),
+        ];
+        for (i, change) in broken.iter().enumerate() {
+            let mut f = tested(3);
+            change(&mut f);
+            assert!(f.analyze().problems.contains(&Problem::Shape), "{i}");
+            assert!(f.refuses("frete").is_some(), "{i}");
+        }
+    }
+
+    #[test]
+    fn the_limit_of_attempts_survives_json_and_old_flows_have_none() {
+        let text = serde_json::to_string(&tested(1)).unwrap();
+        assert_eq!(serde_json::from_str::<Flow>(&text).unwrap(), tested(1));
+
+        let old: Flow = serde_json::from_str(r#"{"name":"x","steps":[]}"#).unwrap();
+        assert_eq!(old.attempts, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("attempts"));
     }
 }

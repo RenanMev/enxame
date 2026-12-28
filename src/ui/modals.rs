@@ -432,12 +432,10 @@ impl Workspace {
             .filter(|s| matches!(s.kind, Kind::Agent | Kind::Join))
             .find(|s| !self.is_installed(&s.harness))
             .map(|s| self.harness(&s.harness).name);
-        let error = if request.is_empty() {
-            Some("Escreva a tarefa: é o pedido que todas as etapas recebem.".to_string())
+        let error = if let Some(why) = flow.refuses(&request) {
+            Some(why)
         } else if !form.can_isolate {
             Some("Um fluxo precisa de um projeto com git e pelo menos um commit.".into())
-        } else if let Some(problem) = flow.blocker() {
-            Some(format!("{} Corrija em Fluxos.", problem.text(&flow)))
         } else if let Some(name) = missing {
             Some(format!("{name} não está instalado, e este fluxo usa ele."))
         } else if form.needs_author && (author.0.is_empty() || !author.1.contains('@')) {

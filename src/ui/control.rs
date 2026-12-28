@@ -726,7 +726,12 @@ impl Workspace {
         let card = board.may_run(number).map_err(anyhow::Error::msg)?;
         let doing = board.column_for(kanban::Role::Doing).context("falta uma coluna no quadro")?;
         let flow = self.flows.iter().find(|f| f.id == flow).context("o fluxo foi apagado")?;
-        let run = Run::new(flow.flow.clone(), board.flow_request(card), place.clone());
+        let request = board.flow_request(card);
+        // O fluxo pode ter sido editado enquanto a cópia era preparada.
+        if let Some(why) = flow.flow.refuses(&request) {
+            anyhow::bail!(why);
+        }
+        let run = Run::new(flow.flow.clone(), request, place.clone());
         let task = Task {
             id: 0,
             project_id: caller.project_id,
