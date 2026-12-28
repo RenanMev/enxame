@@ -159,10 +159,16 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         // `echo` no lugar do app mostra os argumentos como chegariam.
         prepare_with("/bin/echo", &dir, 7, 1).unwrap();
-        let out = std::process::Command::new(command_path(&dir, 7))
-            .args(["1", "terminou", "a  b"])
-            .output()
-            .unwrap();
+        // O fork de outro teste pode segurar por um instante o arquivo recém-escrito.
+        let out = loop {
+            let mut cmd = std::process::Command::new(command_path(&dir, 7));
+            match cmd.args(["1", "terminou", "a  b"]).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                out => break out.unwrap(),
+            }
+        };
         let want = format!("avisar {} 7 1 terminou a  b\n", dir.display());
         assert_eq!(String::from_utf8_lossy(&out.stdout), want);
     }
