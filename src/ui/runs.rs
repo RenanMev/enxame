@@ -801,7 +801,7 @@ impl Workspace {
                 let mark = tab
                     .step
                     .and_then(|s| state_look(live, s))
-                    .map(|(c, f, _)| dot(DOT, c, f))
+                    .map(|(color, filled, said)| tab_mark(color, filled, said))
                     .or_else(|| self.render_command_mark(&tab.view, cx));
                 tab_box(("aba", i), on)
                     .pr(px(4.))

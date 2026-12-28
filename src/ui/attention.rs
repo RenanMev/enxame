@@ -457,9 +457,18 @@ impl Workspace {
                 .then(|| self.quiet_of(id, cx))
                 .flatten()
                 .filter(|q| *q >= STALE);
-            let (text, color) = match idle {
-                Some(q) => (format!("parado há {}", elapsed(q)), coral()),
-                None => (elapsed(since.elapsed()), faint()),
+            // A cor do ponto não basta: o que pede atenção vem escrito.
+            let word = if self.runs.contains_key(&id) {
+                matches!(status, Status::NeedsReply | Status::Done)
+                    .then(|| status_label(Some(*status)).to_string())
+            } else {
+                origin_badge(self.origin(id, cx), self.sidebar_width < 250.).map(String::from)
+            };
+            let time = elapsed(since.elapsed());
+            let (text, color) = match (idle, word) {
+                (Some(q), _) => (format!("parado há {}", elapsed(q)), coral()),
+                (None, Some(word)) => (format!("{word} · {time}"), muted()),
+                (None, None) => (time, faint()),
             };
             out.push(
                 div()

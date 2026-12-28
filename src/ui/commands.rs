@@ -381,15 +381,16 @@ impl Workspace {
         &self,
         view: &Entity<TerminalView>,
         cx: &gpui::App,
-    ) -> Option<gpui::Div> {
+    ) -> Option<AnyElement> {
         if !self.commands.is_command(view.entity_id()) {
             return None;
         }
-        Some(match view.read(cx).status() {
-            Status::Exited(0) => dot(DOT, green(), true),
-            Status::Exited(_) => dot(DOT, coral(), true),
-            _ => dot(DOT, muted(), false),
-        })
+        let (color, filled, said) = match view.read(cx).status() {
+            Status::Exited(0) => (green(), true, "terminou bem".into()),
+            Status::Exited(code) => (coral(), true, format!("falhou com código {code}")),
+            _ => (muted(), false, "rodando".into()),
+        };
+        Some(tab_mark(color, filled, said))
     }
 
     /// Embaixo do terminal de um comando que terminou.

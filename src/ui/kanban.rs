@@ -541,7 +541,7 @@ impl Workspace {
                 .text_size(px(12.))
                 .text_color(muted())
                 .hover(|s| s.bg(selected()).text_color(text()))
-                .tooltip(tip(format!("Ir para o terminal: {}", status_label(status))))
+                .tooltip(tip(format!("Ir para o terminal: {}", self.status_text(t.id, cx))))
                 .map(|d| match live {
                     true => d.child(motion::live_mark(status, awake)),
                     false => d.children(

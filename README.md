@@ -183,7 +183,7 @@ Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo
 
 ## Limites conhecidos
 
-- O estado do agente (trabalhando, precisa de você, terminou) é deduzido do que aparece no terminal, então pode errar.
+- O estado do agente é deduzido do que aparece no terminal, então pode errar. “Pausa estimada” só quer dizer que ele parou de escrever: num fluxo, uma etapa só termina com o aviso do agente, o teste ou a sua decisão.
 - Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree. Num fluxo, o campo **Preparo** pode copiá-los ou instalar tudo.
 - Juntar o PR ou fazer o merge da branch continua com você.
 

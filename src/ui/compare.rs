@@ -747,7 +747,7 @@ impl Workspace {
                             .gap(px(10.))
                             .text_size(px(12.))
                             .text_color(faint())
-                            .child(status_label(status))
+                            .child(self.status_text(id, cx))
                             .child(count)
                             .child(stat(added, removed)),
                     ),
