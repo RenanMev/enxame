@@ -134,7 +134,7 @@ impl Workspace {
                 Box::new(CommitChanges),
             ),
             ("Abrir no editor", "Ctrl Shift Y", Lucide::SquarePen, Box::new(OpenInEditor)),
-            ("Nova aba neste terminal", "Ctrl Shift T", Lucide::SquareTerminal, Box::new(NewShell)),
+            ("Abrir shell", "Ctrl Shift T", Lucide::SquareTerminal, Box::new(NewShell)),
             (
                 "Fila: escrever o próximo pedido",
                 "Ctrl Shift L",

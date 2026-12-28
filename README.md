@@ -38,7 +38,7 @@ packaging/deb.sh   # gera dist/*.deb
 | Ctrl Shift G | Commitar (abre as alterações na mensagem) |
 | Ctrl Shift Y | Abrir no editor o arquivo das alterações |
 | Ctrl Shift L | Fila de pedidos do agente |
-| Ctrl Shift T | Nova aba no mesmo terminal |
+| Ctrl Shift T | Abrir shell: nova aba no terminal atual ou, sem nenhum aberto, um shell no projeto |
 | Ctrl Shift W | Fechar aba |
 | Ctrl Shift X / Z | Dividir a tela à direita / embaixo (de novo desfaz) |
 | Alt ← → ↑ ↓ | Trocar de painel, com a tela dividida |
@@ -74,6 +74,7 @@ Dois cliques num arquivo ou numa linha abrem o editor (VS Code, Cursor, Zed, VSC
 
 ## Começar um terminal
 
+- **Shell direto**: passe o mouse no projeto, na barra lateral, e clique em **Abrir shell neste projeto**. Ele abre na pasta do projeto, com ou sem git, sem formulário e sem worktree. Para escolher agente, modelo ou cópia própria, use **Novo terminal** (Ctrl Shift N).
 - **Comparar agentes** (ou Ctrl clique num segundo agente): o mesmo pedido vai para vários, cada um no seu worktree, e cada um consome a própria assinatura. **Comparar** mostra as tentativas lado a lado; “Ficar com esta” guarda a escolha, e remover as outras passa pela confirmação de sempre.
 - **De uma issue**: lista as issues abertas pelo [`gh`](https://cli.github.com) (com `gh auth login` feito) e preenche nome, branch e pedido. Nada é enviado sem você mandar. O texto da issue vai delimitado, como descrição do problema.
 - **Pedidos salvos**: quatro vêm prontos; dá para criar, editar e apagar. Nada é enviado por cima de uma pergunta aberta ou de um rascunho.
