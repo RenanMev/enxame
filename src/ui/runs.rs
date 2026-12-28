@@ -139,6 +139,7 @@ impl Workspace {
             run.pause();
             self.runs.insert(task, LiveRun::new(run, window, cx));
         }
+        self.lost_runs = self.store.unreadable_runs()?.into_iter().collect();
         Ok(())
     }
 
@@ -967,6 +968,24 @@ impl Workspace {
             }
             None => self.render_overview(task, live, cx),
         }
+    }
+
+    /// No lugar do quadro, quando o andamento gravado não dá para ler.
+    pub fn render_lost_run(&self, task: i64) -> Option<AnyElement> {
+        let why = self.lost_runs.get(&task)?;
+        let dir = self.any_task(task).map(|t| t.dir.display().to_string()).unwrap_or_default();
+        let text = format!(
+            "Não consegui ler o andamento deste fluxo: {why}. Ele continua no banco, sem \
+             mudança, e nada foi iniciado. O trabalho está em {dir}."
+        );
+        Some(
+            div()
+                .size_full()
+                .p(px(24.))
+                .debug_selector(|| "andamento-ilegivel".into())
+                .child(paragraph("Andamento ilegível", text))
+                .into_any_element(),
+        )
     }
 
     /// O quadro num painel que não passa por `active_tab`.

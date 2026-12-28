@@ -183,6 +183,14 @@ impl Store {
         Ok(out)
     }
 
+    /// As tarefas cujo andamento não dá para ler, e por quê. Ele continua intacto no banco.
+    pub fn unreadable_runs(&self) -> Result<Vec<(i64, String)>> {
+        let bodies = self.run_bodies()?.into_iter();
+        Ok(bodies
+            .filter_map(|(id, b)| Some((id, Run::from_saved(&b).err()?.to_string())))
+            .collect())
+    }
+
     fn run_bodies(&self) -> Result<Vec<(i64, String)>> {
         let mut q = self.db.prepare("SELECT task_id, body FROM flow_run")?;
         let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -287,6 +295,8 @@ fn path(row: &Row, index: usize) -> rusqlite::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::flow::{
         engine::{Event, Place},
@@ -357,6 +367,113 @@ mod tests {
         let read = store.runs().unwrap().remove(0).1;
         assert_eq!(read.attempt(), Some((2, 3)));
         assert!(!bodies(&store).contains("SEGREDO"));
+    }
+
+    #[test]
+    fn opening_twice_keeps_the_attempts_and_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dados.db");
+        let (store, task) = with_task(&file);
+        let mut run = ralph_run();
+        run.start();
+        fail(&mut run, "um");
+        fail(&mut run, "dois");
+        run.on(Event::Clock { ran: Duration::from_secs(90) });
+        let left = run.remaining();
+        assert!(left.is_some());
+        store.save_run(task, &run).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let store = Store::open(&file).unwrap();
+            let (id, mut run) = store.runs().unwrap().remove(0);
+            run.pause();
+            assert_eq!((id, run.attempt(), run.remaining()), (task, Some((3, 3)), left));
+            store.save_run(task, &run).unwrap();
+        }
+    }
+
+    /// O app cai depois de abrir o terminal e antes de gravar que ele abriu.
+    #[test]
+    fn a_crash_between_sending_and_confirming_shows_in_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dados.db");
+        let (store, task) = with_task(&file);
+        let mut run = ralph_run();
+        run.start();
+        store.save_run(task, &run).unwrap();
+        drop(store);
+        let sent = |store: &Store| {
+            let run = store.runs().unwrap().remove(0).1;
+            let dispatch = run.steps[&2].dispatch.clone().unwrap();
+            (dispatch.round, dispatch.sent)
+        };
+        let store = Store::open(&file).unwrap();
+        assert_eq!(sent(&store), (1, false));
+        run.on(Event::Sent { step: 2, round: 1, process: None });
+        store.save_run(task, &run).unwrap();
+        drop(store);
+        assert_eq!(sent(&Store::open(&file).unwrap()), (1, true));
+    }
+
+    #[test]
+    fn an_older_database_keeps_its_flows_and_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dados.db");
+        let step = |state: &str, round: u32| {
+            format!(
+                r#"{{"state":"{state}","round":{round},"returns":0,"reminded":false,
+                "nagged":false,"received":"","summary":"","note":"","undelivered":false,
+                "arrived":{{}},"merged":0,"resolving":false}}"#
+            )
+        };
+        let flow = r#"{"name":"antigo","agents":false,"steps":[
+            {"id":1,"kind":"start","links":{"next":[2]}},
+            {"id":2,"kind":"agent","name":"Fazer"}]}"#;
+        let body = format!(
+            r#"{{"flow":{flow},"request":"frete",
+            "places":{{"":{{"dir":"/w/raiz","branch":"enxame/raiz","base":"aaaa"}}}},
+            "steps":{{"1":{},"2":{}}},"progress":"running"}}"#,
+            step("done", 0),
+            step("working", 1)
+        );
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TABLE project (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
+             CREATE TABLE task (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, title TEXT NOT NULL,
+                harness TEXT NOT NULL, dir TEXT NOT NULL, branch TEXT, base_commit TEXT);
+             CREATE TABLE flow (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE flow_run (task_id INTEGER PRIMARY KEY REFERENCES task(id) ON DELETE CASCADE,
+                body TEXT NOT NULL);
+             INSERT INTO project VALUES (1, 'loja', '/tmp/loja');
+             INSERT INTO task VALUES (1, 1, 'Antiga', 'fluxo', '/w/raiz', NULL, NULL);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO flow VALUES (7, ?1)", [flow]).unwrap();
+        db.execute("INSERT INTO flow_run VALUES (1, ?1)", [&body]).unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let store = Store::open(&file).unwrap();
+            assert!(store.flows().unwrap().iter().any(|f| f.id == 7 && f.flow.name == "antigo"));
+            let (id, run) = store.runs().unwrap().remove(0);
+            assert_eq!((id, run.round(2), run.version), (1, 1, 0));
+            assert_eq!(run.steps[&2].dispatch, None);
+            assert_eq!(bodies(&store), body, "ler não reescreve o que já está limpo");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_run_stays_intact_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task) = with_task(&dir.path().join("dados.db"));
+        let mut newer = ralph_run();
+        newer.version = crate::flow::engine::FORMAT + 1;
+        for body in ["{pela metade".to_string(), serde_json::to_string(&newer).unwrap()] {
+            store.db.execute("DELETE FROM flow_run", []).unwrap();
+            store.db.execute("INSERT INTO flow_run VALUES (?1, ?2)", params![task, body]).unwrap();
+            assert!(store.runs().unwrap().is_empty());
+            assert_eq!(store.unreadable_runs().unwrap()[0].0, task);
+            assert_eq!(bodies(&store), body);
+        }
     }
 
     fn with_task(file: &Path) -> (Store, i64) {
