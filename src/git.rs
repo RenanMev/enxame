@@ -256,6 +256,13 @@ fn flow_file(path: &Path, name: &str) -> bool {
             .is_some_and(|(step, round)| number(step) && number(round))
 }
 
+/// Se tudo que há na branch já está no que esta pasta tem em commit.
+pub fn contains(dir: &Path, branch: &str) -> Result<bool> {
+    let tip = git(dir, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+    let both = git(dir, &["merge-base", "HEAD", tip.trim()])?;
+    Ok(both.trim() == tip.trim())
+}
+
 pub fn uncommitted_count(path: &Path) -> Result<usize> {
     let out = git(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"])?;
     Ok(out.split('\0').filter(|s| !s.is_empty()).count())
@@ -569,8 +576,11 @@ mod tests {
         commit(&a.path, "a.txt", "dois\n");
         commit(&b.path, "b.txt", "outro\n");
         assert_eq!(joined(&a.path, &b.path), None);
+        assert!(!contains(&b.path, &a.branch).unwrap());
         git(&b.path, &["merge", "-q", "--no-edit", &a.branch]).unwrap();
         assert_eq!(joined(&a.path, &b.path), Some(HashSet::new()));
+        assert!(contains(&b.path, &a.branch).unwrap());
+        assert!(contains(&b.path, "enxame/nao-existe").is_err());
         assert_eq!(joined(&b.path, &a.path), None);
         std::fs::write(a.path.join("a.txt"), "três\n").unwrap();
         assert_eq!(joined(&a.path, &b.path), Some(HashSet::from(["a.txt".into()])));

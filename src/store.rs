@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, Row};
 
 use crate::flow::{
     engine::Run,
-    model::{examples, Flow},
+    model::{agent_flows, examples, Flow},
 };
 
 mod extras;
@@ -127,6 +127,11 @@ impl Store {
         // Só na primeira vez: um exemplo apagado não volta.
         if !had_flows {
             for flow in examples() {
+                store.add_flow(&flow)?;
+            }
+        }
+        if kanban::link_flows(&tx)? {
+            for flow in agent_flows() {
                 store.add_flow(&flow)?;
             }
         }
@@ -309,7 +314,11 @@ mod tests {
         assert_eq!(store.tasks().unwrap(), vec![t.clone()]);
         assert_eq!(store.projects().unwrap()[0].setup, "npm install");
         let flows = store.flows().unwrap();
-        assert_eq!(flows.len(), examples().len() - 1, "o exemplo apagado não volta");
+        assert_eq!(
+            flows.len(),
+            examples().len() + agent_flows().len() - 1,
+            "o exemplo apagado não volta"
+        );
         assert_eq!(flows[0], flow);
         assert_eq!(store.runs().unwrap(), vec![(t.id, run)]);
         store.remove_project(p.id).unwrap();

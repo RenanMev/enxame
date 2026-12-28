@@ -155,6 +155,15 @@ Com `-g`, ela vale para todos os seus projetos. `npx skills update enxame` atual
 
 A skill orienta, mas não obriga. Para garantir a ordem das etapas, use um fluxo.
 
+### O agente que pilota
+
+Com o quadro ligado, um agente num terminal com cópia própria pode mandar um fluxo fazer cada tarefa: `enxame tarefa executar 3 --fluxo Bug`. Os ajudantes aparecem embaixo dele na barra, com a etapa em que estão.
+
+- Na primeira vez o Enxame pergunta. "Deixar abrir" vale para até 3 ajudantes ao mesmo tempo, até você cancelar na linha dele ou fechar o terminal.
+- Só os fluxos com "Agentes podem usar" ligado servem. Simples, Bug e Completo já vêm assim, e nenhum sobe PR.
+- Na tarefa, você pode escolher o fluxo ou deixar o agente escolher.
+- Ele junta cada trabalho na própria branch, e o Enxame confere no git antes de liberar o que dependia daquilo. Dar por feito, juntar na branch principal e abrir PR continuam com você.
+
 ## Conflitos, comandos e arquivo
 
 - Quando dois terminais do mesmo projeto mudam o mesmo arquivo, cada linha da barra lateral ganha um sinal, e o painel de alterações diz quem mais mexe nele. O triângulo coral quer dizer que os trechos se sobrepõem, ou que um dos dois criou, apagou ou trocou o arquivo inteiro. Só se compara quando os dois partiram do mesmo commit. Terminais na mesma pasta não contam.

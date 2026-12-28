@@ -194,6 +194,8 @@ pub struct Workspace {
     pub installed: Option<HashMap<String, PathBuf>>,
     pub projects: Vec<Project>,
     pub tasks: Vec<Task>,
+    /// Cada terminal aberto por um agente, e quem o abriu.
+    pub openers: HashMap<i64, i64>,
     pub terminals: HashMap<i64, Terminals>,
     pub totals: HashMap<i64, (usize, usize)>,
     pub active: Option<i64>,
@@ -288,6 +290,7 @@ impl Workspace {
             tasks,
             terminals: HashMap::new(),
             totals: HashMap::new(),
+            openers: HashMap::new(),
             active,
             page: Page::Task,
             modal: None,
@@ -333,6 +336,7 @@ impl Workspace {
         };
         this.detect(cx);
         this.watch_guests(cx);
+        this.load_openers();
         this.load_boards(cx);
         this.load_totals(cx);
         if this.changes_open {
@@ -446,8 +450,25 @@ impl Workspace {
     pub fn ordered_tasks(&self) -> Vec<i64> {
         self.projects
             .iter()
-            .flat_map(|p| self.tasks.iter().filter(move |t| t.project_id == p.id).map(|t| t.id))
+            .flat_map(|p| self.tasks_in(p.id).into_iter().map(|(t, _)| t.id))
             .collect()
+    }
+
+    /// Os terminais de um projeto, com cada ajudante logo abaixo de quem o abriu.
+    pub fn tasks_in(&self, project: i64) -> Vec<(&Task, bool)> {
+        let all: Vec<_> = self.tasks.iter().filter(|t| t.project_id == project).collect();
+        // Sem quem o abriu na lista, o ajudante fica como os outros.
+        let opener = |t: &Task| {
+            let by = self.openers.get(&t.id)?;
+            all.iter().any(|o| o.id == *by).then_some(*by)
+        };
+        let mut out = vec![];
+        for t in all.iter().filter(|t| opener(t).is_none()) {
+            out.push((*t, false));
+            let helpers = all.iter().filter(|h| opener(h) == Some(t.id));
+            out.extend(helpers.map(|h| (*h, true)));
+        }
+        out
     }
 
     /// Os terminais à vista na barra lateral: são eles que Alt com número alcança.

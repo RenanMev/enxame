@@ -30,6 +30,7 @@ pub struct CardForm {
     body: Entity<TextareaState>,
     criteria: Entity<TextareaState>,
     needs: Entity<InputState>,
+    flow: Option<i64>,
     /// Apagar pede um segundo clique.
     deleting: bool,
     error: Option<SharedString>,
@@ -97,6 +98,7 @@ impl Workspace {
             body,
             criteria,
             needs,
+            flow: card.flow,
             deleting: false,
             error: None,
             _sub: sub,
@@ -109,7 +111,7 @@ impl Workspace {
     fn save_card_form(&mut self, cx: &mut Context<Self>) -> Option<i64> {
         let project = self.kanban.project;
         let Some(Modal::Card(form)) = &self.modal else { return None };
-        let (number, column) = (form.number, form.column);
+        let (number, column, flow) = (form.number, form.column, form.flow);
         let moved = form.from != column;
         let title = kanban::title(&form.title.read(cx).value());
         let body = form.body.read(cx).value().trim().to_string();
@@ -131,7 +133,8 @@ impl Workspace {
             }
         };
         let old = number.and_then(|n| board.card(n)).cloned();
-        let new = Card { title, body, criteria, needs, column, ..old.clone().unwrap_or_default() };
+        let new =
+            Card { title, body, criteria, needs, column, flow, ..old.clone().unwrap_or_default() };
         let saved = match &old {
             Some(old) => self.store.save_card(project, &new).map(|_| old.number),
             None if number.is_some() => Err(anyhow::anyhow!("a tarefa foi apagada")),
@@ -193,8 +196,31 @@ impl Workspace {
             )
         });
         let columns: Vec<_> = columns.collect();
+        let flows = self.flows.iter().filter(|f| f.flow.agents || form.flow == Some(f.id));
+        let flows = flows.map(|f| (Some(f.id), f.flow.name.clone()));
+        let flows: Vec<_> = std::iter::once((None, "O agente escolhe".to_string()))
+            .chain(flows)
+            .map(|(id, name)| {
+                chip(("com-fluxo", id.unwrap_or(0) as u64), id == form.flow).child(name).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(Modal::Card(form)) = &mut this.modal {
+                            form.flow = id;
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
+            .collect();
         let block = |label: &'static str, field: AnyElement| {
             div().flex().flex_col().gap(px(6.)).child(field_label(label)).child(field)
+        };
+        // Ao lado, e não em cima: a janela tem de caber numa tela baixa.
+        let beside = |label: &'static str, chips: Vec<_>| {
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(field_label(label).flex_none().w(px(48.)).pt(px(6.)))
+                .child(div().flex_1().min_w_0().flex().flex_wrap().gap(px(4.)).children(chips))
         };
         let owner = card.and_then(|c| c.task).and_then(|t| self.any_task(t));
         let notes = card.map(|c| c.notes.as_slice()).unwrap_or_default();
@@ -229,7 +255,7 @@ impl Workspace {
                 },
             ))
             .child(block("Título", Input::new(&form.title).into_any_element()))
-            .child(block("Descrição", Textarea::new(&form.body).h(px(76.)).into_any_element()))
+            .child(block("Descrição", Textarea::new(&form.body).h(px(60.)).into_any_element()))
             .child(block(
                 "Está pronta quando",
                 Textarea::new(&form.criteria).h(px(56.)).into_any_element(),
@@ -250,16 +276,14 @@ impl Workspace {
                             .min_w_0()
                     })),
             )
-            .child(block(
-                "Coluna",
-                div().flex().flex_wrap().gap(px(4.)).children(columns).into_any_element(),
-            ))
+            .child(beside("Fluxo", flows))
+            .child(beside("Coluna", columns))
             .when(!notes.is_empty(), |d| {
                 d.child(block(
                     "Anotações",
                     div()
                         .id("anotacoes")
-                        .max_h(px(130.))
+                        .max_h(px(84.))
                         .overflow_y_scroll()
                         .p(px(10.))
                         .rounded(px(6.))

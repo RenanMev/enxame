@@ -1,5 +1,7 @@
 //! Quais terminais um agente abriu, com a confirmação da pessoa.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
@@ -29,15 +31,12 @@ impl Store {
         Ok(self.db.prepare("SELECT 1 FROM opened_by WHERE task_id = ?1")?.exists([task])?)
     }
 
-    /// Quantos terminais que ele abriu continuam na lista.
-    pub fn opened_count(&self, opener: i64) -> Result<usize> {
-        let count: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM opened_by o JOIN task t ON t.id = o.task_id
-             WHERE o.opener = ?1 AND t.archived = 0",
-            [opener],
-            |r| r.get(0),
-        )?;
-        Ok(count as usize)
+    /// Cada terminal aberto por um agente, e quem o abriu.
+    pub fn openers(&self) -> Result<HashMap<i64, i64>> {
+        let mut q =
+            self.db.prepare("SELECT task_id, opener FROM opened_by WHERE opener IS NOT NULL")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 
@@ -67,10 +66,10 @@ mod tests {
         };
         let (child, opener) = (add(), add());
         store.note_opened(child, opener).unwrap();
-        assert_eq!(store.opened_count(opener).unwrap(), 1);
+        assert_eq!(store.openers().unwrap(), HashMap::from([(child, opener)]));
         store.remove_task(opener).unwrap();
         assert_eq!(add(), opener, "o SQLite reaproveita o número");
-        assert_eq!(store.opened_count(opener).unwrap(), 0);
+        assert!(store.openers().unwrap().is_empty());
         assert!(store.was_opened_by_agent(child).unwrap());
         assert!(!store.was_opened_by_agent(opener).unwrap());
     }

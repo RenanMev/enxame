@@ -10,44 +10,38 @@ A sua branch é a **branch de integração**. Confira que é uma `enxame/...`; s
 
 ## 2. Distribua
 
-Faça você mesmo o que for pequeno ou mexer nos mesmos arquivos. Abra ajudante para o que é independente e demorado:
+Faça você mesmo o que for pequeno ou mexer nos mesmos arquivos. O que é independente vai para um fluxo do Enxame, que abre um agente por etapa e só avança quando cada uma termina:
 
 ```bash
-enxame abrir --nome 'Tela de cupons' - <<'FIM'
-Use a skill enxame e faça a tarefa #3 do quadro, com o fluxo completo.
-Antes de começar, traga o que já foi juntado: git merge enxame/cupons
-Não mexa em src/carrinho: outra tarefa está lá.
-Entregue com: enxame tarefa pronta '<resumo, provas e branch>'
-FIM
+enxame fluxos
+enxame tarefa executar 3 --fluxo Bug
 ```
 
-- O worktree do ajudante parte do commit atual da pasta do projeto, não do seu. Por isso o `git merge` da sua branch, com o seu trabalho já em commit.
-- A pessoa confirma cada abertura. Peça uma por vez, e faça outra coisa se ela demorar.
-- São até 3 ajudantes por piloto, e eles não abrem outros. Reaproveite um que já terminou com `enxame enviar <n> '<próxima tarefa>'`.
+- Escolha o fluxo pelo tipo, em [`fluxos.md`](fluxos.md). Se a pessoa já escolheu um na tarefa, execute sem `--fluxo`.
+- O ajudante parte do **seu último commit**: junte e faça commit antes de executar o que depende disso.
+- Na primeira vez a pessoa autoriza; depois, você abre até 3 ao mesmo tempo. Um fluxo que terminou não ocupa lugar.
+- Para um trabalho sem tarefa no quadro, `enxame abrir --nome '<nome>' '<pedido>'` abre um agente solto. Ele ocupa um lugar até a pessoa arquivá-lo.
 
 ## 3. Acompanhe
 
-`enxame esperar <n>` volta quando o ajudante para; a saída 3 quer dizer que ele ainda trabalha. Entre uma espera e outra, adiante o seu próprio trabalho.
+`enxame esperar 7 8` volta quando um deles para. A saída 3 quer dizer que o prazo acabou ou que ele precisa da pessoa; a mensagem diz qual. Entre uma espera e outra, adiante o seu próprio trabalho.
 
-Quando ele parar, veja a tarefa (`enxame tarefa <n>`) e o terminal (`enxame ler <n>`):
-
-- **Pronta**: vá para *Revise e junte*.
-- **Esperando a pessoa**: diga a ela qual terminal e o que ele quer. Só aquela tarefa para; siga com as outras.
-- **Parou no meio**: `enxame enviar` com o que falta. Se parar de novo no mesmo ponto, leve o caso à pessoa.
+- **Livre**: o fluxo terminou e a tarefa está em revisão. Vá para *Revise e junte*.
+- **Precisa da pessoa**: diga a ela qual terminal e o que ele quer (`enxame ler <n>`). Só aquela tarefa para; espere pelos outros.
 
 ## 4. Revise e junte, uma por vez
 
-1. Leia o diff da branch do ajudante contra a sua e confira cada critério, rodando o código.
-2. Problema com prova: `enxame enviar <terminal>` com o comando que falha. Repita a revisão depois.
-3. Aprovado: `git merge <branch>` na sua branch e rode todos os testes. Só então passe para a próxima.
-4. Testes vermelhos depois da junção: desfaça essa junção, devolva a tarefa com a prova e siga.
+1. `enxame tarefa <n>` mostra a branch e o que cada etapa disse. Leia o diff contra a sua e confira cada critério, rodando o código.
+2. `git merge <branch>` na sua branch e rode todos os testes. Conserte ali mesmo, em outro commit, o que faltar.
+3. `enxame tarefa juntada <n>`. O Enxame confere no git e responde quais tarefas ficaram livres: as que dependiam desta já podem começar, sem esperar a pessoa.
+4. Se a junção não tiver conserto razoável, desfaça-a, anote na tarefa o motivo com a prova e siga com as outras.
 
-Pronto quando a branch de integração está verde e a anotação da tarefa diz que ela foi juntada.
+Pronto quando a branch de integração está verde e a tarefa está marcada como juntada.
 
 ## 5. Quando parar
 
-Uma tarefa que espera outra só fica livre depois que a pessoa move a primeira para Feito. Ao acabar as livres, pare e resuma, mesmo que haja outras esperando.
+Pare quando `enxame quadro` não tiver nenhuma livre e nenhum ajudante estiver trabalhando.
 
 Pare também quando a pessoa pedir, ou quando tudo o que resta depende dela.
 
-**Resumo final:** o que ficou pronto e em qual branch; decisões que você tomou e o motivo; o que travou; o que ela precisa fazer para liberar o resto (por exemplo, "mova #1 e #2 para Feito para eu seguir com a #4").
+**Resumo final:** o que ficou pronto e em qual branch; decisões que você tomou e o motivo; o que travou; o que ela precisa fazer para liberar o resto (por exemplo, aceitar uma sugestão ou responder um terminal).

@@ -70,6 +70,10 @@ pub struct Card {
     /// Números dos cartões que precisam ficar prontos antes.
     pub needs: Vec<i64>,
     pub notes: Vec<Note>,
+    /// O fluxo com que a pessoa quer que ela seja feita.
+    pub flow: Option<i64>,
+    /// O terminal que já juntou este trabalho na própria branch.
+    pub joined: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -77,6 +81,8 @@ pub struct Board {
     pub columns: Vec<Column>,
     /// Na ordem em que aparecem.
     pub cards: Vec<Card>,
+    /// O terminal para quem as dependências são contadas; `None` é a pessoa.
+    pub reader: Option<i64>,
 }
 
 pub const MAX_TITLE: usize = 120;
@@ -105,9 +111,16 @@ impl Board {
         self.role_of(card) == Some(Role::Done)
     }
 
+    /// Quem lê já tem este trabalho na própria branch, mesmo sem a pessoa ter dado por feito.
+    fn has(&self, card: &Card) -> bool {
+        self.reader.is_some()
+            && self.role_of(card) == Some(Role::Review)
+            && (card.joined == self.reader || card.task == self.reader)
+    }
+
     /// O que ainda falta ficar pronto antes deste.
     pub fn waits_for(&self, card: &Card) -> Vec<i64> {
-        let open = |n: &&i64| self.card(**n).is_some_and(|c| !self.is_done(c));
+        let open = |n: &&i64| self.card(**n).is_some_and(|c| !self.is_done(c) && !self.has(c));
         card.needs.iter().filter(open).copied().collect()
     }
 
@@ -146,6 +159,11 @@ impl Board {
                 )
             });
         }
+        self.may_run(number)
+    }
+
+    /// Se alguém pode começar este cartão, sem olhar o que mais está fazendo.
+    pub fn may_run(&self, number: i64) -> Result<&Card, String> {
         let card = self.card(number).ok_or_else(|| no_card(number))?;
         if card.suggested_by.is_some() {
             return Err(format!("A tarefa #{number} é uma sugestão que a pessoa não aceitou."));
@@ -211,6 +229,12 @@ impl Board {
 
     // ---- o que o agente lê ----
 
+    /// As que dá para começar agora.
+    pub fn free(&self) -> Vec<i64> {
+        let free = |c: &&Card| self.may_run(c.number).is_ok();
+        self.cards.iter().filter(free).map(|c| c.number).collect()
+    }
+
     fn mark(&self, card: &Card, reader: i64) -> String {
         let waits = self.waits_for(card);
         if card.suggested_by.is_some() {
@@ -220,7 +244,8 @@ impl Board {
         } else if card.task == Some(reader) {
             "  [este terminal]".into()
         } else if let Some(task) = card.task {
-            format!("  [terminal {task}]")
+            let joined = if self.has(card) { ", já juntada por você" } else { "" };
+            format!("  [terminal {task}{joined}]")
         } else if !waits.is_empty() {
             format!("  [espera {}]", numbers(&waits))
         } else if self.role_of(card) == Some(Role::Todo) {
@@ -272,6 +297,15 @@ impl Board {
             }
         }
         out
+    }
+
+    /// O pedido de um fluxo que um agente mandou executar.
+    pub fn flow_request(&self, card: &Card) -> String {
+        format!(
+            "Faça só esta tarefa do quadro do projeto. Não faça push nem abra pull request: \
+             quem pediu junta o resultado.\n\n{}",
+            self.describe(card)
+        )
     }
 
     /// O primeiro pedido de um agente aberto a partir do cartão.
@@ -356,7 +390,7 @@ mod tests {
             title: format!("t{number}"),
             ..Default::default()
         };
-        Board { columns, cards: vec![card(1, 1), card(2, 1), card(3, 2), card(4, 4)] }
+        Board { columns, cards: vec![card(1, 1), card(2, 1), card(3, 2), card(4, 4)], reader: None }
     }
 
     #[test]
@@ -420,5 +454,27 @@ mod tests {
         let (title, body) = split(&"palavra ".repeat(40)).unwrap();
         assert!(title.chars().count() <= MAX_TITLE && body.len() > 300);
         assert!(note(" ").is_err() && note(&"a".repeat(MAX_NOTE + 1)).is_err());
+    }
+
+    #[test]
+    fn joined_work_frees_the_next_only_for_who_joined() {
+        // #2 espera #1, que um ajudante (terminal 8) terminou e o piloto (5) juntou.
+        let mut b = board();
+        b.cards[1].needs = vec![1];
+        b.cards[0].task = Some(8);
+        b.cards[0].column = b.column_for(Role::Review).unwrap();
+        b.reader = Some(5);
+        assert!(b.may_run(2).is_err(), "em revisão, mas ainda não juntada");
+        b.cards[0].joined = Some(5);
+        assert_eq!(b.free(), vec![2]);
+        assert!(b.summary(5).contains("já juntada por você"));
+        b.reader = Some(6);
+        assert!(b.may_run(2).is_err(), "outro terminal não tem esse trabalho");
+        b.reader = None;
+        assert_eq!(b.waits_for(&b.cards[1]), vec![1], "para a pessoa nada mudou");
+        // De volta ao trabalho, a junção antiga não vale mais.
+        b.reader = Some(5);
+        b.cards[0].column = b.column_for(Role::Doing).unwrap();
+        assert!(b.may_run(2).is_err());
     }
 }

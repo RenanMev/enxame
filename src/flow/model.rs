@@ -117,6 +117,9 @@ impl Step {
 pub struct Flow {
     pub name: String,
     pub steps: Vec<Step>,
+    /// Se um agente pode mandar executar este fluxo por conta própria.
+    #[serde(default)]
+    pub agents: bool,
 }
 
 /// Um caminho paralelo. Vazio é o tronco; cada divisão acrescenta `/etapa.saída.número`.
@@ -204,7 +207,7 @@ pub struct Analysis {
 
 impl Flow {
     pub fn empty(name: &str) -> Self {
-        Self { name: name.into(), steps: vec![Step::new(1, Kind::Start, 0., 40.)] }
+        Self { name: name.into(), steps: vec![Step::new(1, Kind::Start, 0., 40.)], agents: false }
     }
 
     pub fn step(&self, id: StepId) -> Option<&Step> {
@@ -601,6 +604,7 @@ pub fn examples() -> Vec<Flow> {
                 },
                 pr(4, col(3.), 40.),
             ],
+            agents: false,
         },
         Flow {
             name: "Corrigir bug com testes".into(),
@@ -627,6 +631,7 @@ pub fn examples() -> Vec<Flow> {
                 ),
                 pr(5, col(4.), 40.),
             ],
+            agents: false,
         },
         Flow {
             name: "Dividir e juntar".into(),
@@ -663,7 +668,92 @@ pub fn examples() -> Vec<Flow> {
                     "Corrija o que os testes apontaram.",
                 ),
             ],
+            agents: false,
         },
+    ]
+}
+
+/// Os que o agente pode executar numa tarefa do quadro. Nenhum sobe PR: quem pediu junta.
+pub fn agent_flows() -> Vec<Flow> {
+    use {Exit::*, Kind::*};
+    let line = |name: &str, steps: Vec<Step>| {
+        let mut all = vec![Step::new(1, Start, 0., 40.)];
+        all.extend(steps);
+        let last = all.len();
+        // Em fila; quem confere devolve para a etapa que faz.
+        let maker = all.iter().rev().find(|s| s.kind == Agent && s.writes).map_or(2, |s| s.id);
+        for (i, step) in all.iter_mut().enumerate() {
+            step.x = i as f32 * (WIDTH + GAP);
+            let next = (i + 1 < last).then_some(i as StepId + 2);
+            let exit = if step.review { Ok } else { Next };
+            step.links = next.map(|n| (exit, vec![n])).into_iter().collect();
+            if step.review {
+                step.links.insert(No, vec![maker]);
+            }
+        }
+        Flow { name: name.into(), steps: all, agents: true }
+    };
+    let step = |id, name: &str, text: &str| Step {
+        name: name.into(),
+        text: text.into(),
+        ..Step::new(id, Agent, 0., 40.)
+    };
+    let test = |id| Step {
+        review: true,
+        writes: false,
+        ..step(
+            id,
+            "Testar",
+            "Rode os testes do projeto e exercite cada critério da tarefa como a pessoa usaria. \
+             Aprove só com prova: diga o que rodou e o resultado.",
+        )
+    };
+    let review = |id| Step {
+        review: true,
+        writes: false,
+        ..step(
+            id,
+            "Revisar",
+            "Compare as mudanças com o pedido e com cada critério. Peça ajustes só por problema \
+             real, com o comando que falha ou a linha que contraria o critério.",
+        )
+    };
+    vec![
+        line(
+            "Simples",
+            vec![step(2, "Fazer", "Implemente a tarefa e faça commits pequenos."), test(3)],
+        ),
+        line(
+            "Bug",
+            vec![
+                step(
+                    2,
+                    "Reproduzir",
+                    "Ache a causa e escreva um teste que falha por este defeito. Não corrija \
+                     ainda. No resumo, diga a causa e o comando que falha.",
+                ),
+                step(3, "Corrigir", "Corrija a causa. O teste da etapa anterior tem de passar."),
+                test(4),
+                review(5),
+            ],
+        ),
+        line(
+            "Completo",
+            vec![
+                Step {
+                    writes: false,
+                    ..step(
+                        2,
+                        "Planejar",
+                        "Leia o código e divida o trabalho em fatias que possam ser conferidas \
+                         sozinhas. Escreva o plano no resumo.",
+                    )
+                },
+                step(3, "Fazer", "Siga o plano, uma fatia por vez, com um commit em cada."),
+                test(4),
+                review(5),
+            ],
+        ),
     ]
 }
 
@@ -677,7 +767,7 @@ mod tests {
 
     #[test]
     fn examples_are_ready_to_run() {
-        for f in examples() {
+        for f in examples().into_iter().chain(agent_flows()) {
             assert_eq!(f.analyze().problems, vec![], "{}", f.name);
         }
     }
@@ -765,5 +855,13 @@ mod tests {
             let text = serde_json::to_string(&f).unwrap();
             assert_eq!(serde_json::from_str::<Flow>(&text).unwrap(), f);
         }
+    }
+
+    #[test]
+    fn checks_of_agent_flows_send_back_to_who_writes() {
+        let bug = agent_flows().remove(1);
+        assert_eq!(bug.step(5).unwrap().targets(Exit::No), [3]);
+        assert_eq!(bug.step(4).unwrap().targets(Exit::Ok), [5]);
+        assert!(examples().iter().all(|f| !f.agents), "os que sobem PR não são do agente");
     }
 }

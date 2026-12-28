@@ -32,6 +32,7 @@ use crate::{
         work::{self, Site},
     },
     harness::{self, Start},
+    kanban::{self, Role as Column},
     store::Task,
     term::{Delivery, Launch, Status},
 };
@@ -41,6 +42,8 @@ const SILENCE: Duration = Duration::from_secs(8);
 /// Antes de colar um pedido, espera o agente parar de escrever, mas não para sempre.
 const SETTLE: Duration = Duration::from_millis(1800);
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Quanto do resumo de cada etapa vai para a anotação no quadro.
+const MAX_SAID: usize = 700;
 const TICK: Duration = Duration::from_millis(500);
 
 /// Um pedido esperando a hora de ser colado no terminal.
@@ -129,7 +132,7 @@ impl Workspace {
         }
     }
 
-    fn site(&self, project: i64) -> Option<Site> {
+    pub fn site(&self, project: i64) -> Option<Site> {
         let p = self.project(project)?;
         Some(Site { repo: p.path.clone(), setup: p.setup.clone() })
     }
@@ -187,15 +190,11 @@ impl Workspace {
                 match saved {
                     Ok((task, place)) => {
                         let id = task.id;
-                        let mut run = Run::new(flow, request, place);
-                        let actions = run.start();
                         this.tasks.push(task);
-                        this.runs.insert(id, LiveRun::new(run, window, cx));
                         this.link_started(id, cx);
                         this.close_busy_modal();
-                        this.act(id, actions, window, cx);
+                        this.begin_run(id, Run::new(flow, request, place), window, cx);
                         this.select_task(id, window, cx);
-                        this.watch_runs(window, cx);
                     }
                     Err(e) => this.new_task_failed(format!("Não consegui começar: {e:#}"), cx),
                 }
@@ -204,6 +203,73 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Começa sem trocar o que está à frente.
+    pub fn begin_run(
+        &mut self,
+        task: i64,
+        mut run: Run,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let actions = run.start();
+        self.runs.insert(task, LiveRun::new(run, window, cx));
+        self.act(task, actions, window, cx);
+        self.watch_runs(window, cx);
+    }
+
+    /// A tarefa do quadro que o fluxo fazia vai para revisão, com o que cada etapa disse.
+    fn finish_card(&mut self, task: i64, cx: &mut Context<Self>) {
+        let Some(owner) = self.any_task(task).cloned() else { return };
+        let Some(live) = self.runs.get(&task) else { return };
+        let Ok(board) = self.read_board(&owner) else { return };
+        let (Some(card), Some(review)) = (board.working_on(task), board.column_for(Column::Review))
+        else {
+            return;
+        };
+        let mut note = format!("O fluxo {} terminou.", live.run.flow.name);
+        if let Some(branch) = &owner.branch {
+            note.push_str(&format!(" Branch: {branch}"));
+        }
+        for step in &live.run.flow.steps {
+            let said = live.run.steps.get(&step.id).map_or("", |s| s.summary.trim());
+            if !said.is_empty() {
+                let said: String = said.chars().take(MAX_SAID).collect();
+                note.push_str(&format!("\n{}: {said}", step.name));
+            }
+        }
+        let note: String = note.chars().take(kanban::MAX_NOTE).collect();
+        let room = board.may_note(card).is_ok();
+        let (id, project) = (card.id, owner.project_id);
+        self.change_board(
+            project,
+            |s| {
+                if room {
+                    s.note_card(id, &owner.title, &note)?;
+                }
+                s.move_card(id, review, None, Some(task))
+            },
+            cx,
+        );
+    }
+
+    /// Em que ponto o fluxo está, em uma linha.
+    pub fn run_line(&self, task: i64) -> Option<String> {
+        let live = self.runs.get(&task)?;
+        let now: Vec<_> = live
+            .run
+            .flow
+            .steps
+            .iter()
+            .filter(|s| !matches!(live.run.state(s.id), State::Idle | State::Done | State::Waiting))
+            .map(|s| s.name.as_str())
+            .collect();
+        Some(match live.run.progress {
+            Progress::Finished => "terminou".into(),
+            Progress::Paused => "pausado, a pessoa precisa continuar".into(),
+            Progress::Running => now.join(", "),
+        })
     }
 
     fn resume_run(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -327,13 +393,20 @@ impl Workspace {
                     self.notify_run(task, why, window, cx);
                 }
                 Action::Finish => {
-                    let watching = self.active == Some(task)
-                        && self.page == Page::Task
-                        && window.is_window_active();
+                    self.finish_card(task, cx);
+                    // Quem confere o trabalho de um ajudante é quem o abriu.
+                    let helped =
+                        self.openers.get(&task).is_some_and(|o| self.terminals.contains_key(o));
+                    let watching = helped
+                        || self.active == Some(task)
+                            && self.page == Page::Task
+                            && window.is_window_active();
                     if let Some(live) = self.runs.get_mut(&task) {
                         live.seen = watching;
                     }
-                    self.notify_run(task, "O fluxo terminou.".into(), window, cx);
+                    if !helped {
+                        self.notify_run(task, "O fluxo terminou.".into(), window, cx);
+                    }
                 }
             }
         }

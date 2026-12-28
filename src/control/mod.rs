@@ -15,13 +15,38 @@ pub const PASS_ENV: &str = "ENXAME_PASSE";
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     List,
-    Read { terminal: i64, lines: usize },
-    Changes { terminal: i64 },
-    Send { terminal: i64, text: String },
-    State { terminal: i64 },
-    Open { agent: Option<String>, model: Option<String>, name: Option<String>, prompt: String },
+    Read {
+        terminal: i64,
+        lines: usize,
+    },
+    Changes {
+        terminal: i64,
+    },
+    Send {
+        terminal: i64,
+        text: String,
+    },
+    State {
+        terminal: i64,
+    },
+    Open {
+        agent: Option<String>,
+        model: Option<String>,
+        name: Option<String>,
+        prompt: String,
+    },
     Board,
     Card(CardAsk),
+    Flows,
+    /// Um fluxo do Enxame faz a tarefa do quadro.
+    Run {
+        number: i64,
+        flow: Option<String>,
+    },
+    /// O trabalho daquela tarefa já está na branch de quem pediu.
+    Joined {
+        number: i64,
+    },
 }
 
 /// O que um agente faz com as tarefas do quadro. Sem número, é a que está com ele.

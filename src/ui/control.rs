@@ -11,10 +11,15 @@ use gpui::{div, prelude::*, px, AnyElement, App, Context, SystemNotification, Wi
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
     control::{mailbox, rules, Changed, Neighbor, Reply, Request, FOLDER_ENV, PASS_ENV},
-    flow::work,
+    flow::{
+        engine::{Place, Progress, Run},
+        model::Kind,
+        work,
+    },
     git,
     harness::{self, Start},
-    store::Task,
+    kanban,
+    store::{SavedFlow, Task},
     term::Launch,
 };
 
@@ -46,15 +51,35 @@ impl Origin {
     }
 }
 
-/// Um agente quer abrir outro. Espera a pessoa.
+/// Um agente quer abrir um ajudante. Espera a pessoa, se ela ainda não deixou.
 #[derive(Clone)]
 struct OpenAsk {
     from: Origin,
-    harness: String,
-    model: Option<String>,
     title: String,
+    /// O que o ajudante vai receber, como a pessoa o lê.
     prompt: String,
-    isolate: bool,
+    want: Want,
+}
+
+#[derive(Clone)]
+enum Want {
+    Agent {
+        harness: String,
+        model: Option<String>,
+    },
+    /// Um fluxo faz a tarefa deste número no quadro.
+    Flow {
+        number: i64,
+        flow: i64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Decision {
+    Refuse,
+    Once,
+    /// Este terminal pode abrir ajudantes sem perguntar, até fechar ou a pessoa cancelar.
+    Always,
 }
 
 #[derive(Default)]
@@ -65,6 +90,9 @@ pub struct Control {
     /// Quem tem um pedido sendo preparado, ou um terminal aceito ainda sendo criado: até
     /// ele existir, o limite não o conta.
     checking: Vec<i64>,
+    /// Os passes de quem a pessoa deixou abrir ajudantes. Não são gravados: valem enquanto
+    /// o terminal estiver aberto.
+    pilots: Vec<String>,
 }
 
 impl Workspace {
@@ -74,6 +102,8 @@ impl Workspace {
             let Ok(seats) = this.update(cx, |this, cx| {
                 let terminals = &this.terminals;
                 this.control.seats.retain(|s| terminals.contains_key(&s.task));
+                let seats = &this.control.seats;
+                this.control.pilots.retain(|p| seats.iter().any(|s| s.pass == *p));
                 this.drop_dead_asks(cx);
                 this.control.seats.clone()
             }) else {
@@ -241,26 +271,96 @@ impl Workspace {
             }
             Request::Board => Reply::Said(self.read_board(&caller)?.summary(caller.id)),
             Request::Card(ask) => Reply::Said(self.answer_card(&caller, ask, cx)?),
+            Request::Flows => Reply::Said(self.describe_flows()),
             Request::Open { agent, model, name, prompt } => {
+                self.may_help(&caller)?;
                 let (harness, model) = self.may_open(&caller, agent, model)?;
                 let prompt = rules::check_text(&prompt)?;
                 let agent_name = self.harness(&harness).name;
                 let name = rules::line(&name.unwrap_or_default());
                 let title = task_title(&name, &prompt, &agent_name);
-                let path = self.project(caller.project_id).ok_or("O projeto saiu da lista.")?;
-                let path = path.path.clone();
-                let from = from.clone();
+                let want = Want::Agent { harness, model };
+                self.ask_to_open(OpenAsk { from: from.clone(), title, prompt, want }, window, cx);
+                Reply::Pending
+            }
+            Request::Run { number, flow } => {
+                self.may_help(&caller)?;
+                let board = self.read_board(&caller)?;
+                let card = board.may_run(number)?;
+                let flow = self.pick_flow(card, flow)?;
+                if caller.branch.is_none() {
+                    return Err("Este terminal está na pasta do projeto, sem uma branch só dele \
+                                para juntar os trabalhos. Peça à pessoa um terminal com cópia \
+                                própria."
+                        .into());
+                }
+                let title = task_title(&format!("#{number} {}", card.title), "", "");
+                let prompt = board.flow_request(card);
+                let want = Want::Flow { number, flow };
+                let ask = OpenAsk { from: from.clone(), title, prompt, want };
                 self.control.checking.push(caller.id);
-                let work = cx.background_spawn(async move { git::head_commit(&path).is_ok() });
+                let dir = caller.dir.clone();
+                let work = cx.background_spawn(async move { git::uncommitted_count(&dir) });
                 cx.spawn_in(window, async move |this, cx| {
-                    let isolate = work.await;
+                    let loose = work.await;
                     this.update_in(cx, |this, window, cx| {
-                        this.control.checking.retain(|id| *id != from.seat.task);
-                        this.ask_to_open(
-                            OpenAsk { from, harness, model, title, prompt, isolate },
-                            window,
-                            cx,
-                        );
+                        this.control.checking.retain(|id| *id != ask.from.seat.task);
+                        match loose {
+                            Ok(0) => this.ask_to_open(ask, window, cx),
+                            Ok(n) => ask.from.reply(Reply::Refused(format!(
+                                "Há {n} arquivo(s) sem commit aqui, e o fluxo parte do seu último \
+                                 commit. Faça o commit e tente de novo."
+                            ))),
+                            Err(e) => ask.from.reply(Reply::Refused(format!("{e:#}"))),
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+                Reply::Pending
+            }
+            Request::Joined { number } => {
+                let board = self.read_board(&caller)?;
+                let card = board.card(number).ok_or("Não há essa tarefa no quadro.")?;
+                let helper = card.task.filter(|t| self.openers.get(t) == Some(&caller.id));
+                let helper = helper.and_then(|t| self.any_task(t)).ok_or_else(|| {
+                    format!("A tarefa #{number} não foi feita por um ajudante deste terminal.")
+                })?;
+                if board.role_of(card) != Some(kanban::Role::Review) {
+                    return Err(format!("A tarefa #{number} ainda não está em revisão."));
+                }
+                let branch = helper.branch.clone().ok_or("O ajudante não tem branch própria.")?;
+                let (card, dir, theirs) = (card.id, caller.dir.clone(), helper.dir.clone());
+                let from = from.clone();
+                let work = cx.background_spawn(async move {
+                    if theirs.is_dir() && git::uncommitted_count(&theirs)? > 0 {
+                        anyhow::bail!("o ajudante deixou arquivos sem commit");
+                    }
+                    if !git::contains(&dir, &branch)? {
+                        anyhow::bail!("ela ainda não está na sua branch. Faça: git merge {branch}");
+                    }
+                    Ok(())
+                });
+                cx.spawn(async move |this, cx| {
+                    let found = work.await;
+                    this.update(cx, |this, cx| {
+                        let done = found.and_then(|_| this.store.note_joined(card, caller.id));
+                        this.reload_board(caller.project_id, cx);
+                        from.reply(match (done, this.read_board(&caller)) {
+                            (Ok(()), Ok(board)) => Reply::Said(match board.free() {
+                                free if free.is_empty() => {
+                                    format!("Tarefa #{number} juntada. Nenhuma outra está livre.")
+                                }
+                                free => format!(
+                                    "Tarefa #{number} juntada. Livres: {}.",
+                                    kanban::numbers(&free)
+                                ),
+                            }),
+                            (Ok(()), Err(e)) => Reply::Refused(e),
+                            (Err(e), _) => {
+                                Reply::Refused(format!("Não marquei a tarefa #{number}: {e:#}"))
+                            }
+                        });
                     })
                     .ok();
                 })
@@ -268,6 +368,100 @@ impl Workspace {
                 Reply::Pending
             }
         }))
+    }
+
+    /// Se quem pede pode ter mais um ajudante agora.
+    fn may_help(&self, caller: &Task) -> Result<(), String> {
+        let read = |e: anyhow::Error| format!("Não li os dados do Enxame: {e:#}");
+        if self.store.was_opened_by_agent(caller.id).map_err(read)? {
+            return Err("Este terminal foi aberto por um agente, então não abre outros.".into());
+        }
+        if self.control.checking.contains(&caller.id)
+            || self.control.asks.iter().any(|a| a.from.seat.task == caller.id)
+        {
+            return Err("O seu pedido anterior de abrir um ajudante ainda não terminou.".into());
+        }
+        // Um fluxo que terminou não ocupa lugar; um agente ocupa enquanto está na lista.
+        let working = |id: &i64| {
+            self.task(*id).is_some()
+                && self.runs.get(id).is_none_or(|l| l.run.progress != Progress::Finished)
+        };
+        let mine = self.openers.iter().filter(|(_, by)| **by == caller.id);
+        if mine.filter(|(id, _)| working(id)).count() >= rules::MAX_OPENED {
+            return Err(format!(
+                "Este terminal já tem {} ajudantes. Espere um fluxo terminar, ou peça à pessoa para \
+                 arquivar um agente.",
+                rules::MAX_OPENED
+            ));
+        }
+        Ok(())
+    }
+
+    fn agent_flows(&self) -> impl Iterator<Item = &SavedFlow> {
+        self.flows.iter().filter(|f| f.flow.agents && f.flow.blocker().is_none())
+    }
+
+    fn describe_flows(&self) -> String {
+        let all: Vec<_> = self
+            .agent_flows()
+            .map(|f| {
+                let steps = f.flow.steps.iter().filter(|s| s.kind != Kind::Start);
+                let names: Vec<_> = steps.map(|s| s.name.as_str()).collect();
+                format!("{}: {}", rules::line(&f.flow.name), names.join(" → "))
+            })
+            .collect();
+        if all.is_empty() {
+            return "A pessoa ainda não liberou nenhum fluxo para agentes.".into();
+        }
+        all.join("\n")
+    }
+
+    /// O que a pessoa escolheu na tarefa; sem escolha dela, o que o agente pediu.
+    fn pick_flow(&self, card: &kanban::Card, asked: Option<String>) -> Result<i64, String> {
+        let known = || {
+            let names: Vec<_> = self.agent_flows().map(|f| rules::line(&f.flow.name)).collect();
+            if names.is_empty() {
+                "nenhum".into()
+            } else {
+                names.join(", ")
+            }
+        };
+        let same = |f: &&SavedFlow, name: &str| {
+            rules::line(&f.flow.name).to_lowercase() == rules::line(name).to_lowercase()
+        };
+        let found = match (card.flow, &asked) {
+            (Some(id), _) => {
+                let chosen = self.agent_flows().find(|f| f.id == id).ok_or(
+                    "A pessoa escolheu para esta tarefa um fluxo que agentes não podem usar agora.",
+                )?;
+                if asked.is_some_and(|name| !same(&chosen, &name)) {
+                    return Err(format!(
+                        "A pessoa escolheu o fluxo {} para esta tarefa. Execute sem --fluxo.",
+                        rules::line(&chosen.flow.name)
+                    ));
+                }
+                chosen
+            }
+            (None, Some(name)) => self
+                .agent_flows()
+                .find(|f| same(f, name))
+                .ok_or_else(|| format!("Não há fluxo “{name}” para agentes. Há: {}.", known()))?,
+            (None, None) => {
+                return Err(format!("Escolha o fluxo com --fluxo. Há: {}.", known()));
+            }
+        };
+        let steps = found.flow.steps.iter();
+        let missing = steps
+            .filter(|s| matches!(s.kind, Kind::Agent | Kind::Join))
+            .find(|s| !self.is_installed(&s.harness));
+        match missing {
+            Some(s) => Err(format!(
+                "O fluxo {} usa {}, que não está instalado aqui.",
+                rules::line(&found.flow.name),
+                self.harness(&s.harness).name
+            )),
+            None => Ok(found.id),
+        }
     }
 
     /// Só o mesmo projeto existe para quem pede.
@@ -298,21 +492,6 @@ impl Workspace {
         agent: Option<String>,
         model: Option<String>,
     ) -> Result<(String, Option<String>), String> {
-        let read = |e: anyhow::Error| format!("Não li os dados do Enxame: {e:#}");
-        if self.store.was_opened_by_agent(caller.id).map_err(read)? {
-            return Err("Este terminal foi aberto por um agente, então não abre outros.".into());
-        }
-        if self.control.checking.contains(&caller.id)
-            || self.control.asks.iter().any(|a| a.from.seat.task == caller.id)
-        {
-            return Err("O seu pedido anterior de abrir um agente ainda não terminou.".into());
-        }
-        if self.store.opened_count(caller.id).map_err(read)? >= rules::MAX_OPENED {
-            return Err(format!(
-                "Este terminal já abriu {}. A pessoa precisa arquivar ou remover algum.",
-                rules::MAX_OPENED
-            ));
-        }
         let known = || {
             let ids = self.harnesses.iter().filter(|h| self.is_installed(&h.id));
             ids.map(|h| h.id.as_str()).collect::<Vec<_>>().join(", ")
@@ -337,12 +516,16 @@ impl Workspace {
         if !self.still_there(&ask.from.seat) {
             return;
         }
+        if self.control.pilots.contains(&ask.from.seat.pass) {
+            self.open_helper(ask, window, cx);
+            return;
+        }
         let Some(caller) = self.task(ask.from.seat.task) else { return };
         if !window.is_window_active() {
             cx.show_system_notification(SystemNotification {
                 tag: format!("tarefa-{}", caller.id).into(),
                 title: caller.title.clone().into(),
-                body: "Quer abrir outro agente e espera a sua confirmação.".into(),
+                body: "Quer abrir ajudantes e espera a sua confirmação.".into(),
                 actions: vec![],
             });
             window.request_attention();
@@ -354,7 +537,7 @@ impl Workspace {
     fn decide_open(
         &mut self,
         from: &Origin,
-        accept: bool,
+        decision: Decision,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -363,41 +546,107 @@ impl Workspace {
         // O foco estava no botão que vai sumir.
         self.focus_terminal(window, cx);
         cx.notify();
-        if !accept {
+        if decision == Decision::Refuse {
             ask.from.reply(Reply::Refused("A pessoa recusou.".into()));
             return;
         }
-        let caller =
-            self.task(ask.from.seat.task).filter(|_| self.still_there(&ask.from.seat)).cloned();
-        let (Some(caller), Some(project)) = (caller, self.project(ask.from.seat.project).cloned())
-        else {
+        if !self.still_there(&ask.from.seat) {
             self.say("O terminal que pediu não está mais aberto. Nada foi criado.", false, cx);
+            return;
+        }
+        if decision == Decision::Always {
+            self.control.pilots.push(ask.from.seat.pass.clone());
+        }
+        self.open_helper(ask, window, cx);
+    }
+
+    pub fn is_pilot(&self, task: i64) -> bool {
+        let mut seats = self.control.seats.iter().filter(|s| s.task == task);
+        seats.any(|s| self.control.pilots.contains(&s.pass))
+    }
+
+    /// Os ajudantes que já estão abertos continuam; os próximos voltam a perguntar.
+    pub fn stop_pilot(&mut self, task: i64, cx: &mut Context<Self>) {
+        let seats = self.control.seats.iter().filter(|s| s.task == task);
+        let passes: Vec<_> = seats.map(|s| s.pass.clone()).collect();
+        self.control.pilots.retain(|p| !passes.contains(p));
+        self.say("Ele volta a pedir a sua confirmação para abrir ajudantes.", false, cx);
+        cx.notify();
+    }
+
+    pub fn load_openers(&mut self) {
+        match self.store.openers() {
+            Ok(found) => self.openers = found,
+            Err(e) => eprintln!("enxame: não li quem abriu os terminais: {e:#}"),
+        }
+    }
+
+    fn open_helper(&mut self, ask: OpenAsk, window: &mut Window, cx: &mut Context<Self>) {
+        let caller = self.task(ask.from.seat.task).cloned();
+        let (Some(caller), Some(site)) = (caller, self.site(ask.from.seat.project)) else {
+            ask.from.reply(Reply::Refused("O projeto saiu da lista.".into()));
             return;
         };
         self.control.checking.push(caller.id);
-        let (root, title, isolate) = (project.path.clone(), ask.title.clone(), ask.isolate);
+        let (title, flow) = (ask.title.clone(), matches!(ask.want, Want::Flow { .. }));
+        // De quem tem cópia própria, o ajudante recebe o que já está em commit nela.
+        let start = if caller.branch.is_some() { caller.dir.clone() } else { site.repo.clone() };
+        let undo = site.clone();
         let work = cx.background_spawn(async move {
-            isolate.then(|| git::create_worktree(&project.path, &title)).transpose()
+            if flow {
+                return site.root_from(&title, &start).map(Some);
+            }
+            // Um projeto sem git, ou sem nenhum commit, não tem de onde tirar uma cópia.
+            let Ok(commit) = git::head_commit(&start) else { return Ok(None) };
+            let tree = git::create_worktree_at(&site.repo, &title, commit)?;
+            Ok(Some(Place { dir: tree.path, branch: tree.branch, base: tree.base_commit }))
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
-            this.update_in(cx, |this, window, cx| {
+            let place = made.as_ref().ok().cloned().flatten();
+            let from = ask.from.clone();
+            let served = this.update_in(cx, |this, window, cx| {
                 this.control.checking.retain(|id| *id != caller.id);
-                let reply = match made.and_then(|tree| this.save_opened(&caller, &ask, &root, tree))
-                {
-                    Ok(id) => {
-                        let prompt = rules::sign(&caller.title, caller.id, &ask.prompt);
-                        let start = Start::New { prompt: &prompt, model: ask.model.as_deref() };
-                        this.start_agent(id, start, window, cx);
-                        if this.terminals.contains_key(&id) {
-                            Reply::Opened { terminal: id }
-                        } else {
-                            Reply::Refused(format!(
-                                "Criei o terminal {id}, mas o agente não abriu."
-                            ))
+                let opened = made.and_then(|place| {
+                    // Preparar a cópia pode demorar: muita coisa muda nesse tempo.
+                    if !this.still_there(&ask.from.seat) {
+                        anyhow::bail!("o terminal que pediu foi fechado");
+                    }
+                    match &ask.want {
+                        Want::Agent { harness, model } => {
+                            let task = Task {
+                                id: 0,
+                                project_id: caller.project_id,
+                                title: ask.title.clone(),
+                                harness: harness.clone(),
+                                model: model.clone(),
+                                dir: place.as_ref().map_or(undo.repo.clone(), |p| p.dir.clone()),
+                                branch: place.as_ref().map(|p| p.branch.clone()),
+                                base_commit: place.map(|p| p.base),
+                            };
+                            let id = this.save_helper(task, caller.id)?;
+                            let prompt = rules::sign(&caller.title, caller.id, &ask.prompt);
+                            let start = Start::New { prompt: &prompt, model: model.as_deref() };
+                            this.start_agent(id, start, window, cx);
+                            Ok(id)
+                        }
+                        Want::Flow { number, flow } => {
+                            let place = place.context("faltou a cópia do projeto")?;
+                            this.run_card(&caller, *number, *flow, &ask.title, place, window, cx)
                         }
                     }
+                });
+                let reply = match opened {
+                    Ok(id) if this.terminals.contains_key(&id) || this.runs.contains_key(&id) => {
+                        Reply::Opened { terminal: id }
+                    }
+                    Ok(id) => {
+                        Reply::Refused(format!("Criei o terminal {id}, mas o agente não abriu."))
+                    }
                     Err(e) => {
+                        if let Some(place) = &place {
+                            undo.undo([place]);
+                        }
                         let text = format!("Não consegui criar o terminal: {e:#}");
                         this.say(text.clone(), true, cx);
                         Reply::Refused(text)
@@ -405,43 +654,63 @@ impl Workspace {
                 };
                 ask.from.reply(reply);
                 cx.notify();
-            })
-            .ok();
+            });
+            if served.is_err() {
+                from.reply(Reply::Refused("O Enxame está fechando.".into()));
+            }
         })
         .detach();
     }
 
-    fn save_opened(
-        &mut self,
-        caller: &Task,
-        ask: &OpenAsk,
-        root: &Path,
-        tree: Option<git::Worktree>,
-    ) -> anyhow::Result<i64> {
-        let mut task = Task {
-            id: 0,
-            project_id: caller.project_id,
-            title: ask.title.clone(),
-            harness: ask.harness.clone(),
-            model: ask.model.clone(),
-            dir: tree.as_ref().map_or(root.to_path_buf(), |t| t.path.clone()),
-            branch: tree.as_ref().map(|t| t.branch.clone()),
-            base_commit: tree.map(|t| t.base_commit),
-        };
-        let saved =
-            self.store.add_task(&mut task).and_then(|_| self.store.note_opened(task.id, caller.id));
-        if let Err(e) = saved {
-            // Sem a marca, o terminal novo poderia abrir outros.
-            if task.id != 0 {
-                self.store.remove_task(task.id).ok();
-            }
-            if let Some(branch) = &task.branch {
-                git::undo_worktree(root, &task.dir, branch);
-            }
+    /// Grava o terminal e quem o abriu. Sem essa marca, ele poderia abrir outros.
+    pub fn save_helper(&mut self, mut task: Task, opener: i64) -> anyhow::Result<i64> {
+        self.store.add_task(&mut task)?;
+        if let Err(e) = self.store.note_opened(task.id, opener) {
+            self.store.remove_task(task.id).ok();
             return Err(e);
         }
         let id = task.id;
         self.tasks.push(task);
+        self.load_openers();
+        Ok(id)
+    }
+
+    /// Começa o fluxo de uma tarefa do quadro. Se algo falhar, nada fica na lista.
+    #[allow(clippy::too_many_arguments)]
+    fn run_card(
+        &mut self,
+        caller: &Task,
+        number: i64,
+        flow: i64,
+        title: &str,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<i64> {
+        let board = self.read_board(caller).map_err(anyhow::Error::msg)?;
+        let card = board.may_run(number).map_err(anyhow::Error::msg)?;
+        let doing = board.column_for(kanban::Role::Doing).context("falta uma coluna no quadro")?;
+        let flow = self.flows.iter().find(|f| f.id == flow).context("o fluxo foi apagado")?;
+        let run = Run::new(flow.flow.clone(), board.flow_request(card), place.clone());
+        let task = Task {
+            id: 0,
+            project_id: caller.project_id,
+            title: title.into(),
+            harness: harness::FLOW.into(),
+            model: None,
+            dir: place.dir,
+            branch: Some(place.branch),
+            base_commit: Some(place.base),
+        };
+        let id = self.save_helper(task, caller.id)?;
+        if let Err(e) = self.store.move_card(card.id, doing, None, Some(id)) {
+            self.store.remove_task(id).ok();
+            self.tasks.retain(|t| t.id != id);
+            self.load_openers();
+            return Err(e);
+        }
+        self.reload_board(caller.project_id, cx);
+        self.begin_run(id, run, window, cx);
         Ok(id)
     }
 
@@ -449,17 +718,20 @@ impl Workspace {
     pub fn render_open_ask(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = self.control.asks.iter().find(|a| self.still_there(&a.from.seat))?;
         let caller = self.task(ask.from.seat.task)?;
-        let harness = self.harness(&ask.harness);
-        let mut what = harness.name.clone();
-        if let Some(model) = &ask.model {
-            what.push_str(&format!(" ({model})"));
-        }
-        what.push_str(if ask.isolate {
-            ", numa cópia própria do projeto"
-        } else {
-            ", na pasta do projeto, sem cópia"
-        });
-        let (yes, no) = (ask.from.clone(), ask.from.clone());
+        let (harness, what) = match &ask.want {
+            Want::Agent { harness, model } => {
+                let harness = self.harness(harness);
+                let model = model.as_ref().map(|m| format!(" ({m})")).unwrap_or_default();
+                let what = format!("Começa com {}{model}", harness.name);
+                (harness, what)
+            }
+            Want::Flow { flow, .. } => {
+                let name = self.flows.iter().find(|f| f.id == *flow).map(|f| f.flow.name.clone());
+                let what = format!("Começa com o fluxo {}", name.unwrap_or_default());
+                (self.harness(harness::FLOW), what)
+            }
+        };
+        let (always, once, no) = (ask.from.clone(), ask.from.clone(), ask.from.clone());
         Some(
             div()
                 .id("pedido-de-abrir")
@@ -483,8 +755,13 @@ impl Workspace {
                 .child(
                     div()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(format!("“{}” quer abrir outro agente", caller.title)),
+                        .child(format!("Deixar “{}” abrir ajudantes?", caller.title)),
                 )
+                .child(div().text_color(muted()).child(format!(
+                    "Até {} ao mesmo tempo neste projeto, sem perguntar de novo, até você cancelar \
+                     ou fechar o terminal. As permissões continuam com você.",
+                    rules::MAX_OPENED
+                )))
                 .child(
                     div()
                         .flex()
@@ -511,12 +788,23 @@ impl Workspace {
                         .child(quiet(
                             "recusar-abrir",
                             "Recusar",
-                            cx.listener(move |t, _, w, cx| t.decide_open(&no, false, w, cx)),
+                            cx.listener(move |t, _, w, cx| {
+                                t.decide_open(&no, Decision::Refuse, w, cx)
+                            }),
+                        ))
+                        .child(quiet(
+                            "abrir-este",
+                            "Só este",
+                            cx.listener(move |t, _, w, cx| {
+                                t.decide_open(&once, Decision::Once, w, cx)
+                            }),
                         ))
                         .child(primary(
                             "aceitar-abrir",
-                            "Abrir agente",
-                            cx.listener(move |t, _, w, cx| t.decide_open(&yes, true, w, cx)),
+                            "Deixar abrir",
+                            cx.listener(move |t, _, w, cx| {
+                                t.decide_open(&always, Decision::Always, w, cx)
+                            }),
                         )),
                 )
                 .into_any_element(),

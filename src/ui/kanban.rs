@@ -146,10 +146,13 @@ impl Workspace {
         let project = self.kanban.project;
         let Some(board) = self.shown_board() else { return };
         let Some(card) = board.card(number) else { return };
-        let (title, prompt) = (card.title.clone(), board.prompt(card));
+        let (title, prompt, flow) = (card.title.clone(), board.prompt(card), card.flow);
         self.modal = None;
         self.open_new_task(Some(project), window, cx);
-        self.prefer_agent(window, cx);
+        match flow.filter(|id| self.flows.iter().any(|f| f.id == *id)) {
+            Some(flow) => self.choose_flow(flow, window, cx),
+            None => self.prefer_agent(window, cx),
+        }
         let Some(Modal::NewTask(form)) = &mut self.modal else { return };
         form.extra.card = Some((project, number));
         form.name.clone().update(cx, |n, cx| n.set_value(title, window, cx));
@@ -180,11 +183,14 @@ impl Workspace {
 
     // ---- agentes ----
 
+    /// O quadro como este terminal o vê. Um ajudante parte do que quem o abriu já juntou.
     pub fn read_board(&self, caller: &Task) -> Result<Board, String> {
-        self.store
-            .board(caller.project_id)
+        let board = self.store.board(caller.project_id);
+        let mut board = board
             .map_err(|e| format!("Não li o quadro: {e:#}"))?
-            .ok_or_else(|| "O quadro deste projeto está desligado. Só a pessoa o liga.".into())
+            .ok_or("O quadro deste projeto está desligado. Só a pessoa o liga.")?;
+        board.reader = Some(self.openers.get(&caller.id).copied().unwrap_or(caller.id));
+        Ok(board)
     }
 
     /// O agente nunca dá uma tarefa por feita nem mexe na de outro.
@@ -195,6 +201,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
         let board = self.read_board(caller)?;
+        let ends = matches!(ask, CardAsk::Ready { .. } | CardAsk::Drop { .. });
+        if ends && caller.harness == harness::FLOW {
+            return Err(
+                "Esta tarefa está num fluxo: ela vai para revisão quando ele terminar. Avise \
+                        só o fim da sua etapa."
+                    .into(),
+            );
+        }
         let author = rules::line(&caller.title);
         let column = |role| board.column_for(role).ok_or("Falta uma coluna no quadro.");
         let (said, done) = match ask {
@@ -202,7 +216,9 @@ impl Workspace {
                 let card = board.find(number, caller.id)?;
                 let column = board.columns.iter().find(|c| c.id == card.column);
                 let place = column.map(|c| format!("Coluna: {}\n", c.name)).unwrap_or_default();
-                return Ok(place + &board.describe(card));
+                let run =
+                    card.task.and_then(|t| self.run_line(t)).map(|l| format!("\n\nFluxo: {l}"));
+                return Ok(place + &board.describe(card) + &run.unwrap_or_default());
             }
             CardAsk::Take { number } => {
                 let card = board.may_take(number, caller.id)?;
@@ -220,8 +236,8 @@ impl Workspace {
                 let card = board.find(None, caller.id)?;
                 let to = column(Role::Review)?;
                 let said = format!(
-                    "Tarefa #{} em revisão. Quem dá por feita é a pessoa; não pegue outra sem ela \
-                     pedir.",
+                    "Tarefa #{} em revisão. Quem dá por feita é a pessoa; só pegue outra se ela já \
+                     tiver pedido.",
                     card.number
                 );
                 (said, self.leave_card(&board, card, to, Some(caller.id), &author, note)?)
@@ -548,7 +564,8 @@ impl Workspace {
             .gap(px(8.))
             .child(small(format!("#{number}")))
             .children(owner)
-            .when(!waits.is_empty() && !done, |d| {
+            // Quem já está nela resolveu o que esperava.
+            .when(!waits.is_empty() && !done && card.task.is_none(), |d| {
                 d.child(small(format!("espera {}", kanban::numbers(&waits))))
             })
             .child(div().flex_1())

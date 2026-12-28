@@ -184,6 +184,7 @@ impl Workspace {
             Ok(()) => {
                 self.flows.retain(|f| f.id != id);
                 self.editor = None;
+                self.load_boards(cx);
                 self.show_flows(window, cx);
             }
             Err(e) => self.say(format!("Não removi o fluxo: {e:#}"), true, cx),
@@ -667,6 +668,19 @@ impl Workspace {
                 cx.listener(move |t, _, w, cx| t.open_modal(Modal::RemoveFlow(id), w, cx)),
             ))
             .child(div().flex_1())
+            .child(
+                chip("fluxo-de-agentes", e.flow.agents)
+                    .gap(px(6.))
+                    .children(e.flow.agents.then(|| Icon::new(IconName::Check).size(px(13.))))
+                    .child("Agentes podem usar")
+                    .tooltip(tip("Um agente pode executar este fluxo numa tarefa do quadro"))
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        t.edit(None, w, cx, |f| {
+                            f.agents = !f.agents;
+                            Ok(())
+                        });
+                    })),
+            )
             .child(primary(
                 "usar-fluxo",
                 "Usar este fluxo",

@@ -50,6 +50,19 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// As colunas que vieram com os fluxos. Devolve se elas são novas neste banco.
+pub(super) fn link_flows(db: &Connection) -> Result<bool> {
+    let has = "SELECT 1 FROM pragma_table_info('card') WHERE name = 'flow_id'";
+    if db.prepare(has)?.exists([])? {
+        return Ok(false);
+    }
+    db.execute_batch(
+        "ALTER TABLE card ADD COLUMN flow_id INTEGER REFERENCES flow(id) ON DELETE SET NULL;
+         ALTER TABLE card ADD COLUMN joined_by INTEGER REFERENCES task(id) ON DELETE SET NULL;",
+    )?;
+    Ok(true)
+}
+
 impl Store {
     /// Liga o quadro; na primeira vez, com as colunas de fábrica.
     pub fn enable_board(&self, project: i64) -> Result<()> {
@@ -88,7 +101,8 @@ impl Store {
         })?;
         let columns = columns.collect::<Result<_, _>>()?;
         let mut q = self.db.prepare(
-            "SELECT id, number, column_id, title, body, criteria, suggested_by, task_id
+            "SELECT id, number, column_id, title, body, criteria, suggested_by, task_id,
+                    flow_id, joined_by
              FROM card WHERE project_id = ?1 ORDER BY position, id",
         )?;
         let cards = q.query_map([project], |r| {
@@ -101,6 +115,8 @@ impl Store {
                 criteria: r.get(5)?,
                 suggested_by: r.get(6)?,
                 task: r.get(7)?,
+                flow: r.get(8)?,
+                joined: r.get(9)?,
                 needs: vec![],
                 notes: vec![],
             })
@@ -120,7 +136,7 @@ impl Store {
             })?;
             card.notes = read.collect::<Result<_, _>>()?;
         }
-        Ok(Some(Board { columns, cards }))
+        Ok(Some(Board { columns, cards, reader: None }))
     }
 
     /// Grava um cartão novo no fim da coluna dele e devolve o número.
@@ -135,8 +151,9 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO card (project_id, number, column_id, position, title, body, criteria,
-                               suggested_by)
-             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM card), ?4, ?5, ?6, ?7)",
+                               suggested_by, flow_id)
+             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM card), ?4, ?5, ?6, ?7,
+                     ?8)",
             params![
                 project,
                 number,
@@ -144,7 +161,8 @@ impl Store {
                 card.title,
                 card.body,
                 card.criteria,
-                card.suggested_by
+                card.suggested_by,
+                card.flow
             ],
         )?;
         self.write_needs(project, tx.last_insert_rowid(), &card.needs)?;
@@ -156,8 +174,8 @@ impl Store {
     pub fn save_card(&self, project: i64, card: &Card) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
-            "UPDATE card SET title = ?2, body = ?3, criteria = ?4 WHERE id = ?1",
-            params![card.id, card.title, card.body, card.criteria],
+            "UPDATE card SET title = ?2, body = ?3, criteria = ?4, flow_id = ?5 WHERE id = ?1",
+            params![card.id, card.title, card.body, card.criteria, card.flow],
         )?;
         self.write_needs(project, card.id, &card.needs)?;
         Ok(tx.commit()?)
@@ -200,10 +218,18 @@ impl Store {
             }
         };
         tx.execute(
-            "UPDATE card SET column_id = ?2, position = ?3, task_id = ?4 WHERE id = ?1",
+            // Fora da coluna, o trabalho pode mudar: a junção de antes deixa de valer.
+            "UPDATE card SET column_id = ?2, position = ?3, task_id = ?4,
+                    joined_by = CASE WHEN column_id = ?2 THEN joined_by END
+             WHERE id = ?1",
             params![card, column, place, task],
         )?;
         Ok(tx.commit()?)
+    }
+
+    pub fn note_joined(&self, card: i64, by: i64) -> Result<()> {
+        self.db.execute("UPDATE card SET joined_by = ?2 WHERE id = ?1", [card, by])?;
+        Ok(())
     }
 
     pub fn accept_card(&self, card: i64) -> Result<()> {
@@ -383,5 +409,35 @@ mod tests {
         s.move_card(id, b.columns[0].id, None, None).unwrap();
         s.save_columns(p, &b.columns).unwrap();
         assert!(!s.board(p).unwrap().unwrap().columns.contains(&ideas));
+    }
+
+    #[test]
+    fn a_card_keeps_its_flow_and_forgets_the_join_when_it_moves() {
+        let (s, p) = store();
+        s.enable_board(p).unwrap();
+        let b = s.board(p).unwrap().unwrap();
+        let flow = s.flows().unwrap().iter().find(|f| f.flow.name == "Bug").unwrap().id;
+        s.add_card(p, &Card { flow: Some(flow), ..new(&b, "a") }).unwrap();
+        let mut t = Task {
+            id: 0,
+            project_id: p,
+            title: "piloto".into(),
+            harness: "claude".into(),
+            model: None,
+            dir: "/tmp/loja".into(),
+            branch: None,
+            base_commit: None,
+        };
+        s.add_task(&mut t).unwrap();
+        let card = || s.board(p).unwrap().unwrap().cards.remove(0);
+        let [review, doing] = [Role::Review, Role::Doing].map(|r| b.column_for(r).unwrap());
+        s.move_card(card().id, review, None, None).unwrap();
+        s.note_joined(card().id, t.id).unwrap();
+        s.move_card(card().id, review, None, None).unwrap();
+        assert_eq!((card().flow, card().joined), (Some(flow), Some(t.id)));
+        s.move_card(card().id, doing, None, None).unwrap();
+        assert_eq!(card().joined, None);
+        s.remove_flow(flow).unwrap();
+        assert_eq!(card().flow, None);
     }
 }

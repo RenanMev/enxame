@@ -32,6 +32,11 @@ impl Site {
         self.place(title, git::head_commit(&self.repo)?)
     }
 
+    /// Como `root`, mas a partir do último commit de outra pasta do projeto.
+    pub fn root_from(&self, title: &str, dir: &Path) -> Result<Place> {
+        self.place(title, git::head_commit(dir)?)
+    }
+
     fn place(&self, title: &str, commit: String) -> Result<Place> {
         let tree = git::create_worktree_at(&self.repo, title, commit)?;
         if let Err(e) = self.prepare(&tree.path) {

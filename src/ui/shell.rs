@@ -340,7 +340,7 @@ impl Workspace {
             .iter()
             .filter_map(|id| self.task(*id))
             .map(|t| {
-                let row = self.render_task_row(t, true, awake, cx);
+                let row = self.render_task_row(t, true, false, awake, cx);
                 let (item, height) = self.render_active_item(t, row, cx);
                 extra += height;
                 item
@@ -476,12 +476,14 @@ impl Workspace {
     /// Cabeçalho que recolhe e, abaixo, os terminais do projeto.
     fn render_project(&self, project: &Project, awake: bool, cx: &mut Context<Self>) -> AnyElement {
         let id = project.id;
-        let tasks: Vec<_> = self.tasks.iter().filter(|t| t.project_id == id).collect();
+        let tasks = self.tasks_in(id);
         let count = tasks.len();
         let open = !self.collapsed.contains(&id);
         let group = SharedString::from(format!("grupo-{id}"));
-        let rows: Vec<_> =
-            tasks.into_iter().map(|t| self.render_task_row(t, false, awake, cx)).collect();
+        let rows: Vec<_> = tasks
+            .into_iter()
+            .map(|(t, helper)| self.render_task_row(t, false, helper, awake, cx))
+            .collect();
         // Um projeto vazio já oferece o próximo passo.
         let rows =
             if count > 0 {
@@ -581,10 +583,12 @@ impl Workspace {
         &self,
         task: &Task,
         in_active: bool,
+        helper: bool,
         awake: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = task.id;
+        let indent = if helper { 18. } else { 0. };
         let on = self.active == Some(id) && self.page == Page::Task;
         let status = self.status(id, cx);
         let (added, removed) = self.totals.get(&id).copied().unwrap_or_default();
@@ -615,7 +619,12 @@ impl Workspace {
             .mx(px(8.))
             .px(px(10.))
             // Dentro do projeto, o nome alinha com o nome do projeto.
-            .when(!in_active, |d| d.pl(px(34.)))
+            .when(!in_active, |d| d.pl(px(34. + indent)))
+            // O fio que liga o ajudante a quem o abriu.
+            .when(helper, |d| {
+                let thread = div().absolute().left(px(17.)).top(px(-GAP)).bottom(px(0.));
+                d.child(thread.w(px(1.)).bg(line_strong()))
+            })
             .rounded(px(7.))
             .flex()
             .items_center()
@@ -665,14 +674,24 @@ impl Workspace {
             .when(!in_active, |d| {
                 d.children(task_icon(&self.shown_harness(task)).map(|icon| {
                     let icon = icon.size(px(13.)).text_color(faint());
-                    div().absolute().left(px(12.)).top(px(11.)).child(icon)
+                    div().absolute().left(px(12. + indent)).top(px(11.)).child(icon)
                 }))
             })
             .when(!in_active, |d| {
                 d.child(div().flex_none().group_hover(group.clone(), |s| s.opacity(0.)).map(|d| {
                     match number {
                         Some(n) => d.child(keycap((n + 1).to_string())),
-                        None => d.child(stat(added, removed)),
+                        None => match self.helper_mark(id, helper, cx) {
+                            Some((said, color)) => d.child(
+                                div()
+                                    .max_w(px(110.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(color)
+                                    .child(said),
+                            ),
+                            None => d.child(stat(added, removed)),
+                        },
                     }
                 }))
             })
@@ -693,6 +712,20 @@ impl Workspace {
                             self.render_clash_mark(id, "botoes").map(|m| div().px(px(6.)).child(m)),
                         )
                         .children(self.compare_row_button(id, cx))
+                        .when(self.is_pilot(id), |d| {
+                            d.child(
+                                icon_button(
+                                    ("cancelar-ajudantes", id as u64),
+                                    Lucide::UserX,
+                                    "Não deixar abrir mais ajudantes",
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.stop_pilot(id, cx)
+                                    }),
+                                )
+                                .size(px(24.)),
+                            )
+                        })
                         .child(
                             icon_button(
                                 ("renomear-tarefa", id as u64),
@@ -745,6 +778,23 @@ impl Workspace {
                 |d, t| d.opacity(t.clamp(0., 1.)),
             )
             .into_any_element()
+    }
+
+    /// O que um ajudante, ou um fluxo andando, está fazendo agora.
+    fn helper_mark(&self, id: i64, helper: bool, cx: &gpui::App) -> Option<(String, gpui::Hsla)> {
+        let flow = self.run_line(id);
+        match self.status(id, cx)? {
+            Status::NeedsReply if helper || flow.is_some() => {
+                Some(("precisa de você".into(), coral()))
+            }
+            Status::Working if helper || flow.is_some() => {
+                Some((flow.unwrap_or("trabalhando".into()), muted()))
+            }
+            Status::Done | Status::Exited(_) if helper && flow.is_some() => {
+                Some(("pronta".into(), green()))
+            }
+            _ => None,
+        }
     }
 
     fn render_tabs(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {

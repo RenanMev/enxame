@@ -105,6 +105,13 @@ impl Workspace {
 
     /// Como o terminal está para quem espera por ele, contando a fila.
     pub fn control_state(&self, task: i64, cx: &App) -> State {
+        if self
+            .runs
+            .get(&task)
+            .is_some_and(|l| l.run.progress == crate::flow::engine::Progress::Finished)
+        {
+            return State::Ready;
+        }
         let now = Instant::now();
         let open_for = self
             .agent_view(task)

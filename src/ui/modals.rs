@@ -189,7 +189,7 @@ impl Workspace {
         self.choose_flow(id, window, cx);
     }
 
-    fn choose_flow(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_flow(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Modal::NewTask(form)) = &mut self.modal {
             form.flow = Some(id);
             form.extra.compare = false;

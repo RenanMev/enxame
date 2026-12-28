@@ -22,6 +22,6 @@ Escolha o menor fluxo que cobre o risco. Na dúvida entre dois, o maior.
 
 Quem escreveu tende a aprovar o próprio trabalho. Use, nesta ordem: o piloto, quando foi um ajudante que fez; um subagente seu com contexto limpo, que recebe só a tarefa e o diff; ou outro agente pelo `enxame abrir`.
 
-## Se a pessoa quer que o Enxame garanta a ordem
+## Quem garante a ordem
 
-Aqui a ordem depende de você segui-la. Na tela **Fluxos** do Enxame a pessoa monta as mesmas etapas, e o app só avança quando cada uma termina. Sugira isso para um fluxo que se repete muito.
+Nas tarefas que você faz sozinho, a ordem depende de você segui-la. Com `enxame tarefa executar <n> --fluxo <nome>`, o app só avança quando cada etapa termina. `enxame fluxos` lista os que você pode usar; a pessoa cria outros na tela **Fluxos** e libera cada um em "Agentes podem usar".

@@ -51,6 +51,7 @@ icon_assets!(
         PanelLeft,
         X,
         Trash,
+        UserX,
         LogOut,
         ArrowDown,
         MessageSquare,

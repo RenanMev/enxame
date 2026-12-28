@@ -444,6 +444,7 @@ impl Workspace {
     /// Chamado quando um terminal sai: o número dele pode ser reaproveitado.
     pub fn after_removal(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.load_groups(cx);
+        self.load_openers();
         // A tarefa do quadro que estava com ele ficou sem dono.
         self.load_boards(cx);
         self.start.compare.columns.remove(&id);
