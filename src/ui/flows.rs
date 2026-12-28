@@ -986,6 +986,19 @@ impl Workspace {
                 }),
             )
         };
+        let deadline = |key: &'static str, icon: Icon, tip: &'static str, more: bool| {
+            icon_button(
+                key,
+                icon,
+                tip,
+                cx.listener(move |t, _, w, cx| {
+                    t.edit(None, w, cx, |f| {
+                        f.minutes = Some(model::step_minutes(f.minutes, more));
+                        Ok(())
+                    });
+                }),
+            )
+        };
         let exits = def.exits().iter().map(|exit| {
             let targets: Vec<String> = def
                 .targets(*exit)
@@ -1127,6 +1140,25 @@ impl Workspace {
                                     .child(e.flow.attempts.unwrap_or(def.max_returns).to_string()),
                             )
                             .child(step_count("mais", Icon::new(IconName::Plus), "Mais", 1)),
+                    )
+                })
+                .when(returns && e.flow.attempts.is_some(), |d| {
+                    let now = e.flow.minutes.map_or("sem".into(), |m| format!("{m} min"));
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(13.))
+                            .child(div().flex_1().child("Prazo de trabalho"))
+                            .child(deadline(
+                                "menos-prazo",
+                                Icon::new(IconName::Minus),
+                                "Menos",
+                                false,
+                            ))
+                            .child(div().w(px(60.)).text_center().child(now))
+                            .child(deadline("mais-prazo", Icon::new(IconName::Plus), "Mais", true)),
                     )
                 })
                 .child(block(

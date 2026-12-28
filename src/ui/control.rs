@@ -385,10 +385,12 @@ impl Workspace {
         {
             return Err("O seu pedido anterior de abrir um ajudante ainda não terminou.".into());
         }
-        // Um fluxo que terminou não ocupa lugar; um agente ocupa enquanto está na lista.
+        // Um fluxo que terminou ou foi cancelado não ocupa lugar; um agente ocupa enquanto está na lista.
         let working = |id: &i64| {
             self.task(*id).is_some()
-                && self.runs.get(id).is_none_or(|l| l.run.progress != Progress::Finished)
+                && self.runs.get(id).is_none_or(|l| {
+                    !matches!(l.run.progress, Progress::Finished | Progress::Cancelled)
+                })
         };
         let mine = self.openers.iter().filter(|(_, by)| **by == caller.id);
         if mine.filter(|(id, _)| working(id)).count() >= rules::MAX_OPENED {

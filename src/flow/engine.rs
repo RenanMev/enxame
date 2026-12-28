@@ -67,6 +67,17 @@ pub enum Cause {
     Attempts,
 }
 
+impl Cause {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Repeated => "Falha repetida",
+            Self::Environment => "Ambiente indisponível",
+            Self::Deadline => "Prazo esgotado",
+            Self::Attempts => "Tentativas esgotadas",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Need {
     pub why: String,

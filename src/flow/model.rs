@@ -134,6 +134,15 @@ pub struct Flow {
 
 pub const MAX_ATTEMPTS: u32 = 20;
 pub const MAX_MINUTES: u32 = 24 * 60;
+const DEFAULT_MINUTES: u32 = 60;
+
+/// O prazo seguinte no editor: de 5 em 5 minutos, sem sair do que é aceito. Um Ralph sem
+/// prazo ganha o de um novo.
+pub fn step_minutes(now: Option<u32>, more: bool) -> u32 {
+    let Some(now) = now else { return DEFAULT_MINUTES };
+    let next = if more { (now / 5 + 1) * 5 } else { now.saturating_sub(1) / 5 * 5 };
+    next.clamp(1, MAX_MINUTES)
+}
 
 /// Um caminho paralelo. Vazio é o tronco; cada divisão acrescenta `/etapa.saída.número`.
 pub type Lane = String;
@@ -786,7 +795,7 @@ pub fn ralph() -> Flow {
         ],
         agents: false,
         attempts: Some(3),
-        minutes: Some(60),
+        minutes: Some(DEFAULT_MINUTES),
     }
 }
 
@@ -1040,6 +1049,15 @@ mod tests {
         for f in examples().into_iter().chain(agent_flows()) {
             assert_eq!(f.rival_loop(agent(true)), None, "{}", f.name);
         }
+    }
+
+    #[test]
+    fn the_editor_never_leaves_the_accepted_deadlines() {
+        let less = [60, 7, 5, 1].map(|n| step_minutes(Some(n), false));
+        assert_eq!(less, [55, 5, 1, 1]);
+        let more = [1, 7, 60, MAX_MINUTES].map(|n| step_minutes(Some(n), true));
+        assert_eq!(more, [5, 10, 65, MAX_MINUTES]);
+        assert_eq!(step_minutes(None, false), 60);
     }
 
     #[test]

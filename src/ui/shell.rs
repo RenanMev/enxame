@@ -783,6 +783,13 @@ impl Workspace {
     /// O que um ajudante, ou um fluxo andando, está fazendo agora.
     fn helper_mark(&self, id: i64, helper: bool, cx: &gpui::App) -> Option<(String, gpui::Hsla)> {
         let flow = self.run_line(id);
+        if self
+            .runs
+            .get(&id)
+            .is_some_and(|l| l.run.progress == crate::flow::engine::Progress::Cancelled)
+        {
+            return Some(("cancelado".into(), muted()));
+        }
         match self.status(id, cx)? {
             Status::NeedsReply if helper || flow.is_some() => {
                 Some(("precisa de você".into(), coral()))
