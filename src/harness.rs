@@ -2,6 +2,7 @@
 //! oficial que a pessoa instalou; login e assinatura ficam com ele.
 
 mod capabilities;
+pub mod version;
 
 use std::{
     io::Read as _,
