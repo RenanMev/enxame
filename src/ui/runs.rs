@@ -314,9 +314,9 @@ impl Workspace {
         }
         for action in actions {
             match action {
-                Action::Ask { step, round, fresh, follow, force } => {
+                Action::Ask { step, round, fresh, follow, force, restart } => {
                     if let Err(e) =
-                        self.ask_agent(task, step, round, fresh, follow, force, window, cx)
+                        self.ask_agent(task, step, round, fresh, follow, force, restart, window, cx)
                     {
                         let why = format!("O agente não abriu: {e:#}");
                         self.tell(task, Event::Failed { step, why }, window, cx);
@@ -467,6 +467,7 @@ impl Workspace {
         fresh: String,
         follow: String,
         force: bool,
+        restart: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -479,9 +480,13 @@ impl Workspace {
             anyhow::bail!("a pasta {} não existe mais", dir.display());
         }
         notice::prepare(&dir, step, round)?;
-        let open = self
-            .step_tab(task, step)
-            .is_some_and(|(_, tab)| !matches!(tab.view.read(cx).status(), Status::Exited(_)));
+        let open = self.step_tab(task, step).is_some_and(|(_, tab)| {
+            let view = tab.view.read(cx);
+            // Trocar o terminal apagaria o que a pessoa escreveu ou a pergunta que ela vê:
+            // nesse caso o pedido espera na fila, como sempre.
+            let busy = view.has_draft() || view.asking();
+            !matches!(view.status(), Status::Exited(_)) && (!restart || busy)
+        });
         let now = Instant::now();
         if let Some(live) = self.runs.get_mut(&task) {
             live.asked.insert(step, now);

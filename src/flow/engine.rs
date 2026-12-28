@@ -172,12 +172,14 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// Fala com o agente da etapa: `follow` se ele ainda estiver aberto, `fresh` se não.
+    /// Com `restart`, começa outra conversa mesmo que a anterior esteja aberta.
     Ask {
         step: StepId,
         round: u32,
         fresh: String,
         follow: String,
         force: bool,
+        restart: bool,
     },
     Command {
         step: StepId,
@@ -592,7 +594,11 @@ impl Run {
         s.nagged = false;
         match kind {
             Kind::Start => {}
-            Kind::Agent => self.ask(step, &note, false, out),
+            Kind::Agent => {
+                // Cada tentativa do Ralph começa do zero, só com o pedido e o último erro.
+                let restart = self.attempt().is_some_and(|(now, _)| now > 1);
+                self.ask_with(step, &note, false, restart, out);
+            }
             Kind::Command => {
                 s.round += 1;
                 s.state = State::Working;
@@ -742,6 +748,17 @@ impl Run {
     // ---- o que é dito aos agentes ----
 
     fn ask(&mut self, step: StepId, note: &str, force: bool, out: &mut Actions) {
+        self.ask_with(step, note, force, false, out);
+    }
+
+    fn ask_with(
+        &mut self,
+        step: StepId,
+        note: &str,
+        force: bool,
+        restart: bool,
+        out: &mut Actions,
+    ) {
         let s = self.at(step);
         s.round += 1;
         s.state = State::Working;
@@ -750,7 +767,7 @@ impl Run {
         let ending = self.ending(step, round);
         let follow = format!("{note}\n\n{ending}");
         let fresh = self.brief(step, note, &ending);
-        out.push(Action::Ask { step, round, fresh, follow, force });
+        out.push(Action::Ask { step, round, fresh, follow, force, restart });
     }
 
     fn brief(&self, step: StepId, note: &str, ending: &str) -> String {
@@ -1217,6 +1234,32 @@ mod tests {
         r.pause();
         assert_eq!(short(&r.resume()), ["roda 3"]);
         assert_eq!(short(&test_ends(&mut r, 1)), ["chama 3"]);
+    }
+
+    #[test]
+    fn only_a_new_attempt_starts_a_new_conversation() {
+        let restarts = |a: &Actions| matches!(a[0], Action::Ask { restart: true, .. });
+        let mut r = ralph(3);
+        assert!(!restarts(&r.start()));
+        assert!(!restarts(&r.on(Event::Silent { step: 2 })), "lembrete");
+        let notice = Notice { outcome: Outcome::Ok, summary: "x".into() };
+        let problem = Some("Falta commit.".into());
+        assert!(!restarts(&r.on(Event::Notice { step: 2, round: 2, notice, problem })));
+
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        let back = test_ends(&mut r, 7);
+        assert!(restarts(&back));
+        assert!(fresh(&back).contains("corrigir o frete") && fresh(&back).contains("saída 7"));
+        assert!(!restarts(&r.on(Event::Silent { step: 2 })), "lembrete da segunda tentativa");
+        say(&mut r, 2, Outcome::Stuck, "qual moeda?");
+        let retry = Event::Choose { step: 2, choice: Choice::Retry, text: "real".into() };
+        assert!(!restarts(&r.on(retry)), "a resposta vai para quem perguntou");
+
+        // Num fluxo comum, a devolução continua na mesma conversa.
+        let mut r = run(1);
+        r.start();
+        say(&mut r, 2, Outcome::Ok, "x");
+        assert!(!restarts(&test_ends(&mut r, 1)));
     }
 
     /// Como a versão anterior gravava: com `max_returns` 1, cabem duas execuções do teste.
