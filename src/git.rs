@@ -5,6 +5,10 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -109,11 +113,76 @@ pub fn own_folder(dir: &Path) -> Result<PathBuf> {
     Ok(folder)
 }
 
-pub fn create_worktree(repo: &Path, title: &str) -> Result<Worktree> {
-    create_worktree_at(repo, title, head_commit(repo)?)
+/// O projeto já não está no commit que a pessoa conferiu.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseMoved;
+
+impl std::fmt::Display for BaseMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("o projeto mudou de commit depois da conferência")
+    }
 }
 
-/// Como `create_worktree`, mas partindo de um commit escolhido.
+impl std::error::Error for BaseMoved {}
+
+/// Falha com `BaseMoved` se o projeto saiu do commit que a pessoa viu.
+pub fn confirm_base(repo: &Path, base: &str) -> Result<()> {
+    if head_commit(repo)? != base {
+        return Err(BaseMoved.into());
+    }
+    Ok(())
+}
+
+/// A pessoa desistiu de uma criação que já tinha começado.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.is_set() {
+            bail!("a criação foi cancelada");
+        }
+        Ok(())
+    }
+}
+
+/// Uma cópia por título, todas do commit que a pessoa conferiu. Se ele já não é o
+/// atual, recusa antes de criar qualquer coisa. Cancelada no meio, desfaz o que criou.
+pub fn create_worktrees(
+    repo: &Path,
+    titles: &[String],
+    base: &str,
+    cancel: &Cancel,
+) -> Result<Vec<Result<Worktree>>> {
+    cancel.check()?;
+    confirm_base(repo, base)?;
+    let mut made = vec![];
+    for title in titles {
+        // Daqui em diante vale o commit confirmado, mesmo que o projeto ande.
+        made.push(create_worktree_at(repo, title, base.into()));
+        if let Err(e) = cancel.check() {
+            undo_worktrees(repo, made.iter().flatten());
+            return Err(e);
+        }
+    }
+    Ok(made)
+}
+
+pub fn undo_worktrees<'a>(repo: &Path, trees: impl IntoIterator<Item = &'a Worktree>) {
+    for tree in trees {
+        undo_worktree(repo, &tree.path, &tree.branch);
+    }
+}
+
+/// Cria a partir de um commit escolhido, sem conferir onde o projeto está.
 pub fn create_worktree_at(repo: &Path, title: &str, base_commit: String) -> Result<Worktree> {
     // Quem perde a disputa pelo nome poderia desfazer a criação de quem ganhou.
     static CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -138,6 +207,72 @@ pub fn create_worktree_at(repo: &Path, title: &str, base_commit: String) -> Resu
         return Err(e);
     }
     Ok(Worktree { path, branch, base_commit })
+}
+
+/// O commit de onde uma cópia partiria e o que está na pasta e não iria junto.
+/// Guarda só nomes: nenhum arquivo é aberto.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    pub base: String,
+    pub subject: String,
+    /// `None` com o HEAD solto.
+    pub branch: Option<String>,
+    /// Arquivos do commit que a pasta mudou ou apagou.
+    pub changed: Vec<String>,
+    /// Arquivos que o commit não tem.
+    pub new: Vec<String>,
+    /// Pastas inteiras ignoradas saem agrupadas, como `node_modules/`.
+    pub ignored: Vec<String>,
+}
+
+/// `None` quando o repositório ainda não tem commits.
+pub fn preview(repo: &Path) -> Result<Option<Preview>> {
+    // O commit e a lista saem da mesma leitura, então falam da mesma base.
+    let status = git(
+        repo,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--no-renames",
+        ],
+    )?;
+    let mut found = Preview::default();
+    for entry in status.split_terminator('\0') {
+        let Some((kind, rest)) = entry.split_once(' ') else { continue };
+        // O caminho é sempre o último campo e pode ter espaços.
+        let path = |fields: usize| rest.splitn(fields, ' ').nth(fields - 1).map(String::from);
+        match kind {
+            "#" => match rest.split_once(' ') {
+                Some(("branch.oid", "(initial)")) => return Ok(None),
+                Some(("branch.oid", id)) => found.base = id.into(),
+                Some(("branch.head", name)) if name != "(detached)" => {
+                    found.branch = Some(name.into())
+                }
+                _ => {}
+            },
+            "1" => {
+                let added = rest.split(' ').next().is_some_and(|state| state.contains('A'));
+                let list = if added { &mut found.new } else { &mut found.changed };
+                list.extend(path(8));
+            }
+            "u" => found.changed.extend(path(10)),
+            "?" => found.new.push(rest.into()),
+            // As cópias do próprio Enxame não interessam a quem vai criar outra.
+            "!" if !rest.starts_with(".enxame/") => found.ignored.push(rest.into()),
+            _ => {}
+        }
+    }
+    if found.base.is_empty() {
+        bail!("o git não disse em que commit a pasta está");
+    }
+    found.new.sort();
+    let subject = git(repo, &["log", "-1", "--no-show-signature", "--format=%s", &found.base])?;
+    found.subject = subject.trim().into();
+    Ok(Some(found))
 }
 
 /// Desfaz um worktree recém-criado, em que ninguém trabalhou.
@@ -554,6 +689,10 @@ mod tests {
         git(p, &["commit", "-qm", "c"]).unwrap();
     }
 
+    fn at_head(p: &Path, title: &str) -> Result<Worktree> {
+        create_worktree_at(p, title, head_commit(p)?)
+    }
+
     #[test]
     fn slugs() {
         assert_eq!(slug("Corrigir AÇÃO do botão!"), "corrigir-acao-do-botao");
@@ -564,6 +703,150 @@ mod tests {
             "adicionar-testes-de-integracao-ao"
         );
         assert_eq!(slug(&"a".repeat(90)).len(), 36);
+    }
+
+    #[test]
+    fn preview_lists_what_stays_out_without_reading_it() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        assert_eq!(preview(&p).unwrap(), None, "sem commit não há base");
+        std::fs::write(p.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
+        for name in ["staged", "unstaged", "os dois", "apagado", "ação.txt"] {
+            std::fs::write(p.join(name), "um\n").unwrap();
+        }
+        commit(&p, "a.txt", "um\n");
+        let clean = preview(&p).unwrap().unwrap();
+        let base = head_commit(&p).unwrap();
+        let expected = Preview {
+            base: base.clone(),
+            subject: "c".into(),
+            branch: Some("main".into()),
+            ..Default::default()
+        };
+        assert_eq!(clean, expected);
+
+        std::fs::write(p.join("staged"), "dois\n").unwrap();
+        std::fs::write(p.join("os dois"), "dois\n").unwrap();
+        std::fs::write(p.join("novo staged"), "x\n").unwrap();
+        git(&p, &["add", "-A"]).unwrap();
+        std::fs::write(p.join("os dois"), "três\n").unwrap();
+        std::fs::write(p.join("unstaged"), "dois\n").unwrap();
+        std::fs::write(p.join("ação.txt"), "dois\n").unwrap();
+        std::fs::remove_file(p.join("apagado")).unwrap();
+        std::fs::create_dir_all(p.join("pasta nova")).unwrap();
+        std::fs::write(p.join("pasta nova/é novo.txt"), "x\n").unwrap();
+        std::fs::write(p.join(".env"), "CHAVE=segredo-do-env\n").unwrap();
+        std::fs::write(p.join("pasta nova/.env"), "CHAVE=segredo-do-env\n").unwrap();
+        std::fs::create_dir(p.join("node_modules")).unwrap();
+        std::fs::write(p.join("node_modules/x.js"), "x").unwrap();
+        own_folder(&p).unwrap();
+
+        let status = || git(&p, &["status", "--porcelain"]).unwrap();
+        let before = status();
+        let mut dirty = preview(&p).unwrap().unwrap();
+        assert_eq!(status(), before);
+        assert!(!format!("{dirty:?}").contains("segredo-do-env"));
+        dirty.changed.sort();
+        dirty.ignored.sort();
+        assert_eq!(dirty.base, base);
+        assert_eq!(dirty.changed, ["apagado", "ação.txt", "os dois", "staged", "unstaged"]);
+        assert_eq!(dirty.new, ["novo staged", "pasta nova/é novo.txt"]);
+        assert_eq!(dirty.ignored, [".env", "node_modules/", "pasta nova/.env"]);
+
+        git(&p, &["checkout", "-q", "--detach"]).unwrap();
+        assert_eq!(preview(&p).unwrap().unwrap().branch, None);
+    }
+
+    #[test]
+    fn preview_shows_conflicted_files_as_changed() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "um nome.txt", "um\n");
+        git(&p, &["switch", "-q", "-c", "outra"]).unwrap();
+        commit(&p, "um nome.txt", "dois\n");
+        git(&p, &["switch", "-q", "main"]).unwrap();
+        commit(&p, "um nome.txt", "três\n");
+        assert_eq!(merge(&p, "outra", "junta").unwrap(), ["um nome.txt"]);
+        assert_eq!(preview(&p).unwrap().unwrap().changed, ["um nome.txt"]);
+    }
+
+    #[test]
+    fn copies_only_start_from_the_confirmed_commit() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "a.txt", "um\n");
+        let seen = preview(&p).unwrap().unwrap();
+        commit(&p, "a.txt", "dois\n");
+        let titles = ["um".to_string(), "dois".to_string()];
+        let refused = create_worktrees(&p, &titles, &seen.base, &Cancel::default()).unwrap_err();
+        assert!(refused.is::<BaseMoved>(), "{refused:#}");
+        assert!(!worktrees_of(&p).exists());
+        assert_eq!(git(&p, &["branch", "--list", "enxame/*"]).unwrap(), "");
+
+        std::fs::write(p.join("a.txt"), "só na pasta\n").unwrap();
+        let seen = preview(&p).unwrap().unwrap();
+        assert_eq!(seen.changed, ["a.txt"]);
+        let made = create_worktrees(&p, &titles, &seen.base, &Cancel::default()).unwrap();
+        assert_eq!(made.len(), 2);
+        for tree in made.into_iter().map(Result::unwrap) {
+            assert_eq!(head_commit(&tree.path).unwrap(), seen.base);
+            assert_eq!(tree.base_commit, seen.base);
+            assert_eq!(std::fs::read_to_string(tree.path.join("a.txt")).unwrap(), "dois\n");
+        }
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "só na pasta\n");
+    }
+
+    #[test]
+    fn cancelling_leaves_no_branch_or_folder() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        std::fs::write(p.join(".gitignore"), ".env\n").unwrap();
+        commit(&p, "a.txt", "um\n");
+        std::fs::write(p.join("a.txt"), "dois\n").unwrap();
+        std::fs::write(p.join("um novo.txt"), "x\n").unwrap();
+        std::fs::write(p.join(".env"), "x\n").unwrap();
+        let state = || {
+            let status = git(&p, &["status", "--porcelain"]).unwrap();
+            let trees = git(&p, &["worktree", "list", "--porcelain"]).unwrap();
+            (status, trees, git(&p, &["branch", "--list"]).unwrap())
+        };
+        let before = state();
+        let base = preview(&p).unwrap().unwrap().base;
+        let titles = ["um".to_string(), "dois".to_string()];
+
+        let cancel = Cancel::default();
+        cancel.set();
+        assert!(create_worktrees(&p, &titles, &base, &cancel).is_err());
+        assert_eq!(state(), before);
+        assert!(!worktrees_of(&p).exists());
+
+        // Com a primeira cópia já feita: o hook avisa e espera pelo cancelamento.
+        let (ready, go) = (dir.path().join("pronto"), dir.path().join("siga"));
+        let hook = p.join(".git/hooks/post-checkout");
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+            ready.display(),
+            go.display()
+        );
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        // Escrito por outro processo: um fork de outro teste não segura o arquivo aberto.
+        let write = "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"";
+        let wrote = Command::new("sh").args(["-c", write, "sh", &script]).arg(&hook).status();
+        assert!(wrote.unwrap().success());
+        let cancel = Cancel::default();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| create_worktrees(&p, &titles, &base, &cancel));
+            while !ready.exists() && !job.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let was_there = worktrees_of(&p).join("um").exists();
+            cancel.set();
+            std::fs::write(&go, "").unwrap();
+            assert!(job.join().unwrap().is_err());
+            assert!(was_there, "o cancelamento tem de chegar com a cópia já criada");
+        });
+        assert_eq!(state(), before);
+        assert!(!worktrees_of(&p).join("um").exists() && !worktrees_of(&p).join("dois").exists());
     }
 
     #[test]
@@ -635,11 +918,11 @@ mod tests {
     fn worktree_lifecycle_keeps_commits_and_protects_work() {
         let dir = repo();
         let p = dir.path().join("repo");
-        assert!(create_worktree(&p, "x").unwrap_err().to_string().contains("commits"));
+        assert!(at_head(&p, "x").unwrap_err().to_string().contains("commits"));
         commit(&p, "a.txt", "um\ndois\n");
 
-        let w = create_worktree(&p, "Tarefa").unwrap();
-        let w2 = create_worktree(&p, "Tarefa").unwrap();
+        let w = at_head(&p, "Tarefa").unwrap();
+        let w2 = at_head(&p, "Tarefa").unwrap();
         assert_eq!((w.branch.as_str(), w2.branch.as_str()), ("enxame/tarefa", "enxame/tarefa-2"));
         assert_eq!(w.path, p.join(".enxame/tarefa"));
         assert_eq!(uncommitted_count(&p).unwrap(), 0, "as cópias não sujam o projeto");
@@ -684,7 +967,7 @@ mod tests {
         let dir = repo();
         let p = dir.path().join("repo");
         commit(&p, "a.txt", "um\n");
-        let root = create_worktree(&p, "frete").unwrap();
+        let root = at_head(&p, "frete").unwrap();
         let lane = |n: u32| {
             let at = head_commit(&root.path).unwrap();
             create_worktree_at(&p, &format!("frete caminho {n}"), at).unwrap()

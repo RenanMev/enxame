@@ -1074,16 +1074,38 @@ impl Workspace {
         ) {
             self.modal = None;
         }
+        // O pedido de sair pode ter coberto a janela que esperava.
+        if let Some(Modal::ConfirmQuit { back, .. }) = &mut self.modal {
+            if matches!(back.as_deref(), Some(Modal::NewTask(NewTaskForm { busy: true, .. }))) {
+                *back = None;
+            }
+        }
     }
 
     /// O erro aparece na janela que pediu; se ela já fechou, num aviso.
     pub fn new_task_failed(&mut self, text: String, cx: &mut Context<Self>) {
-        match &mut self.modal {
-            Some(Modal::NewTask(form)) if form.busy => {
+        match self.new_task_form().filter(|f| f.busy) {
+            Some(form) => {
                 form.busy = false;
                 form.error = Some(text.into());
             }
-            _ => self.say(text, true, cx),
+            None => self.say(text, true, cx),
+        }
+    }
+
+    /// Como `new_task_failed`; se a base mudou, mostra a nova e espera outro clique.
+    pub fn creation_failed(&mut self, what: &str, e: anyhow::Error, cx: &mut Context<Self>) {
+        let moved = e.is::<git::BaseMoved>() && self.new_task_form().is_some_and(|f| f.busy);
+        if moved {
+            self.load_base(cx);
+            self.new_task_failed(
+                "O projeto mudou de commit depois da conferência, e nada foi criado. Confira a \
+                 nova base e abra de novo."
+                    .into(),
+                cx,
+            );
+        } else {
+            self.new_task_failed(format!("{what}: {e:#}"), cx);
         }
     }
 
@@ -1094,7 +1116,9 @@ impl Workspace {
         model: Option<String>,
         prompt: String,
         name: String,
-        worktree: bool,
+        // O commit que a pessoa viu; `None` abre na própria pasta.
+        base: Option<String>,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1103,14 +1127,26 @@ impl Workspace {
         let title = task_title(&name, &prompt, &self.harness(&harness_id).name);
         let title2 = title.clone();
         let root = project.path.clone();
+        let asked = cancel.clone();
         let work = cx.background_spawn(async move {
-            let made =
-                if worktree { Some(git::create_worktree(&project.path, &title2)?) } else { None };
+            let made = if let Some(base) = base {
+                git::create_worktrees(&project.path, &[title2], &base, &asked)?.pop().transpose()?
+            } else {
+                None
+            };
             anyhow::Ok((project.path, made))
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                // Cancelado depois da última conferência: ainda dá para desfazer.
+                if cancel.is_set() {
+                    if let Ok((_, Some(tree))) = made {
+                        cx.background_spawn(async move { git::undo_worktrees(&root, [&tree]) })
+                            .detach();
+                    }
+                    return;
+                }
                 let saved = made.and_then(|(path, tree)| {
                     let mut task = Task {
                         id: 0,
@@ -1146,7 +1182,7 @@ impl Workspace {
                             );
                         }
                     }
-                    Err(e) => this.new_task_failed(format!("Não consegui criar: {e:#}"), cx),
+                    Err(e) => this.creation_failed("Não consegui criar", e, cx),
                 }
                 cx.notify();
             })

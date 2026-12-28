@@ -31,6 +31,7 @@ use crate::{
         notice,
         work::{self, Site},
     },
+    git,
     harness::{self, Start},
     kanban::{self, Role as Column},
     store::Task,
@@ -150,6 +151,8 @@ impl Workspace {
         request: String,
         name: String,
         author: Option<(String, String)>,
+        base: String,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -159,15 +162,25 @@ impl Workspace {
         let Some(site) = self.site(project) else { return };
         let title = task_title(&name, &request, &flow.name);
         let title2 = title.clone();
+        let asked = cancel.clone();
         let work = cx.background_spawn(async move {
+            // Uma recusa não pode deixar o autor gravado.
+            asked.check()?;
+            git::confirm_base(&site.repo, &base)?;
             if let Some((name, email)) = author {
-                crate::git::set_identity(&site.repo, &name, &email)?;
+                git::set_identity(&site.repo, &name, &email)?;
             }
-            site.root(&title2)
+            site.root(&title2, &base, &asked)
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                if cancel.is_set() {
+                    if let (Ok(place), Some(site)) = (made, this.site(project)) {
+                        cx.background_spawn(async move { site.undo([&place]) }).detach();
+                    }
+                    return;
+                }
                 let saved = made.and_then(|place| {
                     let mut task = Task {
                         id: 0,
@@ -196,7 +209,7 @@ impl Workspace {
                         this.begin_run(id, Run::new(flow, request, place), window, cx);
                         this.select_task(id, window, cx);
                     }
-                    Err(e) => this.new_task_failed(format!("Não consegui começar: {e:#}"), cx),
+                    Err(e) => this.creation_failed("Não consegui começar", e, cx),
                 }
                 cx.notify();
             })

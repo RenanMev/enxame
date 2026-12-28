@@ -184,6 +184,7 @@ Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo
 ## Limites conhecidos
 
 - O estado do agente (trabalhando, precisa de você, terminou) é deduzido do que aparece no terminal, então pode errar.
+- Uma cópia parte do último commit. **Novo terminal** mostra esse commit e os nomes do que fica fora, mas não leva mudanças sem commit.
 - Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree. Num fluxo, o campo **Preparo** pode copiá-los ou instalar tudo.
 - Juntar o PR ou fazer o merge da branch continua com você.
 
