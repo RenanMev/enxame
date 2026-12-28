@@ -54,7 +54,7 @@ struct Field {
 
 #[derive(Default)]
 pub struct Attention {
-    /// O que o salto já percorreu.
+    /// O que o salto já percorreu e o que a pessoa adiou.
     turn: Turn,
     /// Desde quando cada tarefa está no estado atual.
     since: HashMap<i64, (Status, Instant)>,
@@ -295,14 +295,16 @@ impl Workspace {
         })
     }
 
-    /// Quantos pedidos, fora os que estão à vista, esperam a pessoa.
+    /// Quantos pedidos, fora os que estão à vista e os adiados, esperam a pessoa.
     pub fn waiting(&self, cx: &App) -> usize {
         let front = self.front_place();
         let beside = self.visible_beside().map(|v| v.as_u64());
         let shown = |place: Place| {
             Some(place) == front || matches!(place, Place::Tab { tab, .. } if Some(tab) == beside)
         };
-        self.waiting_items(cx).iter().filter(|i| !shown(i.place)).count()
+        let turn = &self.attention.turn;
+        let items = self.waiting_items(cx);
+        items.iter().filter(|i| !shown(i.place) && !turn.is_deferred(i.event)).count()
     }
 
     /// Pula para o próximo que espera a pessoa: perguntas, depois falhas, depois quem terminou.
@@ -312,6 +314,9 @@ impl Workspace {
         match self.attention.turn.next(&items, front) {
             Some(next) => self.open_place(next.place, window, cx),
             None if items.is_empty() => self.say("Nenhum terminal está esperando você.", false, cx),
+            None if items.iter().any(|i| self.attention.turn.is_deferred(i.event)) => {
+                self.say("Só resta o que você adiou. Continua em Ativos.", false, cx)
+            }
             None => self.say("Só o que está à frente espera você.", false, cx),
         }
     }
@@ -439,6 +444,7 @@ impl Workspace {
         };
         let mut height = LINE_H + PADDING;
         let open = small_button(("abrir", id as u64), "Abrir")
+            .debug_selector(|| format!("abrir-{id}"))
             .h(px(LINE_H))
             .px(px(6.))
             .bg(gpui::transparent_black())
@@ -447,6 +453,32 @@ impl Workspace {
                 cx.stop_propagation();
                 this.open_question(id, window, cx)
             }));
+        // O que apareceu depois deste desenho não entra no adiamento.
+        let events: Vec<_> = self.waits_in(id, cx).into_iter().map(|i| i.event).collect();
+        let deferred = events.iter().all(|e| self.attention.turn.is_deferred(*e));
+        let defer = (!events.is_empty()).then(|| {
+            if deferred {
+                let said = div().flex_none().text_size(px(11.)).text_color(faint());
+                return said.child("adiado").into_any_element();
+            }
+            small_button(("adiar", id as u64), "Adiar")
+                .debug_selector(|| format!("adiar-{id}"))
+                .h(px(LINE_H))
+                .px(px(6.))
+                .bg(gpui::transparent_black())
+                .text_color(muted())
+                .tooltip(super::widgets::tip("Tirar do Ctrl Shift J até haver um pedido novo"))
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    // Pelo teclado, o foco está no botão que vai sumir.
+                    if matches!(e, ClickEvent::Keyboard(_)) {
+                        this.focus_terminal(window, cx);
+                    }
+                    events.iter().for_each(|e| this.attention.turn.defer(*e));
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
         let header = div()
             .h(px(LINE_H))
             .flex()
@@ -459,10 +491,11 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(coral())
+                    .text_color(if deferred { muted() } else { coral() })
                     .tooltip(plain_tip(tip))
                     .child(text),
             )
+            .children(defer)
             .child(open);
         let mut block = div()
             .mx(px(8.))

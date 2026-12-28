@@ -120,6 +120,14 @@ impl Home {
 const FAKE: &str = "falso";
 const MENU: &str = "Posso apagar a pasta?\n❯ 1. Sim\n  2. Não\n";
 
+/// Troca o que o agente falso mostra na tela.
+fn show(dir: &Path, screen: &str) {
+    use std::io::Write as _;
+    let mut file =
+        std::fs::OpenOptions::new().create(true).append(true).open(dir.join("fala")).unwrap();
+    write!(file, "\x1b[2J\x1b[H{screen}").unwrap();
+}
+
 struct Window<'a> {
     ws: Entity<Workspace>,
     cx: &'a mut VisualTestContext,
@@ -536,4 +544,38 @@ fn a_failure_waits_until_the_person_looks(cx: &mut TestAppContext) {
     // Não há outro: o salto fica onde está.
     w.keys("ctrl-shift-j");
     assert_eq!(w.front(), (2, None));
+}
+
+#[gpui::test]
+fn a_deferred_question_stays_in_the_list(cx: &mut TestAppContext) {
+    let home = Home::new();
+    home.fake_agent();
+    let (shop, asks) = (home.folder("loja"), home.folder("loja/um"));
+    home.terminal(&shop, &shop);
+    home.task(&shop, &asks, FAKE);
+    show(&asks, MENU);
+
+    let mut w = home.open(cx);
+    w.update(|ws, window, cx| ws.select_task(1, window, cx));
+    w.start(2);
+    w.until("o agente perguntar", |ws, cx| ws.waiting(cx) == 1);
+    w.click("adiar-2");
+    assert_eq!(w.read(|ws, cx| ws.waiting(cx)), 0);
+    w.keys("ctrl-shift-j");
+    assert_eq!(w.front().0, 1);
+    assert!(w.read(|ws, _| ws.toast.clone().unwrap().text.contains("adiou")));
+
+    // Continua aberta, e a lista leva até ela.
+    assert_eq!(w.read(|ws, cx| ws.status(2, cx)), Some(Status::NeedsReply));
+    assert!(w.cx.debug_bounds("adiar-2").is_none());
+    w.click("abrir-2");
+    assert_eq!(w.front().0, 2);
+    w.update(|ws, window, cx| ws.select_task(1, window, cx));
+
+    // Outra pergunta na mesma aba volta ao salto.
+    show(&asks, &MENU.replace("a pasta", "o banco"));
+    w.until("a outra pergunta contar", |ws, cx| ws.waiting(cx) == 1);
+    assert!(w.cx.debug_bounds("adiar-2").is_some());
+    w.keys("ctrl-shift-j");
+    assert_eq!(w.front().0, 2);
 }
