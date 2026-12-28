@@ -180,11 +180,12 @@ Com o quadro ligado, um agente num terminal com cópia própria pode mandar um f
 
 - Quando dois terminais do mesmo projeto mudam o mesmo arquivo, cada linha da barra lateral ganha um sinal, e o painel de alterações diz quem mais mexe nele. O triângulo coral quer dizer que os trechos se sobrepõem, ou que um dos dois criou, apagou ou trocou o arquivo inteiro. Só se compara quando os dois partiram do mesmo commit. Terminais na mesma pasta não contam.
 - Cada projeto guarda comandos como Rodar ou Testar. **Ctrl Shift M** roda um deles na pasta do terminal atual, numa aba que mostra se deu certo. As sugestões vêm de `package.json`, `Cargo.toml`, `Makefile` e `pyproject.toml`, e nada roda sem você escolher.
+- Marque **Verifica o código** num comando, como o dos testes, e o painel de alterações diz quanto o resultado vale para o código daquele terminal: ausente, rodando, passou, falhou, interrompido ou desatualizado. Só o código de saída decide, sem modelo nenhum. Qualquer mudança em arquivo do git, com ou sem `git add`, ou em arquivo novo deixa o resultado desatualizado; se o código mudar durante a execução, ele não vale para versão nenhuma. Fechar a aba, usar Ctrl C ou sair do app conta como interrompido. O Enxame guarda o comando, a pasta, a versão e o resultado, nunca a saída.
 - Arquivar tira o terminal da lista sem apagar worktree, branch nem conversa. Ele fica em **Arquivados**, no fim da barra lateral, e continua aparecendo na busca.
 
 ## Onde ficam as coisas
 
-- `~/.local/share/enxame/enxame.db`: projetos, terminais, fluxos e seu andamento, comandos, filas, quadros e pedidos salvos
+- `~/.local/share/enxame/enxame.db`: projetos, terminais, fluxos e seu andamento, comandos, resultados das verificações, filas, quadros e pedidos salvos
 - `~/.local/share/enxame/janela.json`: tamanho da janela e preferências
 - `~/.local/share/enxame/bashrc.sh`: carrega o seu `~/.bashrc` e mostra a pasta do projeto no prompt do bash
 - `<projeto>/.enxame/`: as cópias de trabalho e os pedidos entre terminais, fora do git do projeto
@@ -197,6 +198,7 @@ Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo
 - O estado do agente é deduzido do que aparece no terminal, então pode errar. “Pausa estimada” só quer dizer que ele parou de escrever: num fluxo, uma etapa só termina com o aviso do agente, o teste ou a sua decisão.
 - Uma cópia parte do último commit. **Novo terminal** mostra esse commit e os nomes do que fica fora, mas não leva mudanças sem commit.
 - Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree. Num fluxo, o campo **Preparo** pode copiá-los ou instalar tudo.
+- **Verifica o código** não enxerga o que o git ignora, como `.env` e dependências instaladas, nem variáveis de ambiente. Também não percebe um arquivo que mudou e voltou ao que era durante a execução. Um submódulo com mudanças sem commit deixa o resultado sempre desatualizado. Sem git, o comando roda, mas não deixa resultado no painel.
 - Juntar o PR ou fazer o merge da branch continua com você.
 
 ## Licença

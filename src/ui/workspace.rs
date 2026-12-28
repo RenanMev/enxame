@@ -378,6 +378,11 @@ impl Workspace {
                     tab.view.clone().update(cx, |v, cx| v.mark_seen(cx));
                 }
             }
+            // Atrás de outra janela o painel não acompanha o código: um “passou” antigo não
+            // pode receber a pessoa de volta.
+            if window.is_window_active() && this.changes_open && this.page == Page::Task {
+                this.refresh_changes(cx);
+            }
             cx.notify();
         })
         .detach();
