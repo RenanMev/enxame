@@ -74,11 +74,9 @@ impl Site {
     /// Um worktree por caminho. Se um falhar, os já criados são desfeitos.
     pub fn split(&self, from: &Place, lanes: &[(Lane, StepId)]) -> Result<BTreeMap<Lane, Place>> {
         let commit = git::head_commit(&from.dir)?;
-        let title = from.branch.trim_start_matches("enxame/");
         let mut made: BTreeMap<Lane, Place> = BTreeMap::new();
         for (lane, _) in lanes {
-            let number = lane.rsplit('.').next().unwrap_or("1");
-            match self.place(&format!("{title} caminho {number}"), commit.clone()) {
+            match self.place(&lane_title(from, lane), commit.clone()) {
                 Ok(place) => made.insert(lane.clone(), place),
                 Err(e) => {
                     self.undo(made.values());
@@ -104,6 +102,12 @@ impl Site {
             .map(|p| p.dir.clone())
             .collect()
     }
+}
+
+/// O nome da cópia de um caminho, de onde saem a pasta e a branch.
+pub(super) fn lane_title(from: &Place, lane: &str) -> String {
+    let number = lane.rsplit('.').next().unwrap_or("1");
+    format!("{} caminho {number}", from.branch.trim_start_matches("enxame/"))
 }
 
 /// Une os caminhos em ordem, a partir de `skip`, até o fim ou o primeiro conflito.
@@ -132,7 +136,7 @@ pub fn merge(
 }
 
 /// O fluxo junta a branch do caminho: commits feitos em outra ficariam de fora.
-fn off_branch(place: &Place) -> Option<String> {
+pub(super) fn off_branch(place: &Place) -> Option<String> {
     let now = git::current_branch(&place.dir);
     if now.as_ref() == Some(&place.branch) {
         return None;
