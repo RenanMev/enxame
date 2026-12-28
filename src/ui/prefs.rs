@@ -20,6 +20,8 @@ pub struct Prefs {
     pub active: Option<i64>,
     /// Projetos recolhidos.
     pub collapsed: BTreeSet<i64>,
+    /// O que a pessoa escolheu por último no formulário de novo terminal.
+    pub last_harness: Option<String>,
 }
 
 impl Default for Prefs {
@@ -34,6 +36,7 @@ impl Default for Prefs {
             changes_width: 440.,
             active: None,
             collapsed: BTreeSet::new(),
+            last_harness: None,
         }
     }
 }
@@ -87,6 +90,7 @@ mod tests {
             sidebar_open: false,
             active: Some(7),
             collapsed: [2, 5].into(),
+            last_harness: Some("codex".into()),
             ..Default::default()
         };
         p.save(dir.path()).unwrap();

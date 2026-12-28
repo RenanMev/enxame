@@ -250,6 +250,10 @@ impl Workspace {
         }
         cx.notify();
         if let Some(commit) = commit.filter(|_| error.is_none()) {
+            // Como na lista, vale o último dos agentes.
+            if let Some(last) = attempts.last() {
+                self.remember_harness(last.harness.clone(), cx);
+            }
             self.create_attempts(project, attempts, model, request, commit, cancel, window, cx);
         }
         true

@@ -484,22 +484,29 @@ impl Workspace {
             .into_iter()
             .map(|(t, helper)| self.render_task_row(t, false, helper, awake, cx))
             .collect();
-        // Um projeto vazio já oferece o próximo passo.
-        let rows =
-            if count > 0 {
-                rows
-            } else {
-                vec![sidebar_link("primeiro", Icon::new(IconName::Plus), "Novo terminal")
+        // Um projeto vazio já oferece os próximos passos.
+        let rows = if count > 0 {
+            rows
+        } else {
+            let step = |link: gpui::Stateful<gpui::Div>| link.mx(px(8.)).pl(px(31.));
+            vec![
+                step(sidebar_link("shell", Icon::new(Lucide::SquareTerminal), "Abrir shell"))
+                    .id(("primeiro-shell", id as u64))
+                    .debug_selector(|| format!("primeiro-shell-{id}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_project_shell(id, window, cx)
+                    }))
+                    .into_any_element(),
+                step(sidebar_link("primeiro", Icon::new(IconName::Plus), "Novo terminal"))
                     .id(("primeiro", id as u64))
-                    .mx(px(8.))
-                    .pl(px(31.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_new_task(Some(id), window, cx)
                     }))
-                    .into_any_element()]
-            };
+                    .into_any_element(),
+            ]
+        };
         let board = self.render_board_row(id, cx);
-        let lines = count.max(1) + board.is_some() as usize;
+        let lines = rows.len() + board.is_some() as usize;
         let rows: Vec<_> = board.into_iter().chain(rows).collect();
         // Os botões só aparecem com o mouse em cima, no lugar da contagem.
         let actions = div()
@@ -523,6 +530,18 @@ impl Workspace {
                 ))
             })
             .children(self.board_switch(id, cx))
+            .child(
+                icon_button(
+                    ("shell-em", id as u64),
+                    Lucide::SquareTerminal,
+                    "Abrir shell neste projeto",
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_project_shell(id, window, cx)
+                    }),
+                )
+                .debug_selector(|| format!("shell-em-{id}")),
+            )
             .child(icon_button(
                 ("nova-em", id as u64),
                 IconName::Plus,
@@ -1017,15 +1036,19 @@ impl Workspace {
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let no_projects = self.projects.is_empty();
-        let (title, text) = if no_projects {
+        // O mesmo projeto que Ctrl Shift T usa sem nada aberto.
+        let first = self.projects.first().map(|p| p.name.clone());
+        let (title, text) = if first.is_none() {
             (
                 "Vários terminais, uma janela",
                 "Abra a pasta de um projeto. Cada terminal pode ter uma cópia do código com \
                  branch própria, e você escolhe o que roda nele.",
             )
         } else {
-            ("Nenhum terminal aberto", "Abra um e escolha o que roda nele: seu shell ou um agente.")
+            (
+                "Nenhum terminal aberto",
+                "Abra seu shell agora, ou um novo terminal para escolher um agente.",
+            )
         };
         center()
             .child(logo(64.))
@@ -1042,18 +1065,33 @@ impl Workspace {
                     .text_color(muted())
                     .child(text),
             )
-            .child(if no_projects {
-                primary(
+            .map(|d| match first {
+                None => d.child(primary(
                     "abrir-primeiro",
                     "Abrir projeto",
                     cx.listener(|this, _, window, cx| this.open_add_project(window, cx)),
-                )
-            } else {
-                primary(
-                    "criar-primeira",
-                    "Novo terminal",
-                    cx.listener(|this, _, window, cx| this.open_new_task(None, window, cx)),
-                )
+                )),
+                Some(project) => d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(
+                            primary(
+                                "abrir-shell",
+                                format!("Abrir shell em {project}"),
+                                cx.listener(|this, _, window, cx| this.open_shell(window, cx)),
+                            )
+                            .debug_selector(|| "abrir-shell".into())
+                            .child(enter_key()),
+                        )
+                        .child(secondary(
+                            "criar-primeira",
+                            "Novo terminal",
+                            cx.listener(|this, _, window, cx| this.open_new_task(None, window, cx)),
+                        )),
+                ),
             })
             .into_any_element()
     }

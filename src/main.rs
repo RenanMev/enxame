@@ -126,12 +126,7 @@ fn main() {
         gpui_component::init(cx);
         ui::theme::init(cx);
         cx.set_reduce_motion(ui::motion::system_reduces_motion());
-        term::bind_keys(cx);
-        ui::workspace::bind_keys(cx);
-        ui::flows::bind_keys(cx);
-        ui::delivery::bind_keys(cx);
-        ui::bind_start_keys(cx);
-        ui::attention::bind_keys(cx);
+        ui::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

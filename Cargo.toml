@@ -23,6 +23,7 @@ dirs = "6"
 libc = "0.2"
 
 [dev-dependencies]
+gpui = { version = "0.3", default-features = false, features = ["x11", "wayland", "test-support"] }
 tempfile = "3"
 
 [profile.dev]

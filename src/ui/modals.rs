@@ -179,11 +179,7 @@ impl Workspace {
         });
         // Repete a última escolha; senão, o terminal puro.
         let harness = self
-            .tasks
-            .iter()
-            .rev()
-            .map(|t| t.harness.clone())
-            .find(|h| h != harness::FLOW)
+            .usual_harness()
             .filter(|h| self.is_installed(h))
             .unwrap_or_else(|| harness::TERMINAL.into());
         let model = cx.new(|cx| InputState::new(window, cx).placeholder("Outro modelo"));
@@ -512,6 +508,7 @@ impl Workspace {
                     Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty());
                 let base = form.shown_base().filter(|_| form.isolates());
                 let cancel = form.cancel.clone();
+                self.remember_harness(harness.clone(), cx);
                 self.create_task(project, harness, model, prompt, name, base, cancel, window, cx);
                 cx.notify();
             }
