@@ -702,11 +702,18 @@ impl Workspace {
             .filter(|t| t.harness == harness::TERMINAL)
             .and_then(|t| self.short_prompt(&program, t))
             .unwrap_or_else(|| (h.arguments(start), vec![]));
+        // Ler o PATH do shell pode levar segundos na primeira vez. Um terminal puro não
+        // espera por ele: a primeira tecla se perderia.
+        let path = if task.harness == harness::TERMINAL && self.installed.is_none() {
+            std::env::var("PATH").unwrap_or_default()
+        } else {
+            harness::login_path().into()
+        };
         let launch = Launch {
             program,
             args,
             cwd: task.dir,
-            path_env: Some(harness::login_path().into()),
+            path_env: Some(path),
             env,
             unset_env: h.unset_env(),
         };
@@ -725,6 +732,38 @@ impl Workspace {
         if let Err(e) = self.open_terminal(task.id, launch, Role::Shell, window, cx) {
             self.say(format!("O terminal não abriu: {e:#}"), true, cx);
         }
+    }
+
+    /// Um shell na pasta do projeto, sem formulário. Tudo na mesma volta: a tecla
+    /// seguinte ao clique já é dele.
+    pub fn open_project_shell(
+        &mut self,
+        project: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.project(project).map(|p| p.path.clone()) else { return };
+        if !dir.is_dir() {
+            self.say(format!("A pasta {} não existe mais.", dir.display()), true, cx);
+            return;
+        }
+        let mut task = Task {
+            id: 0,
+            project_id: project,
+            title: harness::terminal().name,
+            harness: harness::TERMINAL.into(),
+            model: None,
+            dir,
+            branch: None,
+            base_commit: None,
+        };
+        if let Err(e) = self.store.add_task(&mut task) {
+            self.say(format!("O terminal não abriu: {e:#}"), true, cx);
+            return;
+        }
+        let id = task.id;
+        self.tasks.push(task);
+        self.select_task(id, window, cx);
     }
 
     fn on_status(

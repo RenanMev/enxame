@@ -47,6 +47,10 @@ impl Home {
         Store::open(&self.root.join("dados/enxame.db")).unwrap()
     }
 
+    fn project(&self, path: &Path) {
+        self.store().add_project("loja", path).unwrap();
+    }
+
     /// Um projeto e um terminal nele, na pasta pedida.
     fn terminal(&self, project: &Path, dir: &Path) {
         let store = self.store();
@@ -96,6 +100,11 @@ impl Window<'_> {
 
     fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
+    }
+
+    fn click(&mut self, button: &'static str) {
+        let place = self.cx.debug_bounds(button).unwrap_or_else(|| panic!("falta {button}"));
+        self.cx.simulate_click(place.center(), Default::default());
     }
 
     /// O que está escrito na aba à frente.
@@ -229,4 +238,63 @@ fn escape_in_a_dialog_stays_there(cx: &mut TestAppContext) {
     // Sem diálogo, Escape é do programa: é assim que ele apareceria acima.
     w.keys("escape");
     w.wait(&format!("{typed}^["));
+}
+
+#[gpui::test]
+fn one_click_opens_a_shell_in_the_project(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("sem git");
+    home.project(&project);
+
+    let mut w = home.open(cx);
+    assert_eq!(w.made(), (0, 0, 0));
+    w.click("shell-em-1");
+    // Sem esperar nada: a primeira tecla é do shell.
+    w.cx.simulate_input("a");
+    w.wait(&format!("cwd={}", project.display()));
+    w.wait("a\n");
+    assert_eq!((w.tabs(), w.made()), (1, (1, 0, 0)));
+    let task = w.read(|ws, _| {
+        assert!(ws.modal.is_none());
+        ws.active_task().cloned().unwrap()
+    });
+    assert_eq!((task.harness.as_str(), task.dir), (harness::TERMINAL, project));
+    assert_eq!((task.branch, task.base_commit), (None, None));
+
+    // Outro clique abre outro shell: o primeiro pode estar ocupado.
+    w.click("shell-em-1");
+    w.cx.simulate_input("b");
+    w.wait("b\n");
+    assert!(!w.screen().contains("ab"));
+    assert_eq!(w.made(), (2, 0, 0));
+}
+
+#[gpui::test]
+fn an_empty_project_offers_the_shell(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    home.project(&project);
+
+    let mut w = home.open(cx);
+    w.click("primeiro-shell-1");
+    w.cx.simulate_input("a");
+    w.wait(&format!("cwd={}", project.display()));
+    w.wait("a\n");
+    assert_eq!(w.made(), (1, 0, 0));
+    assert_eq!(run_git(&project, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[gpui::test]
+fn a_missing_folder_only_warns(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    home.project(&project);
+    std::fs::remove_dir(&project).unwrap();
+
+    let mut w = home.open(cx);
+    w.click("shell-em-1");
+    assert_eq!((w.tabs(), w.made()), (0, (0, 0, 0)));
+    let said = w.read(|ws, _| ws.toast.clone().unwrap());
+    assert!(said.error && said.text.contains("não existe mais"), "{}", said.text);
 }

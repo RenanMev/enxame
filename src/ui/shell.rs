@@ -484,22 +484,29 @@ impl Workspace {
             .into_iter()
             .map(|(t, helper)| self.render_task_row(t, false, helper, awake, cx))
             .collect();
-        // Um projeto vazio já oferece o próximo passo.
-        let rows =
-            if count > 0 {
-                rows
-            } else {
-                vec![sidebar_link("primeiro", Icon::new(IconName::Plus), "Novo terminal")
+        // Um projeto vazio já oferece os próximos passos.
+        let rows = if count > 0 {
+            rows
+        } else {
+            let step = |link: gpui::Stateful<gpui::Div>| link.mx(px(8.)).pl(px(31.));
+            vec![
+                step(sidebar_link("shell", Icon::new(Lucide::SquareTerminal), "Abrir shell"))
+                    .id(("primeiro-shell", id as u64))
+                    .debug_selector(|| format!("primeiro-shell-{id}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_project_shell(id, window, cx)
+                    }))
+                    .into_any_element(),
+                step(sidebar_link("primeiro", Icon::new(IconName::Plus), "Novo terminal"))
                     .id(("primeiro", id as u64))
-                    .mx(px(8.))
-                    .pl(px(31.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_new_task(Some(id), window, cx)
                     }))
-                    .into_any_element()]
-            };
+                    .into_any_element(),
+            ]
+        };
         let board = self.render_board_row(id, cx);
-        let lines = count.max(1) + board.is_some() as usize;
+        let lines = rows.len() + board.is_some() as usize;
         let rows: Vec<_> = board.into_iter().chain(rows).collect();
         // Os botões só aparecem com o mouse em cima, no lugar da contagem.
         let actions = div()
@@ -523,6 +530,18 @@ impl Workspace {
                 ))
             })
             .children(self.board_switch(id, cx))
+            .child(
+                icon_button(
+                    ("shell-em", id as u64),
+                    Lucide::SquareTerminal,
+                    "Abrir shell neste projeto",
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_project_shell(id, window, cx)
+                    }),
+                )
+                .debug_selector(|| format!("shell-em-{id}")),
+            )
             .child(icon_button(
                 ("nova-em", id as u64),
                 IconName::Plus,
