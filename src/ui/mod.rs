@@ -21,13 +21,20 @@ pub mod prefs;
 mod prompts;
 mod runs;
 mod shell;
+#[cfg(test)]
+mod shell_tests;
 pub mod theme;
 mod usage;
 pub mod widgets;
 pub mod workspace;
 
-/// Atalhos de começar um terminal: issues e pedidos salvos.
-pub fn bind_start_keys(cx: &mut gpui::App) {
+/// Todos os atalhos do app. Os testes usam os mesmos.
+pub fn bind_keys(cx: &mut gpui::App) {
+    crate::term::bind_keys(cx);
+    workspace::bind_keys(cx);
+    flows::bind_keys(cx);
+    delivery::bind_keys(cx);
     issues::bind_keys(cx);
     prompts::bind_keys(cx);
+    attention::bind_keys(cx);
 }

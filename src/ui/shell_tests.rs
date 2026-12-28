@@ -1,0 +1,232 @@
+//! Abrir um shell e digitar nele, na janela de verdade e com um PTY de verdade.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use gpui::{prelude::*, Entity, TestAppContext, VisualTestContext};
+use gpui_component::Root;
+
+use super::workspace::{Paths, Workspace};
+use crate::{
+    git, harness,
+    store::{Store, Task},
+};
+
+/// `SHELL` vale para o processo inteiro, então muda uma vez só, para todos os testes.
+fn use_fake_shell() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        std::env::set_var("SHELL", concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui/shell-falso.sh"));
+    });
+}
+
+struct Home {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Home {
+    fn new() -> Self {
+        use_fake_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Self { _dir: dir, root }
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.root.join("dados/enxame.db")).unwrap()
+    }
+
+    /// Um projeto e um terminal nele, na pasta pedida.
+    fn terminal(&self, project: &Path, dir: &Path) {
+        let store = self.store();
+        let project_id = store.add_project("loja", project).unwrap().id;
+        let mut task = Task {
+            id: 0,
+            project_id,
+            title: "Terminal".into(),
+            harness: harness::TERMINAL.into(),
+            model: None,
+            dir: dir.into(),
+            branch: None,
+            base_commit: None,
+        };
+        store.add_task(&mut task).unwrap();
+    }
+
+    fn open<'a>(&self, cx: &'a mut TestAppContext) -> Window<'a> {
+        // O PTY responde por threads que o relógio do teste não conhece.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::theme::init(cx);
+            cx.set_reduce_motion(true);
+            super::bind_keys(cx);
+        });
+        let paths = Paths { data: self.root.join("dados"), config: self.root.join("config") };
+        let mut found = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ws = cx.new(|cx| Workspace::new(paths, window, cx).unwrap());
+            found = Some(ws.clone());
+            Root::new(ws, window, cx)
+        });
+        Window { ws: found.unwrap(), cx }
+    }
+}
+
+struct Window<'a> {
+    ws: Entity<Workspace>,
+    cx: &'a mut VisualTestContext,
+}
+
+impl Window<'_> {
+    fn read<R>(&mut self, f: impl FnOnce(&Workspace, &gpui::App) -> R) -> R {
+        self.cx.update(|_, cx| f(self.ws.read(cx), cx))
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+    }
+
+    /// O que está escrito na aba à frente.
+    fn screen(&mut self) -> String {
+        self.read(|ws, cx| ws.active_tab().map(|t| t.view.read(cx).text(0)).unwrap_or_default())
+    }
+
+    fn cursor(&mut self) -> (i32, usize) {
+        self.read(|ws, cx| {
+            let term = ws.active_tab().unwrap().view.read(cx).term();
+            let at = term.lock().grid().cursor.point;
+            (at.line.0, at.column.0)
+        })
+    }
+
+    #[track_caller]
+    fn wait(&mut self, text: &str) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.cx.run_until_parked();
+            let screen = self.screen();
+            if screen.contains(text) {
+                return;
+            }
+            assert!(Instant::now() < limit, "“{text}” não apareceu em:\n{}", screen.trim_end());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn tabs(&mut self) -> usize {
+        self.read(|ws, _| {
+            ws.active.and_then(|id| ws.terminals.get(&id)).map_or(0, |s| s.tabs.len())
+        })
+    }
+
+    /// Terminais, fluxos andando e fluxos gravados.
+    fn made(&mut self) -> (usize, usize, usize) {
+        self.read(|ws, _| {
+            (ws.store.tasks().unwrap().len(), ws.runs.len(), ws.store.runs().unwrap().len())
+        })
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn repo(path: &Path) {
+    run_git(path, &["init", "-q", "-b", "main"]);
+    let author = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"];
+    run_git(path, &[&author[..], &commit[..]].concat());
+}
+
+#[gpui::test]
+fn a_new_tab_opens_in_the_worktree(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let tree = git::create_worktree(&project, "frete").unwrap();
+    home.terminal(&project, &tree.path);
+    let worktrees = run_git(&project, &["worktree", "list"]);
+
+    let mut w = home.open(cx);
+    let before = w.made();
+    w.keys("ctrl-shift-t x");
+    w.wait(&format!("cwd={}", tree.path.display()));
+    w.wait("x\n");
+
+    assert_eq!(w.tabs(), 1);
+    assert_eq!(w.made(), before);
+    assert!(w.read(|ws, _| ws.modal.is_none()));
+    assert_eq!(run_git(&project, &["worktree", "list"]), worktrees);
+}
+
+#[gpui::test]
+fn unsent_text_survives_changing_tabs(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    home.terminal(&project, &project);
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-t");
+    w.wait("cwd=");
+    w.cx.simulate_input("rascunho");
+    w.wait("rascunho");
+    let (screen, cursor) = (w.screen(), w.cursor());
+    assert_eq!(cursor.1, "rascunho".len());
+
+    w.keys("ctrl-shift-t");
+    w.wait("cwd=");
+    w.cx.simulate_input("outra");
+    w.wait("outra");
+    assert_eq!(w.tabs(), 2);
+    assert!(!w.screen().contains("rascunho"));
+
+    w.keys("ctrl-shift-tab");
+    assert_eq!((w.screen(), w.cursor()), (screen, cursor));
+    // O teclado voltou junto, no mesmo ponto do texto.
+    w.cx.simulate_input("!");
+    w.wait("rascunho!");
+    w.keys("ctrl-tab");
+    assert!(w.screen().contains("outra") && !w.screen().contains('!'));
+}
+
+#[gpui::test]
+fn escape_in_a_dialog_stays_there(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    home.terminal(&project, &project);
+
+    let mut w = home.open(cx);
+    w.keys("ctrl-shift-t");
+    w.wait("cwd=");
+    // Paleta, novo terminal, abrir projeto, renomear e buscar.
+    let dialogs = ["p", "n", "o", "r", "k"];
+    let mut typed = String::new();
+    for key in dialogs {
+        w.keys(&format!("ctrl-shift-{key}"));
+        // Digitado no diálogo, não pode aparecer no terminal.
+        w.cx.simulate_input("w");
+        w.keys("escape");
+        assert!(w.read(|ws, _| ws.modal.is_none() && ws.renaming.is_none()), "{key} não fechou");
+        w.cx.simulate_input(key);
+        typed.push_str(key);
+        w.wait(&typed);
+        assert!(!w.screen().contains("^["), "Escape de {key} chegou ao shell:\n{}", w.screen());
+    }
+    // Sem diálogo, Escape é do programa: é assim que ele apareceria acima.
+    w.keys("escape");
+    w.wait(&format!("{typed}^["));
+}
