@@ -68,7 +68,7 @@ impl Home {
         self.task(project, dir, harness::TERMINAL);
     }
 
-    fn task(&self, project: &Path, dir: &Path, harness: &str) {
+    pub fn task(&self, project: &Path, dir: &Path, harness: &str) {
         let store = self.store();
         let known = store.projects().unwrap().into_iter().find(|p| p.path == project);
         let project_id = known.unwrap_or_else(|| store.add_project("loja", project).unwrap()).id;

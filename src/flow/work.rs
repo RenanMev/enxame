@@ -11,7 +11,7 @@ use std::{
 use anyhow::{bail, Context as _, Result};
 
 use super::{
-    engine::{Event, Place, Run},
+    engine::{Event, Place, Run, MERGE_FAILED, SETUP_FAILED},
     model::{lane_label, Kind, Lane, StepId},
 };
 use crate::{git, harness, process};
@@ -66,7 +66,7 @@ impl Site {
             .env("PROJETO", &self.repo);
         let out = process::run(cmd, SETUP).context("o preparo da cópia não terminou")?;
         if !out.ok {
-            bail!("o preparo da cópia falhou: {}", tail(&out.all(), 6));
+            bail!("{SETUP_FAILED} {}", tail(&out.all(), 6));
         }
         Ok(())
     }
@@ -74,11 +74,9 @@ impl Site {
     /// Um worktree por caminho. Se um falhar, os já criados são desfeitos.
     pub fn split(&self, from: &Place, lanes: &[(Lane, StepId)]) -> Result<BTreeMap<Lane, Place>> {
         let commit = git::head_commit(&from.dir)?;
-        let title = from.branch.trim_start_matches("enxame/");
         let mut made: BTreeMap<Lane, Place> = BTreeMap::new();
         for (lane, _) in lanes {
-            let number = lane.rsplit('.').next().unwrap_or("1");
-            match self.place(&format!("{title} caminho {number}"), commit.clone()) {
+            match self.place(&lane_title(from, lane), commit.clone()) {
                 Ok(place) => made.insert(lane.clone(), place),
                 Err(e) => {
                     self.undo(made.values());
@@ -106,6 +104,12 @@ impl Site {
     }
 }
 
+/// O nome da cópia de um caminho, de onde saem a pasta e a branch.
+pub(super) fn lane_title(from: &Place, lane: &str) -> String {
+    let number = lane.rsplit('.').next().unwrap_or("1");
+    format!("{} caminho {number}", from.branch.trim_start_matches("enxame/"))
+}
+
 /// Une os caminhos em ordem, a partir de `skip`, até o fim ou o primeiro conflito.
 pub fn merge(
     step: StepId,
@@ -125,16 +129,14 @@ pub fn merge(
         match git::merge(&into.dir, &place.branch, &message) {
             Ok(files) if files.is_empty() => {}
             Ok(files) => return Event::Conflict { step, merged: i, files },
-            Err(e) => {
-                return Event::Failed { step, round, why: format!("Não consegui juntar: {e:#}") }
-            }
+            Err(e) => return Event::Failed { step, round, why: format!("{MERGE_FAILED} {e:#}") },
         }
     }
     Event::Merged { step }
 }
 
 /// O fluxo junta a branch do caminho: commits feitos em outra ficariam de fora.
-fn off_branch(place: &Place) -> Option<String> {
+pub(super) fn off_branch(place: &Place) -> Option<String> {
     let now = git::current_branch(&place.dir);
     if now.as_ref() == Some(&place.branch) {
         return None;

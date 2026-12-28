@@ -408,6 +408,25 @@ pub fn contains(dir: &Path, branch: &str) -> Result<bool> {
     Ok(both.trim() == tip.trim())
 }
 
+/// Se este commit faz parte do que a pasta tem agora.
+pub fn has_commit(dir: &Path, commit: &str) -> bool {
+    git(dir, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok()
+}
+
+/// As cópias de trabalho do repositório que estão numa branch, com o nome dela.
+pub fn worktrees(repo: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let out = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let (mut all, mut dir) = (vec![], None);
+    for line in out.split('\0') {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            dir = Some(PathBuf::from(path));
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+            all.extend(dir.take().map(|d| (d, branch.to_string())));
+        }
+    }
+    Ok(all)
+}
+
 pub fn uncommitted_count(path: &Path) -> Result<usize> {
     let out = git(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"])?;
     Ok(out.split('\0').filter(|s| !s.is_empty()).count())

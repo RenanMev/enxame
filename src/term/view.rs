@@ -26,7 +26,7 @@ use super::{
     status::{asks_for_reply, Event, Origin, Status, Tracker},
 };
 
-use crate::ui::theme;
+use crate::{process::Process, ui::theme};
 
 actions!(terminal, [Copy, Paste, ScrollPageUp, ScrollPageDown, ZoomIn, ZoomOut, ZoomReset]);
 
@@ -152,6 +152,11 @@ impl TerminalView {
 
     pub fn foreground(&self) -> Option<Vec<String>> {
         self.session.foreground()
+    }
+
+    /// O programa desta aba, para reconhecê-lo depois de reabrir o app.
+    pub fn process(&self) -> Option<Process> {
+        self.session.process()
     }
 
     pub fn status(&self) -> Status {

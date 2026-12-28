@@ -216,6 +216,8 @@ pub struct Workspace {
     pub editor: Option<Editor>,
     pub board_drag: Option<Drag>,
     pub runs: HashMap<i64, LiveRun>,
+    /// Os fluxos cujo andamento não deu para ler, e por quê.
+    pub lost_runs: HashMap<i64, String>,
     /// Só existe enquanto algum fluxo está andando.
     pub runs_job: Option<Job<()>>,
     opened_at: std::time::Instant,
@@ -312,6 +314,7 @@ impl Workspace {
             editor: None,
             board_drag: None,
             runs: HashMap::new(),
+            lost_runs: HashMap::new(),
             runs_job: None,
             opened_at: std::time::Instant::now(),
             toast: None,
@@ -1104,7 +1107,7 @@ impl Workspace {
             self.open_shell(window, cx);
             return;
         };
-        if self.runs.contains_key(&task.id) {
+        if self.runs.contains_key(&task.id) || self.lost_runs.contains_key(&task.id) {
             return;
         }
         let start = if self.harness(&task.harness).resume_args.is_empty() {
@@ -1303,6 +1306,7 @@ impl Workspace {
                         this.forget_files(id, cx);
                         this.totals.remove(&id);
                         this.runs.remove(&id);
+                        this.lost_runs.remove(&id);
                         this.delivery.forget(id);
                         this.close_busy_modal();
                         if this.active == Some(id) {
@@ -1525,6 +1529,7 @@ impl Workspace {
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.flush_prefs();
+        self.settle_runs();
         for id in self.terminals.keys().copied().collect::<Vec<_>>() {
             self.close_terminals(id, cx);
         }

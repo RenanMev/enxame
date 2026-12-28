@@ -946,6 +946,9 @@ impl Workspace {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(lost) = self.render_lost_run(id).filter(|_| current.is_none()) {
+            return lost;
+        }
         let Some(task) = self.task(id) else { return div().into_any_element() };
         let status = self.status(id, cx);
         let on_agent = current.is_some_and(|t| t.agent);

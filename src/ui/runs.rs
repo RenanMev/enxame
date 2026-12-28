@@ -1,7 +1,7 @@
 //! Fluxos rodando: liga o motor aos terminais e mostra o andamento.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -26,9 +26,10 @@ use super::{
 };
 use crate::{
     flow::{
-        engine::{Action, Choice, Event, Progress, Reason, Run, State},
+        engine::{without_output, Action, Choice, Event, Progress, Reason, Run, State},
         model::{Kind, StepId},
         notice,
+        recovery::{self, Check, Pending},
         work::{self, Site},
     },
     git,
@@ -81,6 +82,10 @@ pub struct LiveRun {
     calls: HashMap<StepId, term::Event>,
     /// Quando o fluxo pausou ou terminou.
     stopped: term::Event,
+    /// A pasta, o git e os processos estão sendo conferidos antes de retomar.
+    looking: bool,
+    /// O que a última conferência achou.
+    pub pending: Vec<Pending>,
 }
 
 impl LiveRun {
@@ -121,6 +126,8 @@ impl LiveRun {
             beat: Instant::now(),
             saved: Instant::now(),
             cancelling: false,
+            looking: false,
+            pending: vec![],
         }
     }
 
@@ -148,6 +155,7 @@ impl Workspace {
             run.pause();
             self.runs.insert(task, LiveRun::new(run, window, cx));
         }
+        self.lost_runs = self.store.unreadable_runs()?.into_iter().collect();
         Ok(())
     }
 
@@ -272,7 +280,9 @@ impl Workspace {
             note.push_str(&format!(" Branch: {branch}"));
         }
         for step in &live.run.flow.steps {
-            let said = live.run.steps.get(&step.id).map_or("", |s| s.summary.trim());
+            // A anotação também é gravada: a saída dos testes não vai junto.
+            let said = live.run.steps.get(&step.id).map(|s| without_output(&s.summary));
+            let said = said.as_deref().map_or("", str::trim);
             if !said.is_empty() {
                 let said: String = said.chars().take(MAX_SAID).collect();
                 note.push_str(&format!("\n{}: {said}", step.name));
@@ -312,13 +322,89 @@ impl Workspace {
         })
     }
 
-    fn resume_run(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Confere a pasta, o git e os processos, e só então continua. Com `accept`, passa por
+    /// cima do que a pessoa já viu na tela, menos do que não dá para ignorar.
+    pub fn resume_run(
+        &mut self,
+        task: i64,
+        accept: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.site_of(task).map(|s| s.repo) else { return };
+        let open = self.open_steps(task, cx);
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        if live.run.progress != Progress::Paused || std::mem::replace(&mut live.looking, true) {
+            return;
+        }
+        let (run, token) = (live.run.clone(), live.token);
+        let work = cx.background_spawn(async move { recovery::check(&run, &repo, &open) });
+        cx.spawn_in(window, async move |this, cx| {
+            let seen = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.checked(task, token, seen, accept, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn checked(
+        &mut self,
+        task: i64,
+        token: u64,
+        seen: Check,
+        accept: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let Some(live) = self.runs.get_mut(&task).filter(|l| l.token == token) else { return };
+        live.looking = false;
+        // Cancelado enquanto a conferência rodava.
+        if live.run.progress != Progress::Paused {
+            return;
+        }
+        // Um problema novo precisa ser mostrado antes de ser aceito.
+        let known = |p: &Pending| accept && p.trouble.may_skip() && live.pending.contains(p);
+        if !seen.pending.iter().all(known) {
+            live.selected = seen.pending.first().map(|p| p.step);
+            live.pending = seen.pending;
+            return;
+        }
+        live.pending.clear();
         // O tempo em pausa não entra no prazo.
         self.beat(task, window, cx);
         let Some(live) = self.runs.get_mut(&task) else { return };
-        let actions = live.run.resume();
+        let actions = live.run.resume(&seen.keep);
         self.act(task, actions, window, cx);
         self.watch_runs(window, cx);
+    }
+
+    /// As etapas cujo terminal ainda tem o programa rodando.
+    fn open_steps(&self, task: i64, cx: &gpui::App) -> BTreeSet<StepId> {
+        let tabs = self.terminals.get(&task).into_iter().flat_map(|s| &s.tabs);
+        tabs.filter(|t| !matches!(t.view.read(cx).status(), Status::Exited(_)))
+            .filter_map(|t| t.step)
+            .collect()
+    }
+
+    /// Antes de sair: grava o prazo gasto e para os fluxos, para o fim dos terminais não
+    /// parecer uma falha das etapas.
+    pub fn settle_runs(&mut self) {
+        for (task, live) in &mut self.runs {
+            if live.run.progress != Progress::Running {
+                continue;
+            }
+            let ran = live.beat.elapsed();
+            live.beat += ran;
+            live.run.on(Event::Clock { ran });
+            live.run.pause();
+            if let Err(e) = self.store.save_run(*task, &live.run) {
+                eprintln!("enxame: não gravei o andamento do fluxo: {e:#}");
+            }
+        }
     }
 
     /// O primeiro clique pergunta; o segundo cancela. Nenhum processo é encerrado.
@@ -393,6 +479,7 @@ impl Workspace {
     ) {
         // Grava antes de agir: se o app cair, o que começou aparece como interrompido.
         if let Some(live) = self.runs.get_mut(&task) {
+            note_heads(&mut live.run, &actions);
             live.saved = Instant::now();
             if let Err(e) = self.store.save_run(task, &live.run) {
                 live.run.pause();
@@ -407,6 +494,10 @@ impl Workspace {
             }
         }
         for action in actions {
+            // Uma gravação que falhou no meio desta lista parou o fluxo.
+            if self.runs.get(&task).is_some_and(|l| l.run.progress == Progress::Paused) {
+                break;
+            }
             match action {
                 Action::Ask { step, round, fresh, follow, force, restart } => {
                     if let Err(e) =
@@ -417,7 +508,7 @@ impl Workspace {
                     }
                 }
                 Action::Command { step, round } => {
-                    if let Err(e) = self.run_command(task, step, window, cx) {
+                    if let Err(e) = self.run_command(task, step, round, window, cx) {
                         let why = format!("O comando não abriu: {e:#}");
                         self.tell(task, Event::Failed { step, round, why }, window, cx);
                     }
@@ -619,16 +710,37 @@ impl Workspace {
             env: vec![],
             unset_env: h.unset_env(),
         };
-        self.open_terminal(task, launch, Role::Step(step, def.name), window, cx)
+        self.open_terminal(task, launch, Role::Step(step, def.name), window, cx)?;
+        self.confirm_sent(task, step, round, window, cx);
+        Ok(())
+    }
+
+    /// Grava que o pedido chegou, e a que processo.
+    fn confirm_sent(
+        &mut self,
+        task: i64,
+        step: StepId,
+        round: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let process = self.step_tab(task, step).and_then(|(_, t)| t.view.read(cx).process());
+        self.tell(task, Event::Sent { step, round, process }, window, cx);
     }
 
     fn run_command(
         &mut self,
         task: i64,
         step: StepId,
+        round: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        // Um teste que passou do prazo continua rodando: o resultado dele é o que falta.
+        if self.open_steps(task, cx).contains(&step) {
+            self.confirm_sent(task, step, round, window, cx);
+            return Ok(());
+        }
         let Some(live) = self.runs.get(&task) else { return Ok(()) };
         let (Some(def), Some(place)) = (live.run.flow.step(step), live.run.place(step)) else {
             anyhow::bail!("a pasta desta etapa não existe mais");
@@ -642,7 +754,9 @@ impl Workspace {
             unset_env: vec![],
         };
         let name = def.name.clone();
-        self.open_terminal(task, launch, Role::Step(step, name), window, cx)
+        self.open_terminal(task, launch, Role::Step(step, name), window, cx)?;
+        self.confirm_sent(task, step, round, window, cx);
+        Ok(())
     }
 
     fn drop_lanes(
@@ -841,7 +955,7 @@ impl Workspace {
                 live.asked.insert(step, Instant::now());
             }
             match result {
-                Delivery::Sent => {}
+                Delivery::Sent => self.confirm_sent(task, step, round, window, cx),
                 Delivery::Asking => self.tell(task, Event::Asking { step, round }, window, cx),
                 // O encerramento do terminal chega por conta própria.
                 Delivery::Closed | Delivery::Unseen => {}
@@ -1023,6 +1137,24 @@ impl Workspace {
         }
     }
 
+    /// No lugar do quadro, quando o andamento gravado não dá para ler.
+    pub fn render_lost_run(&self, task: i64) -> Option<AnyElement> {
+        let why = self.lost_runs.get(&task)?;
+        let dir = self.any_task(task).map(|t| t.dir.display().to_string()).unwrap_or_default();
+        let text = format!(
+            "Não consegui ler o andamento deste fluxo: {why}. Ele continua no banco, sem \
+             mudança, e nada foi iniciado. O trabalho está em {dir}."
+        );
+        Some(
+            div()
+                .size_full()
+                .p(px(24.))
+                .debug_selector(|| "andamento-ilegivel".into())
+                .child(paragraph("Andamento ilegível", text))
+                .into_any_element(),
+        )
+    }
+
     /// O quadro num painel que não passa por `active_tab`.
     pub fn render_flow_overview(&mut self, task: i64, cx: &mut Context<Self>) -> AnyElement {
         if let Some(live) = self.runs.get_mut(&task) {
@@ -1045,30 +1177,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .when(live.run.progress == Progress::Paused, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(px(16.))
-                        .py(px(10.))
-                        .border_b_1()
-                        .border_color(line())
-                        .bg(coral().opacity(0.1))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .text_size(px(13.))
-                        .child(div().flex_1().min_w_0().child(
-                            "O fluxo está pausado. Ao retomar, as etapas que \
-                             estavam no meio recomeçam na mesma pasta.",
-                        ))
-                        .child(primary(
-                            "retomar-fluxo",
-                            "Retomar",
-                            cx.listener(move |this, _, window, cx| {
-                                this.resume_run(task, window, cx)
-                            }),
-                        )),
-                )
+                d.child(self.render_paused(task, live, cx))
             })
             .child(
                 div()
@@ -1087,6 +1196,85 @@ impl Workspace {
                     .child(self.render_run_panel(task, live, cx)),
             )
             .into_any_element()
+    }
+
+    /// A faixa do fluxo parado: o que impede de continuar, a última falha e o saldo.
+    fn render_paused(&self, task: i64, live: &LiveRun, cx: &mut Context<Self>) -> gpui::Div {
+        let retry = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+            this.resume_run(task, false, window, cx)
+        });
+        let accept = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+            this.resume_run(task, true, window, cx)
+        });
+        let area = div()
+            .flex_none()
+            .px(px(16.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(line())
+            .bg(coral().opacity(0.1))
+            .text_size(px(13.))
+            .line_height(px(20.));
+        if live.pending.is_empty() {
+            let text = if live.looking {
+                "Conferindo a pasta, o git e os processos…"
+            } else {
+                "O fluxo está pausado. Ao retomar, confiro a pasta e o git, e as etapas que \
+                 estavam no meio continuam na mesma tentativa."
+            };
+            return area
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().flex_1().min_w_0().child(text))
+                .child(
+                    primary("retomar-fluxo", "Retomar", retry)
+                        .debug_selector(|| "retomar-fluxo".into()),
+                );
+        }
+        let list = live.pending.iter().map(|p| {
+            let name = live.run.flow.step(p.step).map_or("", |s| s.name.as_str());
+            div()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{name}: {}", p.trouble.label())),
+                )
+                .child(p.why.clone())
+        });
+        let again = if live.looking { "Conferindo…" } else { "Conferir de novo" };
+        let skip = live.pending.iter().all(|p| p.trouble.may_skip());
+        area.flex()
+            .flex_col()
+            .gap(px(10.))
+            .child("Não retomei o fluxo. Nada foi iniciado nem apagado.")
+            .children(list)
+            .children(live.run.last_failure().map(|f| format!("Última falha: {f}")))
+            .children(ralph_line(&live.run))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        primary("conferir-fluxo", again, retry)
+                            .debug_selector(|| "conferir-fluxo".into()),
+                    )
+                    .when(skip, |d| {
+                        d.child(
+                            secondary("continuar-fluxo", "Continuar assim mesmo", accept)
+                                .debug_selector(|| "continuar-fluxo".into()),
+                        )
+                    })
+                    // A confirmação aparece no painel ao lado.
+                    .when(!live.cancelling, |d| {
+                        d.child(secondary(
+                            "desistir-fluxo",
+                            "Cancelar fluxo",
+                            cx.listener(move |this, _, _, cx| this.cancel_run(task, cx)),
+                        ))
+                    }),
+            )
     }
 
     fn render_run_panel(&self, task: i64, live: &LiveRun, cx: &mut Context<Self>) -> AnyElement {
@@ -1290,6 +1478,24 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// Anota em que commit está a pasta de cada etapa que vai começar. É uma leitura curta do
+/// git, feita aqui para ser gravada antes do envio.
+fn note_heads(run: &mut Run, actions: &[Action]) {
+    for action in actions {
+        let steps = match action {
+            Action::Ask { step, .. } | Action::Command { step, .. } => vec![*step],
+            Action::Merge { step, .. } => vec![*step],
+            Action::Split { lanes, .. } => lanes.iter().map(|(_, step)| *step).collect(),
+            Action::Drop { .. } | Action::Call { .. } | Action::Finish => vec![],
+        };
+        let Some(place) = steps.first().and_then(|s| run.ground(*s)) else { continue };
+        let head = git::head_commit(&place.dir).ok();
+        for step in steps {
+            run.note_head(step, head.clone());
+        }
     }
 }
 

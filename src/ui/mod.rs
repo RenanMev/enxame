@@ -22,6 +22,8 @@ mod panels;
 pub mod prefs;
 mod prompts;
 mod runs;
+#[cfg(test)]
+mod runs_tests;
 mod shell;
 #[cfg(test)]
 mod shell_tests;

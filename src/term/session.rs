@@ -25,6 +25,7 @@ use parking_lot::{FairMutex, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use super::palette;
+use crate::process::Process;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dims {
@@ -311,6 +312,11 @@ impl Session {
         let args: Vec<_> = args.map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         // Quem acabou de sair ainda tem número, mas já não tem linha de comando.
         (!args.is_empty()).then_some(args)
+    }
+
+    /// O programa que a sessão abriu; `None` se ele já terminou.
+    pub fn process(&self) -> Option<Process> {
+        self.pid.and_then(Process::of)
     }
 
     /// Texto visível na parte ativa da tela, uma linha por linha.
