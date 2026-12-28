@@ -107,10 +107,16 @@ impl Site {
 }
 
 /// Une os caminhos em ordem, a partir de `skip`, até o fim ou o primeiro conflito.
-pub fn merge(step: StepId, into: &Place, lanes: &[(Lane, Option<Place>)], skip: usize) -> Event {
+pub fn merge(
+    step: StepId,
+    round: u32,
+    into: &Place,
+    lanes: &[(Lane, Option<Place>)],
+    skip: usize,
+) -> Event {
     let places = lanes.iter().skip(skip).filter_map(|(_, p)| p.as_ref()).filter(|p| p.dir.exists());
     if let Some(why) = std::iter::once(into).chain(places).find_map(off_branch) {
-        return Event::Failed { step, why };
+        return Event::Failed { step, round, why };
     }
     for (i, (lane, place)) in lanes.iter().enumerate().skip(skip) {
         // Um caminho sem etapas não tem nada a unir.
@@ -119,7 +125,9 @@ pub fn merge(step: StepId, into: &Place, lanes: &[(Lane, Option<Place>)], skip: 
         match git::merge(&into.dir, &place.branch, &message) {
             Ok(files) if files.is_empty() => {}
             Ok(files) => return Event::Conflict { step, merged: i, files },
-            Err(e) => return Event::Failed { step, why: format!("Não consegui juntar: {e:#}") },
+            Err(e) => {
+                return Event::Failed { step, round, why: format!("Não consegui juntar: {e:#}") }
+            }
         }
     }
     Event::Merged { step }
@@ -294,13 +302,13 @@ mod tests {
 
         let places = run.places.clone();
         let all: Vec<_> = lanes.iter().map(|(l, _)| (l.clone(), places.get(l).cloned())).collect();
-        let event = merge(4, &root, &all, 0);
+        let event = merge(4, 0, &root, &all, 0);
         assert_eq!(event, Event::Conflict { step: 4, merged: 1, files: vec!["a".into()] });
         run.on(event);
         assert!(problem(&run, 4).unwrap().unwrap().contains("conflito em: a"));
         sh(&root.dir, "echo api e tela > a; git add -A; git commit -qm uniu");
         tell(&mut run, 4);
-        let end = merge(4, &root, &all, 2);
+        let end = merge(4, 0, &root, &all, 2);
         assert_eq!(end, Event::Merged { step: 4 });
         run.on(end);
 

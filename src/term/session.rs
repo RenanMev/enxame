@@ -48,6 +48,7 @@ impl Dimensions for Dims {
 #[derive(Debug)]
 pub enum SessionEvent {
     Output,
+    Bell,
     CopyToClipboard(String),
     Exited(i32),
 }
@@ -67,6 +68,7 @@ pub struct Proxy {
     input: mpsc::Sender<Vec<u8>>,
     ui: async_channel::Sender<SessionEvent>,
     size: Arc<Mutex<WindowSize>>,
+    rang: Arc<AtomicBool>,
 }
 
 impl EventListener for Proxy {
@@ -87,6 +89,12 @@ impl EventListener for Proxy {
             Event::ClipboardStore(_, text) => {
                 self.ui.try_send(SessionEvent::CopyToClipboard(text)).ok();
             }
+            // Um programa pode tocar milhares de vezes; uma na fila basta.
+            Event::Bell => {
+                if !self.rang.swap(true, Ordering::AcqRel) {
+                    self.ui.try_send(SessionEvent::Bell).ok();
+                }
+            }
             // Ler a área de transferência a pedido do programa fica bloqueado:
             // o conteúdo pode ser uma senha.
             _ => {}
@@ -105,6 +113,8 @@ pub struct Session {
     /// Marcado pela thread de leitura e limpo pela interface: junta várias
     /// leituras num único redesenho.
     pub dirty: Arc<AtomicBool>,
+    /// O mesmo para a campainha.
+    pub rang: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -150,7 +160,13 @@ impl Session {
             cell_width: 8,
             cell_height: 18,
         }));
-        let proxy = Proxy { input: input_tx.clone(), ui: ui_tx.clone(), size: size.clone() };
+        let rang = Arc::new(AtomicBool::new(false));
+        let proxy = Proxy {
+            input: input_tx.clone(),
+            ui: ui_tx.clone(),
+            size: size.clone(),
+            rang: rang.clone(),
+        };
         let config = Config {
             scrolling_history: 5_000,
             kitty_keyboard: true,
@@ -220,8 +236,17 @@ impl Session {
             })?;
         }
 
-        let session =
-            Session { term, input: input_tx, master: pair.master, size, dims, pid, exited, dirty };
+        let session = Session {
+            term,
+            input: input_tx,
+            master: pair.master,
+            size,
+            dims,
+            pid,
+            exited,
+            dirty,
+            rang,
+        };
         Ok((session, ui_rx))
     }
 
@@ -396,6 +421,27 @@ mod tests {
         let (s, rx) = sh("printf 'ol\\303\\241 \\033[31mverm\\033[0m'; exit 3");
         assert_eq!(wait_exit(&rx), 3);
         assert_eq!(s.screen_text().lines().next(), Some("olá verm"));
+    }
+
+    #[test]
+    fn bells_arrive_once_until_they_are_handled() {
+        // O BEL que fecha um título de janela não é campainha.
+        let (s, rx) = sh("printf '\\033]0;titulo\\007'; read x; printf '\\007\\007\\007fim'");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!s.rang.load(Ordering::Acquire));
+        s.write("\r");
+        let (mut bells, start) = (0, Instant::now());
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(5), "o processo não terminou");
+            match rx.try_recv() {
+                Ok(SessionEvent::Bell) => bells += 1,
+                Ok(SessionEvent::Exited(_)) => break,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert_eq!(bells, 1);
+        assert!(s.screen_text().contains("fim"));
     }
 
     #[test]

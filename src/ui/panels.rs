@@ -578,14 +578,22 @@ impl Workspace {
             Content::Picker => (SharedString::from("Novo painel"), None),
             Content::Terminal { task, .. } => {
                 let task = self.task(task);
+                let id = task.map(|t| t.id);
                 let title = task.map_or(String::new(), |t| t.title.clone());
                 let tab_key = self.tab_of(c).map(|tab| {
                     let name = task.map_or(tab.label.clone(), |t| self.tab_name(t, tab));
-                    (name, tab.view.read(cx).status())
+                    let view = tab.view.read(cx);
+                    (name, view.status(), origin_label(view.origin()))
                 });
                 match tab_key {
-                    Some((tab_key, s)) => (format!("{title} · {tab_key}").into(), Some(Some(s))),
-                    None => (title.into(), Some(None)),
+                    Some((tab_key, s, said)) => {
+                        (format!("{title} · {tab_key}").into(), Some((Some(s), said)))
+                    }
+                    None => {
+                        // O quadro de um fluxo não é um terminal, mas tem estado.
+                        let status = id.and_then(|id| self.runs.get(&id)).map(|l| l.status());
+                        (title.into(), Some((status, status_label(status))))
+                    }
                 }
             }
         };
@@ -622,7 +630,9 @@ impl Workspace {
                     .rounded_full()
                     .when(focused, |d| d.bg(accent())),
             )
-            .children(mark.map(status_mark))
+            .children(mark.map(|(status, said)| {
+                div().id("estado-do-painel").tooltip(tip(said)).child(status_mark(status))
+            }))
             .child(
                 div()
                     .flex_1()
@@ -673,7 +683,12 @@ impl Workspace {
                         if self.task(task).is_some_and(|t| t.harness == harness::TERMINAL));
                     match self.tab_of(c) {
                         Some(tab) => {
-                            status_mark(Some(tab.view.read(cx).status())).into_any_element()
+                            let view = tab.view.read(cx);
+                            div()
+                                .id("estado-da-opcao")
+                                .tooltip(super::widgets::tip(origin_label(view.origin())))
+                                .child(status_mark(Some(view.status())))
+                                .into_any_element()
                         }
                         None if common => Icon::new(Lucide::SquareTerminal)
                             .size(px(14.))

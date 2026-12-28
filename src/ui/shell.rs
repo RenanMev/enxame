@@ -9,7 +9,6 @@ use gpui::{
 };
 use gpui_component::{
     input::{Input, MoveDown, MoveUp},
-    tooltip::Tooltip,
     Icon, IconName, TitleBar,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -610,6 +609,7 @@ impl Workspace {
         let indent = if helper { 18. } else { 0. };
         let on = self.active == Some(id) && self.page == Page::Task;
         let status = self.status(id, cx);
+        let said = self.status_text(id, cx);
         let (added, removed) = self.totals.get(&id).copied().unwrap_or_default();
         let place = if in_active { "ativa" } else { "tarefa" };
         let group = SharedString::from(format!("{place}-{id}"));
@@ -630,6 +630,8 @@ impl Workspace {
             .then(|| self.visible_tasks().iter().position(|t| *t == id))
             .flatten()
             .filter(|n| *n < 9);
+        // Trabalhando, a linha só tem o tempo e sobra lugar.
+        let project_from = if status == Some(Status::Working) { 250. } else { 330. };
         let row = div()
             .id((place, id as u64))
             .group(group.clone())
@@ -660,9 +662,10 @@ impl Workspace {
                     div()
                         .id("estado")
                         .flex_none()
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(status_label(status)).build(window, cx)
-                        })
+                        .tooltip(tip(match &project {
+                            Some(name) => format!("{said} · {name}"),
+                            None => said.to_string(),
+                        }))
                         .child(motion::live_mark(status, awake)),
                 )
             })
@@ -677,8 +680,9 @@ impl Workspace {
                     .child(task.title.clone()),
             )
             .children(self.render_row_badges(id, in_active, cx))
-            // Na barra estreita o tempo vale mais que o nome do projeto.
-            .when(in_active && self.sidebar_width >= 250., |d| {
+            // Na barra estreita o estado e o tempo valem mais que o nome do projeto, que
+            // continua na dica do ponto.
+            .when(in_active && self.sidebar_width >= project_from, |d| {
                 d.children(project.map(|p| {
                     div().max_w(px(90.)).truncate().text_size(px(12.)).text_color(faint()).child(p)
                 }))
@@ -812,6 +816,7 @@ impl Workspace {
             Status::Done | Status::Exited(_) if helper && flow.is_some() => {
                 Some(("pronta".into(), green()))
             }
+            Status::Exited(code) if code != 0 => Some((format!("falha, código {code}"), coral())),
             _ => None,
         }
     }
@@ -993,14 +998,12 @@ impl Workspace {
                             .justify_between()
                             .text_size(px(13.))
                             .text_color(muted())
-                            .child(format!(
-                                "O {what} foi {}.",
-                                match status {
-                                    Some(Status::Exited(0)) | None => "encerrado".to_string(),
-                                    Some(Status::Exited(c)) => format!("encerrado com erro {c}"),
-                                    _ => String::new(),
+                            .child(match status {
+                                Some(Status::Exited(c)) if c != 0 => {
+                                    format!("O processo do {what} falhou com código {c}.")
                                 }
-                            ))
+                                _ => format!("O {what} foi encerrado."),
+                            })
                             .child(restart(cx)),
                     )
                 })

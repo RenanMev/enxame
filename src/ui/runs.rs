@@ -332,20 +332,23 @@ impl Workspace {
                         self.ask_agent(task, step, round, fresh, follow, force, restart, window, cx)
                     {
                         let why = format!("O agente não abriu: {e:#}");
-                        self.tell(task, Event::Failed { step, why }, window, cx);
+                        self.tell(task, Event::Failed { step, round, why }, window, cx);
                     }
                 }
-                Action::Command { step, .. } => {
+                Action::Command { step, round } => {
                     if let Err(e) = self.run_command(task, step, window, cx) {
                         let why = format!("O comando não abriu: {e:#}");
-                        self.tell(task, Event::Failed { step, why }, window, cx);
+                        self.tell(task, Event::Failed { step, round, why }, window, cx);
                     }
                 }
                 Action::Split { from, lanes } => {
                     let from = self.runs.get(&task).and_then(|l| l.run.places.get(&from)).cloned();
                     let site = self.site_of(task);
                     let (Some(from), Some(site)) = (from, site) else { continue };
-                    let steps: Vec<StepId> = lanes.iter().map(|(_, s)| *s).collect();
+                    let steps: Vec<(StepId, u32)> = lanes
+                        .iter()
+                        .map(|(_, s)| (*s, self.runs.get(&task).map_or(0, |l| l.run.round(*s))))
+                        .collect();
                     let undo = self.site_of(task);
                     let work = cx.background_spawn(async move { site.split(&from, &lanes) });
                     let token = self.runs.get(&task).map(|l| l.token);
@@ -356,6 +359,7 @@ impl Workspace {
                             let running = live.is_some_and(|l| l.run.progress == Progress::Running);
                             match made {
                                 Ok(places) if running => {
+                                    let steps = steps.into_iter().map(|(s, _)| s).collect();
                                     this.tell(task, Event::Lanes { steps, places }, window, cx)
                                 }
                                 // O fluxo parou ou saiu enquanto as cópias eram criadas.
@@ -369,9 +373,14 @@ impl Workspace {
                                 }
                                 Err(e) if running => {
                                     let why = format!("Não consegui criar os caminhos: {e:#}");
-                                    for step in steps {
+                                    for (step, round) in steps {
                                         let why = why.clone();
-                                        this.tell(task, Event::Failed { step, why }, window, cx);
+                                        this.tell(
+                                            task,
+                                            Event::Failed { step, round, why },
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 }
                                 Err(_) => {}
@@ -382,14 +391,14 @@ impl Workspace {
                     .detach();
                 }
                 Action::Merge { step, into, lanes, skip } => {
-                    let Some(places) = self.runs.get(&task).map(|l| &l.run.places) else {
-                        continue;
-                    };
+                    let Some(run) = self.runs.get(&task).map(|l| &l.run) else { continue };
+                    let (places, round) = (&run.places, run.round(step));
                     let Some(into) = places.get(&into).cloned() else { continue };
                     let lanes: Vec<_> =
                         lanes.into_iter().map(|l| (l.clone(), places.get(&l).cloned())).collect();
-                    let work =
-                        cx.background_spawn(async move { work::merge(step, &into, &lanes, skip) });
+                    let work = cx.background_spawn(async move {
+                        work::merge(step, round, &into, &lanes, skip)
+                    });
                     self.tell_later(task, window, cx, async move { vec![work.await] });
                 }
                 Action::Drop { lanes } => self.drop_lanes(task, lanes, window, cx),
@@ -598,7 +607,7 @@ impl Workspace {
         };
         let output = work::tail(&tab.view.read(cx).text(300), 60);
         let Some(live) = self.runs.get(&task) else { return };
-        let round = live.run.steps.get(&step).map_or(0, |s| s.round);
+        let round = live.run.round(step);
         let event = if live.run.flow.step(step).is_some_and(|s| s.kind == Kind::Command) {
             Event::Command { step, round, code, output }
         } else if live.checking.contains(&(step, round)) || self.notice(task, step, round).is_some()
@@ -606,7 +615,7 @@ impl Workspace {
             // Avisou e saiu: a ronda cuida do aviso.
             return;
         } else {
-            Event::Closed { step }
+            Event::Closed { step, round }
         };
         self.tell(task, event, window, cx);
     }
@@ -660,12 +669,12 @@ impl Workspace {
         for (step, round, kind) in steps {
             if kind == Kind::Command {
                 if self.step_tab(task, step).is_none() {
-                    self.tell(task, Event::Closed { step }, window, cx);
+                    self.tell(task, Event::Closed { step, round }, window, cx);
                 }
             } else if let Some(found) = self.notice(task, step, round) {
                 self.check_notice(task, step, round, found, window, cx);
             } else {
-                self.look_at(task, step, window, cx);
+                self.look_at(task, step, round, window, cx);
             }
         }
     }
@@ -690,18 +699,25 @@ impl Workspace {
                 Ok(problem) => vec![Event::Notice { step, round, notice: found, problem }],
                 Err(e) => {
                     let why = format!("Não consegui conferir o worktree: {e:#}");
-                    vec![Event::Failed { step, why }]
+                    vec![Event::Failed { step, round, why }]
                 }
             }
         });
     }
 
     /// Sem aviso ainda: entrega pedidos, percebe perguntas e silêncio.
-    fn look_at(&mut self, task: i64, step: StepId, window: &mut Window, cx: &mut Context<Self>) {
+    fn look_at(
+        &mut self,
+        task: i64,
+        step: StepId,
+        round: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = self.step_tab(task, step).map(|(_, t)| t.view.clone());
         let Some(live) = self.runs.get_mut(&task) else { return };
         let Some(view) = view else {
-            self.tell(task, Event::Closed { step }, window, cx);
+            self.tell(task, Event::Closed { step, round }, window, cx);
             return;
         };
         let (status, quiet, asking) = {
@@ -713,13 +729,13 @@ impl Workspace {
         // vale até sumir da tela.
         if status == Status::NeedsReply || (asking && (!working || quiet >= SETTLE)) {
             if working {
-                self.tell(task, Event::Asking { step }, window, cx);
+                self.tell(task, Event::Asking { step, round }, window, cx);
             }
             return;
         }
         if !working {
             live.asked.insert(step, Instant::now());
-            self.tell(task, Event::Answered { step }, window, cx);
+            self.tell(task, Event::Answered { step, round }, window, cx);
             return;
         }
         if let Some(letter) = live.outbox.get(&step) {
@@ -734,17 +750,17 @@ impl Workspace {
             }
             match result {
                 Delivery::Sent => {}
-                Delivery::Asking => self.tell(task, Event::Asking { step }, window, cx),
+                Delivery::Asking => self.tell(task, Event::Asking { step, round }, window, cx),
                 // O encerramento do terminal chega por conta própria.
                 Delivery::Closed | Delivery::Unseen => {}
-                Delivery::Draft => self.tell(task, Event::Draft { step }, window, cx),
+                Delivery::Draft => self.tell(task, Event::Draft { step, round }, window, cx),
             }
             return;
         }
         let since = live.asked.get(&step).map_or(Duration::MAX, |t| t.elapsed());
         if status != Status::Working && quiet >= SILENCE && since >= SILENCE {
             live.asked.insert(step, Instant::now());
-            self.tell(task, Event::Silent { step }, window, cx);
+            self.tell(task, Event::Silent { step, round }, window, cx);
         }
     }
 
@@ -798,7 +814,7 @@ impl Workspace {
                 let mark = tab
                     .step
                     .and_then(|s| state_look(live, s))
-                    .map(|(c, f, _)| dot(DOT, c, f))
+                    .map(|(color, filled, said)| tab_mark(color, filled, said))
                     .or_else(|| self.render_command_mark(&tab.view, cx));
                 tab_box(("aba", i), on)
                     .pr(px(4.))
@@ -1112,7 +1128,10 @@ fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)
     let paused = live.run.progress == Progress::Paused;
     Some(match &s.state {
         State::Idle => return None,
-        State::Done => (green(), true, "terminou".into()),
+        State::Done => match s.ended {
+            Some(why) => (if why.good() { green() } else { muted() }, true, why.label().into()),
+            None => (green(), true, "terminou".into()),
+        },
         State::Needs(_) => (coral(), true, "precisa de você".into()),
         _ if paused => (muted(), true, "interrompida".into()),
         State::Preparing => (text(), true, "criando a cópia".into()),

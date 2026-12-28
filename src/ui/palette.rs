@@ -247,11 +247,13 @@ impl Workspace {
                     Entry::Task(id) => {
                         let status = self.status(*id, cx);
                         state = match status {
-                            Some(Status::NeedsReply) => Some((status_label(status), coral())),
-                            Some(Status::Done) => Some((status_label(status), green())),
-                            Some(Status::Working) => Some((status_label(status), muted())),
+                            Some(Status::NeedsReply) => Some(coral()),
+                            Some(Status::Done) => Some(green()),
+                            Some(Status::Working) => Some(muted()),
+                            Some(Status::Exited(code)) if code != 0 => Some(coral()),
                             _ => None,
-                        };
+                        }
+                        .map(|color| (self.status_text(*id, cx), color));
                         if self.archive.has(*id) {
                             Icon::new(Lucide::Archive)
                                 .size(px(13.))

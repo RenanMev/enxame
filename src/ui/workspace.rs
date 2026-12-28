@@ -27,6 +27,7 @@ use super::{
     panels::Panels,
     prefs::{self, Prefs},
     runs::LiveRun,
+    widgets::{origin_label, status_label},
 };
 use gpui_component::input::{InputEvent, InputState};
 
@@ -35,7 +36,7 @@ use crate::{
     git::{self, DiffLine, FileChange},
     harness::{self, Harness, Start},
     store::{Project, SavedFlow, Store, Task},
-    term::{session, Launch, Status, TerminalEvent, TerminalView},
+    term::{session, Launch, Origin, Status, TerminalEvent, TerminalView},
 };
 
 actions!(
@@ -436,6 +437,23 @@ impl Workspace {
         Some(tab.view.read(cx).status())
     }
 
+    /// De onde veio o estado do agente. Um fluxo não tem: ele não depende de palpite.
+    pub fn origin(&self, task: i64, cx: &App) -> Option<Origin> {
+        if self.runs.contains_key(&task) {
+            return None;
+        }
+        self.terminals.get(&task)?.tabs.iter().find(|t| t.agent)?.view.read(cx).origin()
+    }
+
+    /// O estado em palavras, com a origem dele.
+    pub fn status_text(&self, task: i64, cx: &App) -> SharedString {
+        let status = self.status(task, cx);
+        if status.is_none() || self.runs.contains_key(&task) {
+            return status_label(status);
+        }
+        origin_label(self.origin(task, cx))
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         let id = self.active.filter(|_| !self.picking())?;
         // Com o quadro do fluxo à frente, nenhum terminal recebe teclas.
@@ -830,7 +848,7 @@ impl Workspace {
             Status::Done | Status::NeedsReply if !window.is_window_active() => {
                 let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
                 let body = match status {
-                    Status::Done => "O terminal terminou.",
+                    Status::Done => "O terminal parou de escrever. Pode ter terminado.",
                     _ => "O terminal está esperando uma resposta.",
                 };
                 cx.show_system_notification(SystemNotification {

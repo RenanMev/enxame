@@ -1,8 +1,8 @@
 //! Peças pequenas, repetidas pela interface.
 
 use gpui::{
-    div, point, prelude::*, px, AnyView, App, BoxShadow, ClickEvent, Div, ElementId, Hsla,
-    SharedString, Stateful, StyleRefinement, Window,
+    div, point, prelude::*, px, AnyElement, AnyView, App, BoxShadow, ClickEvent, Div, ElementId,
+    Hsla, SharedString, Stateful, StyleRefinement, Window,
 };
 use gpui_component::{tooltip::Tooltip, Icon};
 use gpui_kit_assets::IconName as Lucide;
@@ -11,7 +11,7 @@ use super::theme::*;
 use crate::{
     git::ChangeKind,
     harness::{self, Harness},
-    term::Status,
+    term::{Origin, Status},
 };
 
 pub const LOGO: &[u8] = include_bytes!("../../assets/marca.svg");
@@ -46,6 +46,12 @@ pub fn dot(size: f32, color: Hsla, filled: bool) -> Div {
 
 pub const DOT: f32 = 8.;
 
+/// O ponto de uma aba, com o que ele quer dizer na dica. A aba precisa ter um id próprio.
+pub fn tab_mark(color: Hsla, filled: bool, said: impl Into<SharedString>) -> AnyElement {
+    div().id("estado-da-aba").tooltip(tip(said)).child(dot(DOT, color, filled)).into_any_element()
+}
+
+/// O estado de um fluxo, que sabe quando terminou. O de um terminal é `origin_label`.
 pub fn status_label(status: Option<Status>) -> SharedString {
     match status {
         None => "não iniciado".into(),
@@ -53,8 +59,32 @@ pub fn status_label(status: Option<Status>) -> SharedString {
         Some(Status::Working) => "trabalhando".into(),
         Some(Status::NeedsReply) => "precisa de você".into(),
         Some(Status::Done) => "terminou".into(),
-        Some(Status::Exited(0)) => "encerrado".into(),
-        Some(Status::Exited(c)) => format!("encerrou com erro {c}").into(),
+        Some(Status::Exited(_)) => "encerrado".into(),
+    }
+}
+
+/// O estado de um terminal, dizendo que sinal levou a ele. Nenhum deles prova que o
+/// trabalho acabou, então nenhum diz “terminou”.
+pub fn origin_label(origin: Option<Origin>) -> SharedString {
+    match origin {
+        None => "à espera".into(),
+        Some(Origin::Output) => "trabalhando".into(),
+        Some(Origin::Question) => "pergunta na tela".into(),
+        Some(Origin::Pause { bell: false }) => "pausa estimada".into(),
+        Some(Origin::Pause { bell: true }) => "pausa estimada, com campainha".into(),
+        Some(Origin::Exit(0)) => "encerrado".into(),
+        Some(Origin::Exit(c)) => format!("falha do processo, código {c}").into(),
+    }
+}
+
+/// O mesmo em poucas letras, para as linhas da barra lateral. `None`: nada a destacar.
+pub fn origin_badge(origin: Option<Origin>, narrow: bool) -> Option<&'static str> {
+    match origin? {
+        // A própria pergunta costuma vir logo abaixo.
+        Origin::Question => Some("pergunta"),
+        Origin::Pause { .. } if narrow => Some("pausa"),
+        Origin::Pause { .. } => Some("pausa estimada"),
+        Origin::Output | Origin::Exit(_) => None,
     }
 }
 
@@ -308,4 +338,45 @@ pub fn change_mark(kind: ChangeKind) -> (&'static str, Hsla) {
 
 pub fn field_label(label: impl Into<SharedString>) -> Div {
     div().text_size(px(12.5)).text_color(muted()).child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::engine::Ended;
+
+    #[test]
+    fn each_signal_has_its_own_words() {
+        let bell = |bell| origin_label(Some(Origin::Pause { bell })).to_string();
+        let texts = [
+            origin_label(Some(Origin::Question)).to_string(),
+            bell(false),
+            Ended::Notice.label().to_string(),
+            origin_label(Some(Origin::Exit(2))).to_string(),
+            Ended::Passed.label().to_string(),
+        ];
+        let distinct: std::collections::HashSet<_> = texts.iter().collect();
+        assert_eq!(distinct.len(), texts.len(), "{texts:?}");
+        assert!(texts[3].contains("código 2"));
+        assert!(bell(true).starts_with(&bell(false)), "a campainha é só um detalhe");
+    }
+
+    #[test]
+    fn a_terminal_never_says_it_finished_or_passed() {
+        for origin in [
+            Origin::Output,
+            Origin::Question,
+            Origin::Pause { bell: false },
+            Origin::Pause { bell: true },
+            Origin::Exit(0),
+            Origin::Exit(1),
+        ] {
+            let text = origin_label(Some(origin));
+            assert!(!text.contains("terminou") && !text.contains("aprovad"), "{text}");
+        }
+        for narrow in [true, false] {
+            let badge = |o| origin_badge(Some(o), narrow);
+            assert_ne!(badge(Origin::Question), badge(Origin::Pause { bell: false }));
+        }
+    }
 }
