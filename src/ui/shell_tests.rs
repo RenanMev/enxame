@@ -46,7 +46,7 @@ impl Home {
         path
     }
 
-    fn store(&self) -> Store {
+    pub fn store(&self) -> Store {
         Store::open(&self.root.join("dados/enxame.db")).unwrap()
     }
 
@@ -59,7 +59,7 @@ impl Home {
         self.task(project, dir, harness::TERMINAL);
     }
 
-    fn task(&self, project: &Path, dir: &Path, harness: &str) {
+    pub fn task(&self, project: &Path, dir: &Path, harness: &str) {
         let store = self.store();
         let project_id = store.add_project("loja", project).unwrap().id;
         let mut task = Task {
@@ -161,7 +161,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn repo(path: &Path) {
+pub fn repo(path: &Path) {
     run_git(path, &["init", "-q", "-b", "main"]);
     let author = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
     let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"];

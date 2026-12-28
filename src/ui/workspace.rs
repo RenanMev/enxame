@@ -1536,6 +1536,7 @@ impl Workspace {
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.flush_prefs();
+        self.settle_runs();
         for id in self.terminals.keys().copied().collect::<Vec<_>>() {
             self.close_terminals(id, cx);
         }

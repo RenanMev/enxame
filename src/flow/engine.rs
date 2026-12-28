@@ -511,6 +511,13 @@ impl Run {
         Some((self.steps.get(&test.id).map_or(0, |s| s.returns) + 1, total))
     }
 
+    /// O resumo da última falha de um teste que ainda não passou, sem a saída dele.
+    pub fn last_failure(&self) -> Option<String> {
+        let failed = |s: &&StepRun| s.failure.is_some() && s.ended != Some(Ended::Passed);
+        let last = self.steps.values().find(failed)?;
+        Some(without_output(&last.summary)).filter(|t| !t.is_empty())
+    }
+
     /// Um Ralph em que ainda cabe outra tentativa.
     fn may_try(&self) -> bool {
         self.attempt().is_some_and(|(now, total)| now < total)
