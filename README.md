@@ -95,6 +95,10 @@ Um fluxo encadeia agentes: um faz, outro revisa, outro abre o PR. Desenhe em **F
 
 - Etapas: agente, comando (`npm test`), você confere e juntar. Uma saída ligada a mais de uma etapa divide o trabalho em caminhos paralelos, que precisam terminar numa etapa Juntar.
 - Cada caminho paralelo trabalha num worktree próprio. Ao juntar, os commits voltam para a branch da tarefa; se houver conflito, o agente escolhido na etapa Juntar resolve.
+- **Preparo** são comandos, um por linha, que rodam em cada cópia nova, como `cp "$PROJETO/.env" .` e `npm install`. Cada linha roda no seu shell, então `cd` e variáveis não passam para a seguinte.
+  - Antes de rodar, a janela mostra a origem, a pasta e os comandos, e você aprova. A aprovação vale para aquele projeto, remoto `origin` e texto; mudou um deles, ela é pedida de novo. O conteúdo dos scripts que o preparo chama não é conferido. Sem aprovar, nenhuma cópia é criada, e o shell do projeto continua à disposição. O Piloto e o Quadro dependem da mesma aprovação.
+  - Se uma linha falhar, a cópia fica em `.enxame/` com o que você tiver mudado nela, e a mensagem diz a etapa e a pasta. Tentar de novo, com o mesmo nome e do mesmo commit, continua nela sem repetir as linhas que já terminaram.
+- Cada cópia de fluxo recebe uma porta sugerida, a partir de 4100, na variável `PORTA` do preparo e dos terminais dela. O topo da tarefa mostra a porta e só diz “servidor ativo” quando um processo daquela cópia está escutando nela. Se outro programa a ocupar, dá para pedir outra; nenhum processo é encerrado.
 - Cada agente avisa que terminou por um comando que o Enxame cria em `.enxame/`, fora do git. Se ele parar sem avisar, recebe um lembrete; se continuar parado, o fluxo chama você. Perguntas e permissões sempre esperam a sua resposta.
 - Revisões e testes podem devolver o trabalho até o limite de cada etapa (3, se você não mudar).
 - **Novo Ralph** cria um fluxo de um agente e um teste, para uma tarefa por vez. Você escolhe o comando do teste e quantas tentativas cabem no total (3, se você não mudar; 1 é uma só, sem volta). O teste só roda depois do aviso do agente, e só a saída 0 encerra. A cada falha o agente recomeça numa conversa nova, na mesma pasta, com o fim da saída do teste. Quando as tentativas acabam, o fluxo chama você e o trabalho fica na branch.
@@ -200,7 +204,7 @@ Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo
 
 - O estado do agente é deduzido do que aparece no terminal, então pode errar. “Pausa estimada” só quer dizer que ele parou de escrever: num fluxo, uma etapa só termina com o aviso do agente, o teste ou a sua decisão.
 - Uma cópia parte do último commit. **Novo terminal** mostra esse commit e os nomes do que fica fora, mas não leva mudanças sem commit.
-- Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree. Num fluxo, o campo **Preparo** pode copiá-los ou instalar tudo.
+- Arquivos ignorados pelo git, como `.env` e `node_modules`, não vão para o worktree. Num fluxo, o campo **Preparo** pode copiá-los ou instalar tudo, depois de aprovado. Worktrees avulsos e **Comparar agentes** não rodam o Preparo nem recebem porta.
 - **Verifica o código** não enxerga o que o git ignora, como `.env` e dependências instaladas, nem variáveis de ambiente. Também não percebe um arquivo que mudou e voltou ao que era durante a execução. Um submódulo com mudanças sem commit deixa o resultado sempre desatualizado. Sem git, o comando roda, mas não deixa resultado no painel.
 - Juntar o PR ou fazer o merge da branch continua com você.
 

@@ -15,7 +15,11 @@ use super::{
     workspace::{Paths, Workspace},
 };
 use crate::{
-    flow::work::{self, Site},
+    flow::{
+        engine::Run,
+        model::examples,
+        work::{self, Site},
+    },
     git, harness,
     store::{Store, Task},
 };
@@ -451,4 +455,44 @@ fn a_terminal_in_a_flow_copy_receives_its_port(cx: &mut TestAppContext) {
     w.keys("ctrl-shift-t");
     w.wait(&format!("cwd={}", place.dir.display()));
     w.wait(&format!("porta={port}"));
+}
+
+#[gpui::test]
+fn the_header_tells_the_port_of_a_flow_task_and_offers_another(cx: &mut TestAppContext) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    let site = Site { repo: project.clone(), setup: String::new(), approved: None };
+    let place = site.root_from("frete", &project).unwrap();
+    home.task(&project, &place.dir, harness::FLOW);
+    let store = home.store();
+    let task = store.tasks().unwrap()[0].id;
+    let mut run = Run::new(examples().remove(0), "frete".into(), place.clone());
+    run.start();
+    store.save_run(task, &run).unwrap();
+    let first = work::port_of(&place.dir).unwrap();
+
+    let mut w = home.open(cx);
+    w.cx.update(|window, _| window.activate_window());
+    let shows = |w: &mut Window, chip: &'static str| {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while w.cx.debug_bounds(chip).is_none() {
+            assert!(Instant::now() < limit, "falta {chip}");
+            w.cx.executor().advance_clock(Duration::from_secs(2));
+            w.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    shows(&mut w, "porta-livre");
+    // Um teste em paralelo pode estar de passagem pela mesma porta.
+    let other = loop {
+        if let Ok(found) = std::net::TcpListener::bind(("127.0.0.1", first)) {
+            break found;
+        }
+    };
+    shows(&mut w, "porta-ocupada");
+    w.click("porta-ocupada");
+    assert_ne!(work::port_of(&place.dir).unwrap(), first);
+    shows(&mut w, "porta-livre");
+    drop(other);
 }

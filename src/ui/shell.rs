@@ -303,6 +303,7 @@ impl Workspace {
                         task.and_then(|t| t.branch.clone())
                             .map(|b| path_chip("branch", Lucide::GitBranch, b.clone(), green(), b)),
                     )
+                    .children(task.and_then(|t| self.port_chip(t.id, cx)))
                     .children(self.compare_top_button(cx).map(|b| still().child(b)))
                     .when(task.is_some(), |d| {
                         d.child(

@@ -254,6 +254,9 @@ pub struct Workspace {
     prefs_job: Option<Job<()>>,
     pub(super) changes_job: Option<Job<()>>,
     _poll: Job<()>,
+    /// A porta da tarefa de fluxo à frente e o que se constatou nela.
+    pub port: Option<(i64, u16, crate::flow::work::Server)>,
+    _ports: Job<()>,
     pub attention: super::attention::Attention,
     pub usage: super::usage::Usage,
     pub control: Control,
@@ -288,6 +291,7 @@ impl Workspace {
             }
         });
 
+        let ports = super::runs::watch_port(window, cx);
         let mut this = Self {
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
@@ -341,6 +345,8 @@ impl Workspace {
             prefs_job: None,
             changes_job: None,
             _poll: poll,
+            port: None,
+            _ports: ports,
             attention: Default::default(),
             usage: Default::default(),
             control: Default::default(),
