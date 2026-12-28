@@ -173,7 +173,8 @@ pub fn tail(text: &str, lines: usize) -> String {
 mod tests {
     use super::*;
     use crate::flow::{
-        model::{examples, Exit},
+        engine::{Action, Choice, Progress},
+        model::{examples, ralph, Exit},
         notice::{self, Notice, Outcome},
     };
 
@@ -257,6 +258,83 @@ mod tests {
         sh(&site.repo, "git rev-parse -q --verify enxame/frete-caminho-1 >/dev/null");
         assert_eq!(std::fs::read_to_string(root.dir.join("a")).unwrap(), "api e tela\n");
         assert_eq!(run.flow.step(4).unwrap().targets(Exit::Next), [5]);
+    }
+
+    /// Leva um Ralph até ele parar, sem agente pago: git, aviso e teste são de verdade, e no
+    /// lugar do agente roda `work`, que recebe em $N quantas vezes já foi chamado.
+    fn play_ralph(run: &mut Run, work: &str) -> usize {
+        let mut asked = 0;
+        let mut todo = run.start();
+        while let Some(action) = todo.pop() {
+            match action {
+                Action::Ask { step, round, .. } => {
+                    asked += 1;
+                    let dir = run.place(step).unwrap().dir.clone();
+                    notice::prepare(&dir, step, round).unwrap();
+                    sh(&dir, &format!("N={asked}; {work}"));
+                    let (step_text, round_text) = (step.to_string(), round.to_string());
+                    let args = [dir.to_str().unwrap(), &step_text, &round_text, "terminou", "fiz"];
+                    notice::run(&args.map(String::from)).unwrap();
+                    let notice = notice::read(&dir, step, round).unwrap();
+                    let problem = problem(run, step).unwrap();
+                    todo.extend(run.on(Event::Notice { step, round, notice, problem }));
+                }
+                Action::Command { step, round } => {
+                    let text = &run.flow.step(step).unwrap().text;
+                    let mut cmd = Command::new("sh");
+                    let out =
+                        cmd.args(["-c", text]).current_dir(&run.place(step).unwrap().dir).output();
+                    let out = out.unwrap();
+                    let code = out.status.code().unwrap();
+                    let output = String::from_utf8_lossy(&out.stdout).into();
+                    todo.extend(run.on(Event::Command { step, round, code, output }));
+                }
+                Action::Call { .. } | Action::Finish => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        asked
+    }
+
+    fn ralph_run(site: &Site, attempts: u32) -> Run {
+        let mut flow = ralph();
+        flow.attempts = Some(attempts);
+        flow.step_mut(3).unwrap().text = "echo leu $(cat a); grep -qx 2 a".into();
+        assert_eq!(flow.refuses("deixe 2 em a"), None);
+        Run::new(flow, "deixe 2 em a".into(), site.root("frete").unwrap())
+    }
+
+    fn commits(run: &Run) -> String {
+        let place = run.place(2).unwrap();
+        let mut cmd = Command::new("git");
+        cmd.args(["rev-list", "--count", &format!("{}..HEAD", place.base)]);
+        let out = cmd.current_dir(&place.dir).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+
+    const WRITE_N: &str = "echo $N > a; git commit -qam \"tentativa $N\"";
+
+    #[test]
+    fn a_ralph_fails_once_fixes_it_and_stops() {
+        let (_dir, site) = site("");
+        let mut run = ralph_run(&site, 3);
+        assert_eq!(play_ralph(&mut run, WRITE_N), 2);
+        assert_eq!((run.progress, run.attempt()), (Progress::Finished, Some((2, 3))));
+        assert!(run.steps[&2].received.contains("leu 1"), "o agente viu a saída do teste");
+        assert_eq!(commits(&run), "2");
+    }
+
+    #[test]
+    fn a_ralph_with_one_attempt_stops_and_keeps_the_work() {
+        let (_dir, site) = site("");
+        let mut run = ralph_run(&site, 1);
+        assert_eq!(play_ralph(&mut run, WRITE_N), 1);
+        assert_eq!(run.progress, Progress::Running, "parado, à espera da pessoa");
+        let (step, need) = run.needs().next().unwrap();
+        assert_eq!((step, &need.choices[..]), (3, &[Choice::Open, Choice::Retry][..]));
+        assert!(need.why.contains("leu 1"));
+        assert_eq!(commits(&run), "1");
+        assert_eq!(std::fs::read_to_string(run.place(2).unwrap().dir.join("a")).unwrap(), "1\n");
     }
 
     #[test]
