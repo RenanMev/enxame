@@ -2,7 +2,13 @@
 //! a pessoa já usa. As funções bloqueiam; chame-as fora da thread da interface.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    ffi::OsStr,
+    io::Read as _,
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{MetadataExt as _, OpenOptionsExt as _},
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -12,6 +18,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use sha2::{Digest as _, Sha256};
 
 fn command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -27,12 +34,17 @@ fn command(dir: &Path, args: &[&str]) -> Command {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    bytes(dir, args).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// A saída como veio: um nome de arquivo pode não ser UTF-8.
+fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = command(dir, args).output().context("o git não está instalado")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("{}", err.trim().trim_start_matches("fatal: "));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 pub fn repo_root(path: &Path) -> Option<PathBuf> {
@@ -85,8 +97,6 @@ pub fn worktrees_of(project: &Path) -> PathBuf {
 
 /// Reconhece só a regra que o Enxame escreve, sem esperar por um FIFO.
 pub fn ignores_all(path: &Path) -> std::io::Result<bool> {
-    use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
-
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -536,6 +546,169 @@ pub fn changes(dir: &Path, base: &str) -> Result<Vec<FileChange>> {
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// O código que uma pasta tem agora: o ponto de comparação, já resolvido num commit, e o
+/// resumo de tudo que é diferente dele. Ignorados pelo git não entram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub base: String,
+    pub hash: String,
+}
+
+/// Lê os arquivos mudados, sem escrever nada no repositório. Falha quando não dá para ter
+/// certeza do conteúdo, como num submódulo com mudanças próprias.
+pub fn version(dir: &Path, base: &str) -> Result<Version> {
+    let root = repo_root(dir).context("esta pasta não usa git")?;
+    let base = commit_of(&root, base)?;
+    // As opções da pessoa não podem esconder uma mudança.
+    let diff = |args: &[&str]| {
+        let mut all = vec!["-c", "diff.autoRefreshIndex=true", "diff", "--no-renames"];
+        all.extend(["--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none"]);
+        all.extend(["--no-abbrev", "-z"]);
+        all.extend(args);
+        bytes(&root, &all)
+    };
+    let changed = diff(&["--name-only", &base, "--"])?;
+    let new = bytes(&root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut paths: BTreeMap<&[u8], Option<&[u8]>> =
+        names(&changed).chain(names(&new)).map(|p| (p, None)).collect();
+    // Conteúdo que só existe no índice: difere do último commit e também do disco.
+    let unstaged = diff(&["--name-only", "--"])?;
+    let unstaged: HashSet<&[u8]> = names(&unstaged).collect();
+    let staged = diff(&["--cached", "--raw", "HEAD", "--"])?;
+    let mut fields = names(&staged);
+    while let (Some(entry), Some(path)) = (fields.next(), fields.next()) {
+        if unstaged.contains(path) {
+            paths.insert(path, Some(entry));
+        }
+    }
+
+    let mut all = Sha256::new();
+    // Com o tamanho na frente, dois campos vizinhos nunca se confundem.
+    let mut add = |field: &[u8]| {
+        all.update((field.len() as u64).to_le_bytes());
+        all.update(field);
+    };
+    for (path, index) in paths {
+        // Um repositório aninhado vem com uma barra no fim.
+        let name = path.strip_suffix(b"/").unwrap_or(path);
+        add(name);
+        add(&content(&root.join(OsStr::from_bytes(name)))?);
+        add(index.unwrap_or_default());
+    }
+    Ok(Version { base, hash: hex(&all.finalize()) })
+}
+
+fn commit_of(dir: &Path, name: &str) -> Result<String> {
+    let name = format!("{name}^{{commit}}");
+    git(dir, &["rev-parse", "--verify", "--end-of-options", &name]).map(|s| s.trim().into())
+}
+
+fn names(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|b| *b == 0).filter(|p| !p.is_empty())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Tipo e resumo do que está no disco neste caminho.
+fn content(path: &Path) -> Result<Vec<u8>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(b"nada".to_vec()),
+        Err(e) => return Err(e).with_context(|| format!("não li {}", path.display())),
+    };
+    let tagged = |tag: &[u8], body: &[u8]| [tag, body].concat();
+    if meta.is_symlink() {
+        return Ok(tagged(b"link ", std::fs::read_link(path)?.as_os_str().as_bytes()));
+    }
+    if meta.is_dir() {
+        // Uma pasta no lugar de um arquivo: o que há nela já está na lista de novos.
+        if !path.join(".git").exists() {
+            return Ok(b"nada".to_vec());
+        }
+        let args = ["status", "--porcelain", "-z", "--untracked-files=all"];
+        let dirty = git(path, &[&args[..], &["--ignore-submodules=none"]].concat())?;
+        if !dirty.is_empty() {
+            bail!("{} é outro repositório, com mudanças sem commit", path.display());
+        }
+        return Ok(tagged(b"repo ", head_commit(path)?.as_bytes()));
+    }
+    if !meta.is_file() {
+        bail!("{} não é um arquivo comum", path.display());
+    }
+    let (executable, hash) = file_hash(path)?;
+    Ok(tagged(if executable { b"exec " } else { b"arq " }, &hash))
+}
+
+/// O que muda no arquivo quando alguém escreve nele. O `ctime` não dá para falsificar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    place: (u64, u64),
+    size: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        Self {
+            place: (m.dev(), m.ino()),
+            size: m.size(),
+            mode: m.mode(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+
+    /// Mexido agora há pouco, poderia mudar de novo sem mudar de data.
+    fn settled(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        now - self.modified.0.max(self.changed.0) > 2
+    }
+}
+
+/// Se é executável e o resumo dos bytes. O painel pergunta a cada poucos segundos: um
+/// arquivo que ninguém tocou não é lido de novo.
+fn file_hash(path: &Path) -> Result<(bool, [u8; 32])> {
+    static SEEN: parking_lot::Mutex<BTreeMap<PathBuf, (Stamp, [u8; 32])>> =
+        parking_lot::Mutex::new(BTreeMap::new());
+    const MAX_SEEN: usize = 20_000;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("não li {}", path.display()))?;
+    let stamp = Stamp::of(&file.metadata()?);
+    let executable = stamp.mode & 0o100 != 0;
+    if let Some((_, hash)) = SEEN.lock().get(path).filter(|(s, _)| *s == stamp) {
+        return Ok((executable, *hash));
+    }
+    let settled = stamp.settled();
+    let mut sum = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => break,
+            n => sum.update(&buf[..n]),
+        }
+    }
+    let hash: [u8; 32] = sum.finalize().into();
+    if settled && Stamp::of(&file.metadata()?) == stamp {
+        let mut seen = SEEN.lock();
+        if seen.len() >= MAX_SEEN {
+            seen.clear();
+        }
+        seen.insert(path.into(), (stamp, hash));
+    }
+    Ok((executable, hash))
 }
 
 /// Só os trechos mudados desde `base`, sem contexto, para comparar tarefas.
@@ -1007,6 +1180,126 @@ mod tests {
         assert!(!merge(&root.path, &four.branch, "junta 4").unwrap().is_empty());
         git(&root.path, &["merge", "--abort"]).unwrap();
         assert!(merge_problem(&root.path, &four.branch).unwrap().unwrap().contains("Refaça"));
+    }
+
+    #[test]
+    fn version_follows_every_kind_of_change() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        std::fs::write(p.join(".gitignore"), "alvo/\n.env\n").unwrap();
+        std::fs::write(p.join("b.txt"), "um\n").unwrap();
+        commit(&p, "a.txt", "um\n");
+        let base = head_commit(&p).unwrap();
+        let now = || version(&p, &base).unwrap();
+        let write = |name: &str, body: &str| std::fs::write(p.join(name), body).unwrap();
+        let clean = now();
+        assert_eq!((clean.base.as_str(), &clean), (base.as_str(), &version(&p, "HEAD").unwrap()));
+
+        // Mesmo HEAD, mesma contagem de linhas e mesmo tamanho.
+        write("a.txt", "AA\n");
+        let unstaged = now();
+        let counts = changes(&p, &base).unwrap();
+        write("a.txt", "BB\n");
+        assert_eq!(changes(&p, &base).unwrap(), counts);
+        let other = now();
+        assert!(clean != unstaged && unstaged != other);
+
+        // Guardar no índice, ou num commit, o mesmo conteúdo não muda o que foi testado.
+        git(&p, &["add", "-A"]).unwrap();
+        assert_eq!(now(), other);
+        // Agora só o índice muda; o disco fica como estava.
+        write("a.txt", "CC\n");
+        git(&p, &["add", "-A"]).unwrap();
+        write("a.txt", "BB\n");
+        let index_only = now();
+        assert_ne!(index_only, other);
+        write("a.txt", "DD\n");
+        git(&p, &["add", "-A"]).unwrap();
+        write("a.txt", "BB\n");
+        assert!(now() != index_only && now() != other);
+        // O índice difere mesmo com o disco igual ao commit.
+        write("a.txt", "um\n");
+        assert_ne!(now(), clean);
+        git(&p, &["add", "-A"]).unwrap();
+        assert_eq!(now(), clean);
+
+        write("novo.txt", "x\n");
+        let new = now();
+        write("novo.txt", "y\n");
+        assert!(new != clean && now() != new);
+        let tested = now();
+        git(&p, &["add", "-A"]).unwrap();
+        assert_eq!(now(), tested);
+        git(&p, &["commit", "-qm", "c"]).unwrap();
+        assert_eq!(now(), tested, "a base da cópia é fixa");
+        assert_ne!(version(&p, "HEAD").unwrap().base, base, "sem cópia, a base anda");
+
+        // Dependências e ignorados ficam fora.
+        std::fs::create_dir(p.join("alvo")).unwrap();
+        write("alvo/x", "x");
+        write(".env", "x");
+        assert_eq!(now(), tested);
+
+        std::fs::remove_file(p.join("b.txt")).unwrap();
+        let deleted = now();
+        assert_ne!(deleted, tested);
+        std::os::unix::fs::symlink("a.txt", p.join("b.txt")).unwrap();
+        let link = now();
+        std::fs::remove_file(p.join("b.txt")).unwrap();
+        std::os::unix::fs::symlink("novo.txt", p.join("b.txt")).unwrap();
+        assert!(link != deleted && now() != link);
+
+        let before = now();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(p.join("a.txt"), mode).unwrap();
+        assert_ne!(now(), before);
+    }
+
+    #[test]
+    fn version_reads_odd_names_from_any_folder_and_writes_nothing() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        std::fs::create_dir(p.join("sub")).unwrap();
+        commit(&p, "sub/a.txt", "um\n");
+        git(&p, &["config", "diff.relative", "true"]).unwrap();
+        let odd = p.join(OsStr::from_bytes(b"quebra\nde \xff linha"));
+        std::fs::write(&odd, "um").unwrap();
+        std::fs::write(p.join("fora.txt"), "um").unwrap();
+        git(&p, &["add", "fora.txt"]).unwrap();
+        let count = || git(&p, &["count-objects", "-v"]).unwrap();
+        let (index, objects) = (std::fs::read(p.join(".git/index")).unwrap(), count());
+        let first = version(&p.join("sub"), "HEAD").unwrap();
+        assert_eq!(first, version(&p, "HEAD").unwrap());
+        std::fs::write(&odd, "dois").unwrap();
+        let second = version(&p.join("sub"), "HEAD").unwrap();
+        assert_ne!(first, second);
+        std::fs::write(p.join("fora.txt"), "dois").unwrap();
+        assert_ne!(second, version(&p.join("sub"), "HEAD").unwrap());
+        assert_eq!((std::fs::read(p.join(".git/index")).unwrap(), count()), (index, objects));
+    }
+
+    #[test]
+    fn version_refuses_what_it_cannot_see_through() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        assert!(version(&p, "HEAD").is_err(), "sem commit");
+        assert!(version(dir.path(), "HEAD").is_err(), "sem git");
+        commit(&p, "a.txt", "um\n");
+        let clean = version(&p, "HEAD").unwrap();
+        let inner = p.join("dentro");
+        std::fs::create_dir(&inner).unwrap();
+        git(&inner, &["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [("user.email", "t@example.com"), ("user.name", "t")] {
+            git(&inner, &["config", key, value]).unwrap();
+        }
+        git(&inner, &["config", "commit.gpgsign", "false"]).unwrap();
+        commit(&inner, "x.txt", "um\n");
+        let one = version(&p, "HEAD").unwrap();
+        assert_ne!(one, clean);
+        std::fs::write(inner.join("x.txt"), "dois\n").unwrap();
+        assert!(version(&p, "HEAD").unwrap_err().to_string().contains("outro repositório"));
+        commit(&inner, "x.txt", "dois\n");
+        assert_ne!(version(&p, "HEAD").unwrap(), one);
     }
 
     #[test]
