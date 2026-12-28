@@ -1229,7 +1229,8 @@ fn minutes_left(run: &Run) -> Option<u64> {
 /// Em que tentativa um Ralph está e quanto resta do prazo.
 fn ralph_line(run: &Run) -> Option<String> {
     let (now, total) = run.attempt()?;
-    let left = minutes_left(run).map(|m| format!(" · restam {m} min de trabalho"));
+    let open = matches!(run.progress, Progress::Running | Progress::Paused);
+    let left = minutes_left(run).filter(|_| open).map(|m| format!(" · restam {m} min de trabalho"));
     Some(format!("Tentativa {now} de {total}{}", left.unwrap_or_default()))
 }
 
