@@ -258,6 +258,20 @@ pub enum Progress {
     Cancelled,
 }
 
+/// Quantos resultados de teste o andamento guarda: os mais novos.
+const MAX_TESTS: usize = 40;
+/// Os tetos do registro, em letras: cada texto e o total.
+const RECORD_TEXT: usize = 600;
+const MAX_RECORD: usize = 8_000;
+
+/// Um teste que rodou. Só o resultado: a saída não é guardada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Test {
+    pub attempt: u32,
+    pub code: i32,
+    pub passed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     /// Cópia: editar o fluxo não muda o que já está rodando.
@@ -274,6 +288,9 @@ pub struct Run {
     /// O formato em que foi gravado; zero antes de existir esta conta.
     #[serde(default)]
     pub version: u32,
+    /// Falta no que foi gravado antes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<Test>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -432,6 +449,20 @@ pub fn without_output(text: &str) -> String {
     out
 }
 
+fn cut(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.into(),
+    }
+}
+
+/// Sem saída de programas, sem caracteres de controle e de tamanho limitado.
+fn readable(text: &str) -> String {
+    let text = without_output(text);
+    let clean: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    cut(clean.trim(), RECORD_TEXT)
+}
+
 impl Run {
     /// O que vai para o disco. A saída dos testes fica só na memória, para o agente desta
     /// sessão; a impressão da falha vai, para reconhecer uma repetida.
@@ -476,6 +507,7 @@ impl Run {
             spent_ms: 0,
             granted: 0,
             version: FORMAT,
+            tests: vec![],
         }
     }
 
@@ -532,6 +564,60 @@ impl Run {
         let failed = |s: &&StepRun| s.failure.is_some() && s.ended != Some(Ended::Passed);
         let last = self.steps.values().find(failed)?;
         Some(without_output(&last.summary)).filter(|t| !t.is_empty())
+    }
+
+    /// Em uma linha, o que o fluxo está fazendo.
+    pub fn summary_state(&self) -> &'static str {
+        match self.progress {
+            Progress::Finished if self.tests.last().is_some_and(|t| t.passed) => "Teste passou",
+            Progress::Finished => "Terminou",
+            Progress::Paused => "Pausado",
+            Progress::Cancelled => "Cancelado",
+            Progress::Running if self.needs().next().is_some() => "Parado, esperando você",
+            Progress::Running => "Rodando",
+        }
+    }
+
+    /// O que fez o Ralph parar e chamar a pessoa.
+    pub fn cause(&self) -> Option<Cause> {
+        self.needs().find_map(|(_, n)| n.cause)
+    }
+
+    /// O registro que a pessoa lê: objetivo, estado, resumos e resultados de teste. Nunca a
+    /// saída de um programa.
+    pub fn record(&self) -> String {
+        let mut out =
+            format!("Objetivo\n{}\n\nEstado: {}", readable(&self.request), self.summary_state());
+        if let Some(cause) = self.cause() {
+            out.push_str(&format!("\nCausa da parada: {}", cause.label()));
+        }
+        if let Some((now, total)) = self.attempt() {
+            out.push_str(&format!("\nTentativa {now} de {total}"));
+        }
+        let secs = self.spent_ms / 1000;
+        out.push_str(&format!("\nTempo de trabalho: {} min {} s", secs / 60, secs % 60));
+        out.push_str("\n\nTestes");
+        if self.tests.is_empty() {
+            out.push_str("\nNenhum teste rodou ainda.");
+        }
+        for t in &self.tests {
+            let said = if t.passed { "passou" } else { "falhou" };
+            out.push_str(&format!("\nTentativa {}: {said} (código {})", t.attempt, t.code));
+        }
+        for def in &self.flow.steps {
+            let Some(s) = self.steps.get(&def.id) else { continue };
+            let why = match &s.state {
+                State::Needs(n) => n.why.as_str(),
+                _ => "",
+            };
+            // O pedido de ajuda costuma repetir o resumo.
+            let text = if why.is_empty() { s.summary.as_str() } else { why };
+            let text = readable(text);
+            if !text.is_empty() {
+                out.push_str(&format!("\n\n{}\n{text}", def.name));
+            }
+        }
+        cut(&out, MAX_RECORD)
     }
 
     /// Um Ralph em que ainda cabe outra tentativa.
@@ -651,6 +737,13 @@ impl Run {
                     return out;
                 }
                 let command = self.flow.step(step).map(|s| s.text.clone()).unwrap_or_default();
+                // Um comando que o shell não executou não testou nada.
+                if !NOT_RUN.contains(&code) {
+                    let attempt = self.attempt().map_or(1, |(now, _)| now);
+                    self.tests.push(Test { attempt, code, passed: code == 0 });
+                    let extra = self.tests.len().saturating_sub(MAX_TESTS);
+                    self.tests.drain(..extra);
+                }
                 if code == 0 {
                     let note = format!("`{command}` passou.");
                     self.leave(step, Exit::Ok, Some(Ended::Passed), note, &mut out);
@@ -1338,6 +1431,67 @@ impl Run {
 mod tests {
     use super::*;
     use crate::flow::model::{self, examples};
+
+    fn ralph_run(attempts: u32) -> Run {
+        let flow = model::ralph_with("codex", "cargo test", attempts, 5);
+        let mut r = Run::new(flow, "corrigir o frete".into(), place("raiz"));
+        r.start();
+        r
+    }
+
+    fn test_result(r: &mut Run, code: i32, output: &str) -> Actions {
+        let round = r.round(3);
+        r.on(Event::Command { step: 3, round, code, output: output.into() })
+    }
+
+    #[test]
+    fn the_quick_ralph_takes_what_was_chosen() {
+        let flow = model::ralph_with("codex", "cargo test", 1, 5);
+        assert_eq!(flow.step(2).unwrap().harness, "codex");
+        assert_eq!(flow.step(3).unwrap().text, "cargo test");
+        assert_eq!((flow.attempts, flow.minutes), (Some(1), Some(5)));
+        assert_eq!(flow.refuses("frete"), None);
+    }
+
+    #[test]
+    fn the_record_tells_each_test_and_never_its_output() {
+        let mut r = ralph_run(3);
+        say(&mut r, 2, Outcome::Ok, "primeira\x1b[31m versão");
+        test_result(&mut r, 1, "SENHA=segredo123");
+        say(&mut r, 2, Outcome::Ok, "segunda versão");
+        test_result(&mut r, 0, "SENHA=segredo123");
+        assert_eq!(r.progress, Progress::Finished);
+        let tests: Vec<_> = r.tests.iter().map(|t| (t.attempt, t.code, t.passed)).collect();
+        assert_eq!(tests, [(1, 1, false), (2, 0, true)]);
+        let record = r.record();
+        assert!(record.contains("corrigir o frete") && record.contains("Teste passou"));
+        assert!(record.contains("Tentativa 1: falhou (código 1)"), "{record}");
+        assert!(record.contains("Tentativa 2: passou (código 0)"), "{record}");
+        assert!(!record.contains("segredo") && !record.contains('\x1b'), "{record}");
+    }
+
+    #[test]
+    fn the_record_of_a_stopped_ralph_names_the_cause_without_the_output() {
+        let mut r = ralph_run(1);
+        say(&mut r, 2, Outcome::Ok, &"x".repeat(5_000));
+        test_result(&mut r, 1, "SENHA=segredo123");
+        assert_eq!(r.cause(), Some(Cause::Attempts));
+        let record = r.record();
+        assert!(record.contains("Causa da parada: Tentativas esgotadas"), "{record}");
+        assert!(record.contains("Tentativa 1 de 1"), "{record}");
+        assert!(!record.contains("segredo") && record.chars().count() <= MAX_RECORD + 1);
+    }
+
+    #[test]
+    fn a_run_saved_before_the_test_history_opens_the_same() {
+        let mut r = ralph_run(2);
+        let saved = r.to_saved().unwrap();
+        assert!(!saved.contains("\"tests\""));
+        assert_eq!(Run::from_saved(&saved).unwrap(), r);
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        test_result(&mut r, 127, "");
+        assert!(r.tests.is_empty(), "o que não rodou não conta como teste");
+    }
 
     fn place(name: &str) -> Place {
         Place {

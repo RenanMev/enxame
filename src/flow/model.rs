@@ -134,7 +134,7 @@ pub struct Flow {
 
 pub const MAX_ATTEMPTS: u32 = 20;
 pub const MAX_MINUTES: u32 = 24 * 60;
-const DEFAULT_MINUTES: u32 = 60;
+pub const DEFAULT_MINUTES: u32 = 60;
 
 /// O prazo seguinte no editor: de 5 em 5 minutos, sem sair do que é aceito. Um Ralph sem
 /// prazo ganha o de um novo.
@@ -797,6 +797,21 @@ pub fn ralph() -> Flow {
         attempts: Some(3),
         minutes: Some(DEFAULT_MINUTES),
     }
+}
+
+/// O Ralph da abertura rápida: o modelo, com o agente, o teste e os limites escolhidos.
+pub fn ralph_with(harness: &str, command: &str, attempts: u32, minutes: u32) -> Flow {
+    let mut flow = ralph();
+    for step in &mut flow.steps {
+        match step.kind {
+            Kind::Agent => step.harness = harness.into(),
+            Kind::Command => step.text = command.into(),
+            _ => {}
+        }
+    }
+    flow.attempts = Some(attempts);
+    flow.minutes = Some(minutes);
+    flow
 }
 
 /// Os que o agente pode executar numa tarefa do quadro. Nenhum sobe PR: quem pediu junta.
