@@ -130,24 +130,30 @@ pub enum Event {
     /// O agente parou sem avisar.
     Silent {
         step: StepId,
+        round: u32,
     },
     /// Há uma pergunta na tela.
     Asking {
         step: StepId,
+        round: u32,
     },
     /// A pergunta sumiu da tela.
     Answered {
         step: StepId,
+        round: u32,
     },
     /// Há um rascunho da pessoa no terminal.
     Draft {
         step: StepId,
+        round: u32,
     },
     Closed {
         step: StepId,
+        round: u32,
     },
     Failed {
         step: StepId,
+        round: u32,
         why: String,
     },
     Lanes {
@@ -167,6 +173,26 @@ pub enum Event {
         choice: Choice,
         text: String,
     },
+}
+
+impl Event {
+    /// De qual pedido o sinal fala. Os outros não vêm de um agente nem de um terminal.
+    fn about(&self) -> Option<(StepId, u32)> {
+        match self {
+            Self::Notice { step, round, .. }
+            | Self::Command { step, round, .. }
+            | Self::Silent { step, round }
+            | Self::Asking { step, round }
+            | Self::Answered { step, round }
+            | Self::Draft { step, round }
+            | Self::Closed { step, round }
+            | Self::Failed { step, round, .. } => Some((*step, *round)),
+            Self::Lanes { .. }
+            | Self::Conflict { .. }
+            | Self::Merged { .. }
+            | Self::Choose { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -233,6 +259,10 @@ impl Run {
 
     pub fn state(&self, step: StepId) -> &State {
         self.steps.get(&step).map_or(&State::Idle, |s| &s.state)
+    }
+
+    pub fn round(&self, step: StepId) -> u32 {
+        self.steps.get(&step).map_or(0, |s| s.round)
     }
 
     fn at(&mut self, step: StepId) -> &mut StepRun {
@@ -306,12 +336,18 @@ impl Run {
         if self.progress != Progress::Running {
             return out;
         }
+        // Um sinal só vale para o pedido que o causou: o de uma rodada passada chegou tarde.
+        if event.about().is_some_and(|(step, round)| self.round(step) != round) {
+            return out;
+        }
+        // Na mesma rodada, o aviso do agente vale mais que a pergunta vista na tela, e ela
+        // mais que o silêncio, que é só um palpite. Por isso cada braço confere o estado.
         match event {
-            Event::Notice { step, round, notice, problem } => {
-                self.on_notice(step, round, notice, problem, &mut out)
+            Event::Notice { step, notice, problem, .. } => {
+                self.on_notice(step, notice, problem, &mut out)
             }
-            Event::Command { step, round, code, output } => {
-                if self.at(step).round != round || *self.state(step) != State::Working {
+            Event::Command { step, code, output, .. } => {
+                if *self.state(step) != State::Working {
                     return out;
                 }
                 let command = self.flow.step(step).map(|s| s.text.clone()).unwrap_or_default();
@@ -329,7 +365,7 @@ impl Run {
                     self.leave(step, Exit::No, note, &mut out);
                 }
             }
-            Event::Silent { step } => {
+            Event::Silent { step, .. } => {
                 if *self.state(step) != State::Working {
                     return out;
                 }
@@ -347,18 +383,18 @@ impl Run {
                     self.at(step).reminded = true;
                 }
             }
-            Event::Asking { step } => {
+            Event::Asking { step, .. } => {
                 if *self.state(step) == State::Working {
                     let why = "O agente fez uma pergunta no terminal.";
                     self.need(step, why, &[Choice::Open], true, &mut out);
                 }
             }
-            Event::Answered { step } => {
+            Event::Answered { step, .. } => {
                 if matches!(self.state(step), State::Needs(n) if n.question) {
                     self.at(step).state = State::Working;
                 }
             }
-            Event::Draft { step } => {
+            Event::Draft { step, .. } => {
                 if *self.state(step) == State::Working {
                     self.at(step).undelivered = true;
                     self.call(
@@ -370,7 +406,7 @@ impl Run {
                     );
                 }
             }
-            Event::Closed { step } => {
+            Event::Closed { step, .. } => {
                 if self.busy(step) {
                     let command = self.flow.step(step).is_some_and(|s| s.kind == Kind::Command);
                     let (why, choices): (_, &[Choice]) = if command {
@@ -384,7 +420,7 @@ impl Run {
                     self.call(step, why, choices, &mut out);
                 }
             }
-            Event::Failed { step, why } => {
+            Event::Failed { step, why, .. } => {
                 if *self.state(step) != State::Done {
                     self.call(step, &why, &[Choice::Retry], &mut out);
                 }
@@ -399,6 +435,9 @@ impl Run {
                 }
             }
             Event::Conflict { step, merged, files } => {
+                if !self.merging(step) {
+                    return out;
+                }
                 let s = self.at(step);
                 s.merged = merged;
                 s.resolving = true;
@@ -413,6 +452,9 @@ impl Run {
                 self.ask(step, &text, false, &mut out);
             }
             Event::Merged { step } => {
+                if !self.merging(step) {
+                    return out;
+                }
                 let lanes: Vec<Lane> = self.at(step).arrived.keys().cloned().collect();
                 let notes: Vec<String> = std::mem::take(&mut self.at(step).arrived)
                     .into_iter()
@@ -431,6 +473,11 @@ impl Run {
         out
     }
 
+    /// O git está unindo os caminhos. Com um conflito aberto, quem trabalha é o agente.
+    fn merging(&self, step: StepId) -> bool {
+        self.steps.get(&step).is_some_and(|s| s.state == State::Working && !s.resolving)
+    }
+
     fn busy(&self, step: StepId) -> bool {
         matches!(self.state(step), State::Working)
             || matches!(self.state(step), State::Needs(n) if n.question)
@@ -439,15 +486,12 @@ impl Run {
     fn on_notice(
         &mut self,
         step: StepId,
-        round: u32,
         notice: Notice,
         problem: Option<String>,
         out: &mut Actions,
     ) {
         // Vale também com a pessoa chamada: ela pode ter resolvido direto no terminal.
-        if self.at(step).round != round
-            || !matches!(self.state(step), State::Working | State::Needs(_))
-        {
+        if !matches!(self.state(step), State::Working | State::Needs(_)) {
             return;
         }
         if notice.outcome == Outcome::Stuck {
@@ -577,8 +621,12 @@ impl Run {
         question: bool,
         out: &mut Actions,
     ) {
-        let need = Need { why: why.into(), choices: choices.to_vec(), question };
-        self.at(step).state = State::Needs(need);
+        let need = State::Needs(Need { why: why.into(), choices: choices.to_vec(), question });
+        // O mesmo pedido outra vez não chama a pessoa de novo.
+        if *self.state(step) == need {
+            return;
+        }
+        self.at(step).state = need;
         out.push(Action::Call { step, why: why.into() });
     }
 
@@ -864,6 +912,12 @@ mod tests {
         run.on(Event::Notice { step, round, notice, problem: None })
     }
 
+    /// Um sinal do terminal sobre a rodada atual.
+    fn now(run: &mut Run, step: StepId, event: fn(StepId, u32) -> Event) -> Actions {
+        let round = run.round(step);
+        run.on(event(step, round))
+    }
+
     /// Só o tipo e a etapa: o texto dos pedidos é conferido à parte.
     fn short(actions: &Actions) -> Vec<String> {
         actions
@@ -948,9 +1002,15 @@ mod tests {
     fn silence_reminds_once_then_calls() {
         let mut r = run(0);
         r.start();
-        assert_eq!(short(&r.on(Event::Silent { step: 2 })), ["pede 2 r2"]);
-        assert_eq!(short(&r.on(Event::Silent { step: 2 })), ["chama 2"]);
-        assert!(r.on(Event::Silent { step: 2 }).is_empty());
+        assert_eq!(
+            short(&now(&mut r, 2, |step, round| Event::Silent { step, round })),
+            ["pede 2 r2"]
+        );
+        assert_eq!(
+            short(&now(&mut r, 2, |step, round| Event::Silent { step, round })),
+            ["chama 2"]
+        );
+        assert!(now(&mut r, 2, |step, round| Event::Silent { step, round }).is_empty());
         // Resolveu direto no terminal: o aviso ainda vale.
         assert_eq!(short(&say(&mut r, 2, Outcome::Ok, "pronto")), ["pede 3 r1"]);
     }
@@ -959,10 +1019,84 @@ mod tests {
     fn a_question_calls_at_once_and_clears_itself() {
         let mut r = run(0);
         r.start();
-        assert_eq!(short(&r.on(Event::Asking { step: 2 })), ["chama 2"]);
-        assert!(r.on(Event::Silent { step: 2 }).is_empty(), "não lembra com pergunta aberta");
-        r.on(Event::Answered { step: 2 });
+        assert_eq!(
+            short(&now(&mut r, 2, |step, round| Event::Asking { step, round })),
+            ["chama 2"]
+        );
+        assert!(
+            now(&mut r, 2, |step, round| Event::Silent { step, round }).is_empty(),
+            "não lembra com pergunta aberta"
+        );
+        now(&mut r, 2, |step, round| Event::Answered { step, round });
         assert_eq!(*r.state(2), State::Working);
+    }
+
+    /// Depois de uma devolução, nada do que sobrou da rodada passada mexe na nova.
+    #[test]
+    fn signals_of_an_old_round_do_not_count() {
+        let mut r = run(0);
+        r.start();
+        say(&mut r, 2, Outcome::Ok, "fiz");
+        say(&mut r, 3, Outcome::No, "de novo");
+        let old = |r: &mut Run| {
+            let (step, round, before) = (2, 1, r.clone());
+            for event in [
+                Event::Failed { step, round, why: "git".into() },
+                Event::Closed { step, round },
+                Event::Silent { step, round },
+                Event::Asking { step, round },
+                Event::Answered { step, round },
+                Event::Draft { step, round },
+            ] {
+                assert!(r.on(event.clone()).is_empty(), "{event:?}");
+                assert_eq!(*r, before, "{event:?}");
+            }
+        };
+        old(&mut r);
+        now(&mut r, 2, |step, round| Event::Asking { step, round });
+        old(&mut r);
+    }
+
+    #[test]
+    fn repeated_signals_call_only_once() {
+        let mut r = run(0);
+        r.start();
+        assert_eq!(short(&say(&mut r, 2, Outcome::Stuck, "qual moeda?")), ["chama 2"]);
+        assert!(say(&mut r, 2, Outcome::Stuck, "qual moeda?").is_empty());
+        assert_eq!(short(&say(&mut r, 2, Outcome::Stuck, "e o país?")), ["chama 2"]);
+        let failed = Event::Failed { step: 2, round: 1, why: "git".into() };
+        assert_eq!(short(&r.on(failed.clone())), ["chama 2"]);
+        assert!(r.on(failed).is_empty());
+    }
+
+    #[test]
+    fn an_explicit_request_wins_over_the_screen_and_the_silence() {
+        let mut r = run(0);
+        r.start();
+        now(&mut r, 2, |step, round| Event::Asking { step, round });
+        say(&mut r, 2, Outcome::Stuck, "qual moeda?");
+        let before = r.clone();
+        for event in [
+            Event::Asking { step: 2, round: 1 },
+            Event::Answered { step: 2, round: 1 },
+            Event::Silent { step: 2, round: 1 },
+        ] {
+            assert!(r.on(event).is_empty());
+        }
+        assert_eq!(r, before);
+        assert!(r.needs().next().unwrap().1.why.contains("qual moeda?"));
+    }
+
+    #[test]
+    fn silence_never_approves_a_step() {
+        let mut r = run(0);
+        r.start();
+        for _ in 0..5 {
+            let a = now(&mut r, 2, |step, round| Event::Silent { step, round });
+            assert!(!a.contains(&Action::Finish));
+            assert_ne!(*r.state(2), State::Done);
+            assert_eq!(*r.state(3), State::Idle);
+        }
     }
 
     #[test]
@@ -995,7 +1129,7 @@ mod tests {
         r.start();
         say(&mut r, 2, Outcome::Ok, "fiz");
         say(&mut r, 3, Outcome::No, "falta teste");
-        assert_eq!(short(&r.on(Event::Draft { step: 2 })), ["chama 2"]);
+        assert_eq!(short(&now(&mut r, 2, |step, round| Event::Draft { step, round })), ["chama 2"]);
         let a = r.on(Event::Choose { step: 2, choice: Choice::Retry, text: String::new() });
         assert!(follow(&a).contains("falta teste"));
         assert!(matches!(&a[0], Action::Ask { force: true, .. }));
@@ -1042,7 +1176,10 @@ mod tests {
         assert!(say(&mut r, 2, Outcome::Ok, "api").is_empty());
         assert_eq!(*r.state(4), State::Waiting);
         // O outro caminho trava: quem já terminou continua esperando.
-        assert_eq!(short(&r.on(Event::Closed { step: 3 })), ["chama 3"]);
+        assert_eq!(
+            short(&now(&mut r, 3, |step, round| Event::Closed { step, round })),
+            ["chama 3"]
+        );
         assert_eq!(*r.state(4), State::Waiting);
         r.on(Event::Choose { step: 3, choice: Choice::Retry, text: String::new() });
         assert_eq!(short(&say(&mut r, 3, Outcome::Ok, "tela")), ["une 4: 2 desde 0"]);
@@ -1061,6 +1198,23 @@ mod tests {
         assert!(fresh(&a).contains("- rotas.ts") && fresh(&a).contains("/w/raiz/"));
         assert_eq!(short(&say(&mut r, 4, Outcome::Ok, "uni")), ["une 4: 2 desde 2"]);
         assert_eq!(short(&r.on(Event::Merged { step: 4 })), ["apaga 2", "roda 5"]);
+    }
+
+    #[test]
+    fn a_repeated_merge_result_does_not_advance_twice() {
+        let mut r = run(2);
+        split(&mut r);
+        say(&mut r, 2, Outcome::Ok, "api");
+        say(&mut r, 3, Outcome::Ok, "tela");
+        let conflict = Event::Conflict { step: 4, merged: 1, files: vec!["rotas.ts".into()] };
+        assert_eq!(short(&r.on(conflict.clone())), ["pede 4 r1"]);
+        let before = r.clone();
+        assert!(r.on(conflict).is_empty());
+        assert!(r.on(Event::Merged { step: 4 }).is_empty(), "o conflito ainda está aberto");
+        assert_eq!(r, before);
+        say(&mut r, 4, Outcome::Ok, "uni");
+        assert_eq!(short(&r.on(Event::Merged { step: 4 })), ["apaga 2", "roda 5"]);
+        assert!(r.on(Event::Merged { step: 4 }).is_empty());
     }
 
     #[test]
@@ -1090,7 +1244,7 @@ mod tests {
     fn a_failed_split_can_be_tried_again() {
         let mut r = run(2);
         r.start();
-        r.on(Event::Failed { step: 2, why: "disco cheio".into() });
+        r.on(Event::Failed { step: 2, round: 0, why: "disco cheio".into() });
         let a = r.on(Event::Choose { step: 2, choice: Choice::Retry, text: String::new() });
         assert_eq!(a, [Action::Split { from: String::new(), lanes: vec![("/1.n.1".into(), 2)] }]);
     }
@@ -1172,7 +1326,10 @@ mod tests {
     fn reminders_and_refused_notices_do_not_spend_attempts() {
         let mut r = ralph(2);
         r.start();
-        assert_eq!(short(&r.on(Event::Silent { step: 2 })), ["pede 2 r2"]);
+        assert_eq!(
+            short(&now(&mut r, 2, |step, round| Event::Silent { step, round })),
+            ["pede 2 r2"]
+        );
         let notice = Notice { outcome: Outcome::Ok, summary: "x".into() };
         let problem = Some("Falta commit.".into());
         let refused = r.on(Event::Notice { step: 2, round: 2, notice, problem });
@@ -1190,10 +1347,16 @@ mod tests {
         r.start();
         // Antes do aviso não há teste nenhum rodando.
         assert!(r.on(green(0)).is_empty() && r.on(green(1)).is_empty());
-        assert_eq!(short(&r.on(Event::Asking { step: 2 })), ["chama 2"]);
-        assert!(r.on(Event::Answered { step: 2 }).is_empty());
-        r.on(Event::Silent { step: 2 });
-        assert_eq!(short(&r.on(Event::Silent { step: 2 })), ["chama 2"]);
+        assert_eq!(
+            short(&now(&mut r, 2, |step, round| Event::Asking { step, round })),
+            ["chama 2"]
+        );
+        assert!(now(&mut r, 2, |step, round| Event::Answered { step, round }).is_empty());
+        now(&mut r, 2, |step, round| Event::Silent { step, round });
+        assert_eq!(
+            short(&now(&mut r, 2, |step, round| Event::Silent { step, round })),
+            ["chama 2"]
+        );
         let stuck = say(&mut r, 2, Outcome::Stuck, "os testes passaram");
         assert_eq!(short(&stuck), ["chama 2"]);
         // Dizer que passou só faz o teste rodar.
@@ -1216,7 +1379,10 @@ mod tests {
         let mut r = ralph(1);
         r.start();
         say(&mut r, 2, Outcome::Ok, "fiz");
-        assert_eq!(short(&r.on(Event::Closed { step: 3 })), ["chama 3"]);
+        assert_eq!(
+            short(&now(&mut r, 3, |step, round| Event::Closed { step, round })),
+            ["chama 3"]
+        );
         assert_eq!(r.needs().next().unwrap().1.choices, [Choice::Retry]);
     }
 
@@ -1241,7 +1407,10 @@ mod tests {
         let restarts = |a: &Actions| matches!(a[0], Action::Ask { restart: true, .. });
         let mut r = ralph(3);
         assert!(!restarts(&r.start()));
-        assert!(!restarts(&r.on(Event::Silent { step: 2 })), "lembrete");
+        assert!(
+            !restarts(&now(&mut r, 2, |step, round| Event::Silent { step, round })),
+            "lembrete"
+        );
         let notice = Notice { outcome: Outcome::Ok, summary: "x".into() };
         let problem = Some("Falta commit.".into());
         assert!(!restarts(&r.on(Event::Notice { step: 2, round: 2, notice, problem })));
@@ -1250,7 +1419,10 @@ mod tests {
         let back = test_ends(&mut r, 7);
         assert!(restarts(&back));
         assert!(fresh(&back).contains("corrigir o frete") && fresh(&back).contains("saída 7"));
-        assert!(!restarts(&r.on(Event::Silent { step: 2 })), "lembrete da segunda tentativa");
+        assert!(
+            !restarts(&now(&mut r, 2, |step, round| Event::Silent { step, round })),
+            "lembrete da segunda tentativa"
+        );
         say(&mut r, 2, Outcome::Stuck, "qual moeda?");
         let retry = Event::Choose { step: 2, choice: Choice::Retry, text: "real".into() };
         assert!(!restarts(&r.on(retry)), "a resposta vai para quem perguntou");
