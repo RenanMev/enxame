@@ -1,5 +1,7 @@
 //! Janelas sobrepostas: novo terminal, abrir projeto e confirmações.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gpui::{
     div, prelude::*, px, AnimationExt as _, AnyElement, ClickEvent, Context, Entity, FontWeight,
     KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Subscription, Window,
@@ -51,6 +53,13 @@ pub enum Modal {
     Columns(ColumnsForm),
 }
 
+/// De onde a cópia partiria, como a pessoa vê antes de criar.
+pub enum Base {
+    Loading,
+    Ready(git::Preview),
+    Failed(SharedString),
+}
+
 pub struct NewTaskForm {
     pub prompt: Entity<TextareaState>,
     pub name: Entity<InputState>,
@@ -72,12 +81,45 @@ pub struct NewTaskForm {
     pub can_isolate: bool,
     /// Ainda consultando o git do projeto: `can_isolate` pode ser do anterior.
     pub checking: bool,
+    pub base: Base,
+    /// O pedido de prévia que vale; a resposta de um anterior é descartada.
+    base_ask: u64,
     pub busy: bool,
     /// Ligado quando a pessoa fecha a janela com a criação em andamento.
     pub cancel: git::Cancel,
     pub error: Option<SharedString>,
     pub extra: Extra,
     _subs: [Subscription; 2],
+}
+
+impl NewTaskForm {
+    /// Se abrir agora criaria uma cópia do projeto.
+    pub fn isolates(&self) -> bool {
+        self.can_isolate && (self.flow.is_some() || self.worktree || self.extra.count() > 1)
+    }
+
+    /// O commit que está na tela.
+    pub fn shown_base(&self) -> Option<String> {
+        match &self.base {
+            Base::Ready(p) => Some(p.base.clone()),
+            _ => None,
+        }
+    }
+
+    /// Uma tela de dentro, como a de issues, tem o próprio Enter.
+    fn base_failed(&self) -> bool {
+        let inside = self.extra.issues.is_some() || self.extra.list.is_some();
+        !inside
+            && !self.busy
+            && !self.checking
+            && self.isolates()
+            && matches!(self.base, Base::Failed(_))
+    }
+
+    /// Só cria uma cópia de uma base que a pessoa pôde ver.
+    pub fn waits_for_base(&self) -> bool {
+        self.isolates() && self.shown_base().is_none()
+    }
 }
 
 pub struct ProjectForm {
@@ -175,6 +217,8 @@ impl Workspace {
             worktree: true,
             can_isolate: true,
             checking: false,
+            base: Base::Loading,
+            base_ask: 0,
             busy: false,
             cancel: Default::default(),
             error: None,
@@ -200,12 +244,16 @@ impl Workspace {
 
     pub(super) fn choose_flow(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Modal::NewTask(form)) = &mut self.modal {
+            let isolated = form.isolates();
             form.flow = Some(id);
             form.extra.compare = false;
             form.extra.agents.clear();
             form.error = None;
             // Num fluxo o pedido é obrigatório: já deixa o cursor nele.
             form.prompt.update(cx, |p, cx| p.focus(window, cx));
+            if !isolated && form.isolates() {
+                self.load_base(cx);
+            }
         }
         cx.notify();
     }
@@ -236,6 +284,9 @@ impl Workspace {
         if let Some(Modal::NewTask(form)) = &mut self.modal {
             form.project = id;
             form.checking = true;
+            form.base = Base::Loading;
+            // O que ainda vier é do projeto anterior.
+            form.base_ask = 0;
             form.setup.update(cx, |s, cx| s.set_value(project.setup, window, cx));
         }
         let work = cx.background_spawn(async move {
@@ -250,9 +301,53 @@ impl Workspace {
                         form.can_isolate = ok;
                         form.worktree = ok;
                         form.needs_author = ok && !signed;
+                        if ok {
+                            this.load_base(cx);
+                        }
                         cx.notify();
                     }
                 }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// O "Novo terminal", mesmo coberto pela pergunta de sair.
+    pub(super) fn new_task_form(&mut self) -> Option<&mut NewTaskForm> {
+        match &mut self.modal {
+            Some(Modal::NewTask(form)) => Some(form),
+            Some(Modal::ConfirmQuit { back: Some(back), .. }) => match back.as_mut() {
+                Modal::NewTask(form) => Some(form),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Lê de novo o commit e o que ficaria fora da cópia. Não mexe no que a pessoa escolheu.
+    pub(super) fn load_base(&mut self, cx: &mut Context<Self>) {
+        // Um número só do pedido: outra janela aberta depois não recebe esta resposta.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Some(project) = self.new_task_form().map(|f| f.project) else { return };
+        let Some(path) = self.project(project).map(|p| p.path.clone()) else { return };
+        let ask = NEXT.fetch_add(1, Ordering::Relaxed);
+        if let Some(form) = self.new_task_form() {
+            form.base = Base::Loading;
+            form.base_ask = ask;
+        }
+        let work = cx.background_spawn(async move { git::preview(&path) });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            this.update(cx, |this, cx| {
+                let Some(form) = this.new_task_form().filter(|f| f.base_ask == ask) else { return };
+                form.base = match found {
+                    Ok(Some(preview)) => Base::Ready(preview),
+                    Ok(None) => Base::Failed("o projeto não tem commits".into()),
+                    Err(e) => Base::Failed(format!("{e:#}").into()),
+                };
+                cx.notify();
             })
             .ok();
         })
@@ -387,6 +482,11 @@ impl Workspace {
                 self.kanban.starting = form.extra.card;
             }
         }
+        // Sem a prévia, o mesmo botão tenta conferir outra vez.
+        if matches!(&self.modal, Some(Modal::NewTask(f)) if f.base_failed()) {
+            self.load_base(cx);
+            return;
+        }
         if self.submit_extra(window, cx) {
             return;
         }
@@ -395,7 +495,9 @@ impl Workspace {
             return;
         }
         match &mut self.modal {
-            Some(Modal::NewTask(form)) if !form.busy && !form.checking => {
+            Some(Modal::NewTask(form))
+                if !form.busy && !form.checking && !form.waits_for_base() =>
+            {
                 form.busy = true;
                 form.error = None;
                 // O texto de um agente não pode ir parar no shell se a escolha mudou.
@@ -408,11 +510,9 @@ impl Workspace {
                 let (project, harness) = (form.project, form.harness.clone());
                 let model =
                     Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty());
-                let isolate = form.worktree && form.can_isolate;
+                let base = form.shown_base().filter(|_| form.isolates());
                 let cancel = form.cancel.clone();
-                self.create_task(
-                    project, harness, model, prompt, name, isolate, cancel, window, cx,
-                );
+                self.create_task(project, harness, model, prompt, name, base, cancel, window, cx);
                 cx.notify();
             }
             Some(Modal::AddProject(form)) => {
@@ -427,7 +527,9 @@ impl Workspace {
 
     fn submit_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::NewTask(form)) = &self.modal else { return };
-        let Some(id) = form.flow.filter(|_| !form.busy && !form.checking) else { return };
+        let ready = !form.busy && !form.checking && !form.waits_for_base();
+        let Some(id) = form.flow.filter(|_| ready) else { return };
+        let base = form.shown_base();
         let Some(flow) = self.flows.iter().find(|f| f.id == id).map(|f| f.flow.clone()) else {
             return;
         };
@@ -463,9 +565,7 @@ impl Workspace {
             form.error = error.clone().map(Into::into);
         }
         cx.notify();
-        if error.is_some() {
-            return;
-        }
+        let Some(base) = base.filter(|_| error.is_none()) else { return };
         if let Err(e) = self.store.set_setup(project, &setup) {
             self.new_task_failed(format!("Não consegui salvar: {e:#}"), cx);
             return;
@@ -474,7 +574,7 @@ impl Workspace {
             p.setup = setup;
         }
         let author = needs_author.then_some(author);
-        self.create_flow_task(project, id, request, name, author, cancel, window, cx);
+        self.create_flow_task(project, id, request, name, author, base, cancel, window, cx);
     }
 
     pub fn render_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -803,6 +903,9 @@ impl Workspace {
                             |this, _, _, cx| {
                                 if let Some(Modal::NewTask(f)) = &mut this.modal {
                                     f.worktree = !f.worktree;
+                                    if f.worktree {
+                                        this.load_base(cx);
+                                    }
                                     cx.notify();
                                 }
                             },
@@ -810,6 +913,7 @@ impl Workspace {
                     }),
                 )
             })
+            .when(form.isolates(), |d| d.child(line_of("Base", "", render_base(form))))
             .children(form.error.clone().map(error_line))
             .child(
                 footer()
@@ -824,6 +928,11 @@ impl Workspace {
                             "criar",
                             match (form.busy, on_flow) {
                                 (true, _) => SharedString::from("Abrindo…"),
+                                _ if form.checking => "Conferindo…".into(),
+                                _ if form.waits_for_base() => match form.base {
+                                    Base::Failed(_) => "Conferir de novo".into(),
+                                    _ => "Conferindo…".into(),
+                                },
                                 (_, true) => "Começar fluxo".into(),
                                 _ if many => {
                                     format!("Abrir {} terminais", form.extra.count()).into()
@@ -833,7 +942,12 @@ impl Workspace {
                             cx.listener(|this, _, window, cx| this.submit(window, cx)),
                         )
                         .tooltip(tip("Abrir (Ctrl Enter)"))
-                        .when(form.busy, |d| d.opacity(0.6)),
+                        .when(
+                            form.busy
+                                || form.checking
+                                || form.isolates() && matches!(form.base, Base::Loading),
+                            |d| d.opacity(0.6),
+                        ),
                     ),
             )
             .into_any_element()
@@ -1027,6 +1141,83 @@ fn footer() -> gpui::Div {
 fn error_line(text: SharedString) -> gpui::Div {
     div().text_size(px(13.)).line_height(px(19.)).text_color(coral()).child(text)
 }
+
+/// O commit de onde a cópia parte e o que não vai com ela.
+fn render_base(form: &NewTaskForm) -> gpui::Div {
+    let preview = match &form.base {
+        Base::Ready(preview) if !form.checking => preview,
+        Base::Failed(why) if !form.checking => {
+            return error_line(format!("Não consegui conferir a base: {why}").into())
+        }
+        _ => return hint("Conferindo o commit e a pasta…").pt(px(6.)),
+    };
+    let place = preview.branch.clone().unwrap_or_else(|| "HEAD solto".into());
+    let left_out = left_out(preview);
+    div()
+        .pt(px(5.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .child(preview.base.chars().take(8).collect::<String>()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(preview.subject.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(160.))
+                        .truncate()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(faint())
+                        .child(place),
+                ),
+        )
+        .child(hint(if left_out.is_empty() {
+            "A pasta está igual a este commit."
+        } else {
+            "A cópia parte deste commit. Não vão com ela:"
+        }))
+        .children(left_out.into_iter().map(|line| {
+            div().text_size(px(12.)).line_height(px(18.)).text_color(muted()).child(line)
+        }))
+}
+
+/// Uma linha por grupo do que fica na pasta original; só nomes.
+fn left_out(preview: &git::Preview) -> Vec<String> {
+    let groups = [
+        (&preview.changed, "mudança sem commit", "mudanças sem commit"),
+        (&preview.new, "arquivo novo", "arquivos novos"),
+        (&preview.ignored, "ignorado pelo git", "ignorados pelo git"),
+    ];
+    let filled = groups.into_iter().filter(|(names, ..)| !names.is_empty());
+    filled
+        .map(|(names, one, many)| {
+            let label = if names.len() == 1 { one } else { many };
+            format!("{} {label}: {}", names.len(), some_names(names, 8))
+        })
+        .collect()
+}
+
+/// Os primeiros nomes e quantos faltam.
+fn some_names(names: &[String], most: usize) -> String {
+    let shown = names.iter().take(most).cloned().collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(most) {
+        0 => shown,
+        n => format!("{shown} e mais {n}"),
+    }
+}
+
 fn removal_text(branch: &str, lost: &git::Loss) -> String {
     let mut gone = vec![];
     match lost.files {
@@ -1045,12 +1236,31 @@ fn removal_text(branch: &str, lost: &git::Loss) -> String {
         format!("Isto se perde para sempre: {}.", gone.join(" e "))
     };
     if !lost.ignored.is_empty() {
-        let shown = lost.ignored.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-        let more = match lost.ignored.len().saturating_sub(4) {
-            0 => String::new(),
-            n => format!(" e mais {n}"),
-        };
-        text += &format!(" Os arquivos ignorados pelo git também são apagados: {shown}{more}.");
+        let shown = some_names(&lost.ignored, 4);
+        text += &format!(" Os arquivos ignorados pelo git também são apagados: {shown}.");
     }
     text + &format!(" A branch {branch} continua no projeto.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_stays_out_is_grouped_and_cut() {
+        let names = |n: usize| (1..=n).map(|i| format!("a {i}")).collect::<Vec<_>>();
+        let mut preview = git::Preview::default();
+        assert!(left_out(&preview).is_empty());
+        preview.changed = names(1);
+        preview.new = names(10);
+        preview.ignored = vec![".env".into(), "node_modules/".into()];
+        assert_eq!(
+            left_out(&preview),
+            [
+                "1 mudança sem commit: a 1",
+                "10 arquivos novos: a 1, a 2, a 3, a 4, a 5, a 6, a 7, a 8 e mais 2",
+                "2 ignorados pelo git: .env, node_modules/",
+            ]
+        );
+    }
 }

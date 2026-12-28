@@ -148,6 +148,7 @@ impl Workspace {
             self.toggle_compare(window, cx);
         }
         let Some(Modal::NewTask(form)) = &mut self.modal else { return };
+        let isolated = form.isolates();
         let agents = &mut form.extra.agents;
         match agents.iter().position(|a| *a == id) {
             // Sempre sobra um.
@@ -160,8 +161,12 @@ impl Workspace {
         let first = agents[0].clone();
         form.error = None;
         let flow = form.flow.take();
+        let reload = !isolated && form.isolates();
         if flow.is_some() || form.harness != first {
             self.choose_harness(first, window, cx);
+        }
+        if reload {
+            self.load_base(cx);
         }
         cx.notify();
     }
@@ -191,7 +196,6 @@ impl Workspace {
         if form.flow.is_some() {
             return false;
         }
-        let isolate = form.worktree && form.can_isolate;
         let branch = form
             .extra
             .branch
@@ -199,10 +203,10 @@ impl Workspace {
             .map(|b| b.read(cx).value().trim().trim_start_matches("enxame/").to_string())
             .filter(|b| !b.is_empty());
         let many = form.extra.count() > 1;
-        if !many && !(branch.is_some() && isolate) {
+        if !many && !(branch.is_some() && form.isolates()) {
             return false;
         }
-        if form.busy || form.checking {
+        if form.busy || form.checking || form.waits_for_base() {
             return true;
         }
         let request = if form.harness == harness::TERMINAL {
@@ -225,7 +229,7 @@ impl Workspace {
         let name = form.name.read(cx).value().to_string();
         let model =
             Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty() && !many);
-        let (project, cancel) = (form.project, form.cancel.clone());
+        let (project, commit, cancel) = (form.project, form.shown_base(), form.cancel.clone());
         let base = task_title(&name, &request, &self.harness(&agents[0]).name);
         let branch = branch.unwrap_or_else(|| base.clone());
         let attempts: Vec<Attempt> = agents
@@ -245,8 +249,8 @@ impl Workspace {
             form.error = error.clone().map(Into::into);
         }
         cx.notify();
-        if error.is_none() {
-            self.create_attempts(project, attempts, model, request, cancel, window, cx);
+        if let Some(commit) = commit.filter(|_| error.is_none()) {
+            self.create_attempts(project, attempts, model, request, commit, cancel, window, cx);
         }
         true
     }
@@ -258,6 +262,7 @@ impl Workspace {
         attempts: Vec<Attempt>,
         model: Option<String>,
         prompt: String,
+        base: String,
         cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -266,7 +271,6 @@ impl Workspace {
         let (root, asked) = (project.path.clone(), cancel.clone());
         let work = cx.background_spawn(async move {
             let slugs: Vec<_> = attempts.iter().map(|a| a.slug.clone()).collect();
-            let base = git::head_commit(&project.path)?;
             let trees = git::create_worktrees(&project.path, &slugs, &base, &asked)?;
             anyhow::Ok(attempts.into_iter().zip(trees).collect::<Vec<_>>())
         });
@@ -281,7 +285,7 @@ impl Workspace {
                 let made = match made {
                     Ok(made) => made,
                     Err(e) => {
-                        this.new_task_failed(format!("Não consegui criar: {e:#}"), cx);
+                        this.creation_failed("Não consegui criar", e, cx);
                         cx.notify();
                         return;
                     }

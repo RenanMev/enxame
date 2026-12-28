@@ -151,6 +151,7 @@ impl Workspace {
         request: String,
         name: String,
         author: Option<(String, String)>,
+        base: String,
         cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -165,7 +166,6 @@ impl Workspace {
         let work = cx.background_spawn(async move {
             // Uma recusa não pode deixar o autor gravado.
             asked.check()?;
-            let base = git::head_commit(&site.repo)?;
             git::confirm_base(&site.repo, &base)?;
             if let Some((name, email)) = author {
                 git::set_identity(&site.repo, &name, &email)?;
@@ -209,7 +209,7 @@ impl Workspace {
                         this.begin_run(id, Run::new(flow, request, place), window, cx);
                         this.select_task(id, window, cx);
                     }
-                    Err(e) => this.new_task_failed(format!("Não consegui começar: {e:#}"), cx),
+                    Err(e) => this.creation_failed("Não consegui começar", e, cx),
                 }
                 cx.notify();
             })
