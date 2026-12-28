@@ -1115,7 +1115,10 @@ fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)
     let paused = live.run.progress == Progress::Paused;
     Some(match &s.state {
         State::Idle => return None,
-        State::Done => (green(), true, "terminou".into()),
+        State::Done => match s.ended {
+            Some(why) => (if why.good() { green() } else { muted() }, true, why.label().into()),
+            None => (green(), true, "terminou".into()),
+        },
         State::Needs(_) => (coral(), true, "precisa de você".into()),
         _ if paused => (muted(), true, "interrompida".into()),
         State::Preparing => (text(), true, "criando a cópia".into()),
