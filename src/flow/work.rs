@@ -11,7 +11,7 @@ use std::{
 use anyhow::{bail, Context as _, Result};
 
 use super::{
-    engine::{Event, Place, Run},
+    engine::{Event, Place, Run, MERGE_FAILED, SETUP_FAILED},
     model::{lane_label, Kind, Lane, StepId},
 };
 use crate::{git, harness, process};
@@ -66,7 +66,7 @@ impl Site {
             .env("PROJETO", &self.repo);
         let out = process::run(cmd, SETUP).context("o preparo da cópia não terminou")?;
         if !out.ok {
-            bail!("o preparo da cópia falhou: {}", tail(&out.all(), 6));
+            bail!("{SETUP_FAILED} {}", tail(&out.all(), 6));
         }
         Ok(())
     }
@@ -125,9 +125,7 @@ pub fn merge(
         match git::merge(&into.dir, &place.branch, &message) {
             Ok(files) if files.is_empty() => {}
             Ok(files) => return Event::Conflict { step, merged: i, files },
-            Err(e) => {
-                return Event::Failed { step, round, why: format!("Não consegui juntar: {e:#}") }
-            }
+            Err(e) => return Event::Failed { step, round, why: format!("{MERGE_FAILED} {e:#}") },
         }
     }
     Event::Merged { step }

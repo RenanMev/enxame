@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     flow::{
-        engine::{Action, Choice, Event, Progress, Run, State},
+        engine::{without_output, Action, Choice, Event, Progress, Run, State},
         model::{Kind, StepId},
         notice,
         work::{self, Site},
@@ -263,7 +263,9 @@ impl Workspace {
             note.push_str(&format!(" Branch: {branch}"));
         }
         for step in &live.run.flow.steps {
-            let said = live.run.steps.get(&step.id).map_or("", |s| s.summary.trim());
+            // A anotação também é gravada: a saída dos testes não vai junto.
+            let said = live.run.steps.get(&step.id).map(|s| without_output(&s.summary));
+            let said = said.as_deref().map_or("", str::trim);
             if !said.is_empty() {
                 let said: String = said.chars().take(MAX_SAID).collect();
                 note.push_str(&format!("\n{}: {said}", step.name));

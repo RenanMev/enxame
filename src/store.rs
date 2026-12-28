@@ -171,21 +171,29 @@ impl Store {
     }
 
     pub fn runs(&self) -> Result<Vec<(i64, Run)>> {
-        let mut q = self.db.prepare("SELECT task_id, body FROM flow_run")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
         let mut out = vec![];
-        for row in rows {
-            let (id, body) = row?;
-            out.extend(readable("andamento do fluxo", id, &body).map(|run| (id, run)));
+        for (id, body) in self.run_bodies()? {
+            let Ok(run) = Run::from_saved(&body) else { continue };
+            // Uma versão anterior gravava a saída dos testes; a leitura já a tirou.
+            if serde_json::from_str::<Run>(&body)? != run {
+                self.save_run(id, &run)?;
+            }
+            out.push((id, run));
         }
         Ok(out)
+    }
+
+    fn run_bodies(&self) -> Result<Vec<(i64, String)>> {
+        let mut q = self.db.prepare("SELECT task_id, body FROM flow_run")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn save_run(&self, task: i64, run: &Run) -> Result<()> {
         self.db.execute(
             "INSERT INTO flow_run (task_id, body) VALUES (?1, ?2)
              ON CONFLICT(task_id) DO UPDATE SET body = excluded.body",
-            params![task, serde_json::to_string(run)?],
+            params![task, run.to_saved()?],
         )?;
         Ok(())
     }
@@ -280,7 +288,10 @@ fn path(row: &Row, index: usize) -> rusqlite::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::engine::Place;
+    use crate::flow::{
+        engine::{Event, Place},
+        notice::{Notice, Outcome},
+    };
 
     #[test]
     fn survives_reopening() {
@@ -324,6 +335,61 @@ mod tests {
         store.remove_project(p.id).unwrap();
         assert!(store.runs().unwrap().is_empty());
         assert!(store.tasks().unwrap().is_empty());
+    }
+
+    fn bodies(store: &Store) -> String {
+        store.run_bodies().unwrap().into_iter().map(|(_, body)| body).collect()
+    }
+
+    #[test]
+    fn output_saved_by_an_older_version_leaves_the_disk_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task) = with_task(&dir.path().join("dados.db"));
+        let mut run = ralph_run();
+        run.start();
+        fail(&mut run, "SEGREDO");
+        store.save_run(task, &run).unwrap();
+        assert!(!bodies(&store).contains("SEGREDO"));
+
+        let old = serde_json::to_string(&run).unwrap();
+        assert!(old.contains("SEGREDO"));
+        store.db.execute("UPDATE flow_run SET body = ?1", [old]).unwrap();
+        let read = store.runs().unwrap().remove(0).1;
+        assert_eq!(read.attempt(), Some((2, 3)));
+        assert!(!bodies(&store).contains("SEGREDO"));
+    }
+
+    fn with_task(file: &Path) -> (Store, i64) {
+        let store = Store::open(file).unwrap();
+        let project_id = store.add_project("loja", Path::new("/tmp/loja")).unwrap().id;
+        let mut task = Task {
+            id: 0,
+            project_id,
+            title: "Frete".into(),
+            harness: "fluxo".into(),
+            model: None,
+            dir: "/tmp/w".into(),
+            branch: None,
+            base_commit: None,
+        };
+        store.add_task(&mut task).unwrap();
+        (store, task.id)
+    }
+
+    fn ralph_run() -> Run {
+        let mut flow = crate::flow::model::ralph();
+        flow.step_mut(3).unwrap().text = "sh teste.sh".into();
+        let root = Place { dir: "/tmp/w".into(), branch: "b".into(), base: "c".into() };
+        Run::new(flow, "pedido".into(), root)
+    }
+
+    /// O agente avisa que terminou e o teste falha com esta saída.
+    fn fail(run: &mut Run, output: &str) {
+        let notice = Notice { outcome: Outcome::Ok, summary: "fiz".into() };
+        let round = run.round(2);
+        run.on(Event::Notice { step: 2, round, notice, problem: None });
+        let round = run.round(3);
+        run.on(Event::Command { step: 3, round, code: 1, output: output.into() });
     }
 
     #[test]
