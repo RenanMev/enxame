@@ -109,11 +109,39 @@ pub fn own_folder(dir: &Path) -> Result<PathBuf> {
     Ok(folder)
 }
 
-pub fn create_worktree(repo: &Path, title: &str) -> Result<Worktree> {
-    create_worktree_at(repo, title, head_commit(repo)?)
+/// O projeto já não está no commit que a pessoa conferiu.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseMoved;
+
+impl std::fmt::Display for BaseMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("o projeto mudou de commit depois da conferência")
+    }
 }
 
-/// Como `create_worktree`, mas partindo de um commit escolhido.
+impl std::error::Error for BaseMoved {}
+
+/// Falha com `BaseMoved` se o projeto saiu do commit que a pessoa viu.
+pub fn confirm_base(repo: &Path, base: &str) -> Result<()> {
+    if head_commit(repo)? != base {
+        return Err(BaseMoved.into());
+    }
+    Ok(())
+}
+
+/// Uma cópia por título, todas do commit que a pessoa conferiu. Se ele já não é o
+/// atual, recusa antes de criar qualquer coisa.
+pub fn create_worktrees(
+    repo: &Path,
+    titles: &[String],
+    base: &str,
+) -> Result<Vec<Result<Worktree>>> {
+    confirm_base(repo, base)?;
+    // Daqui em diante vale o commit confirmado, mesmo que o projeto ande.
+    Ok(titles.iter().map(|title| create_worktree_at(repo, title, base.into())).collect())
+}
+
+/// Cria a partir de um commit escolhido, sem conferir onde o projeto está.
 pub fn create_worktree_at(repo: &Path, title: &str, base_commit: String) -> Result<Worktree> {
     // Quem perde a disputa pelo nome poderia desfazer a criação de quem ganhou.
     static CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -620,6 +648,10 @@ mod tests {
         git(p, &["commit", "-qm", "c"]).unwrap();
     }
 
+    fn at_head(p: &Path, title: &str) -> Result<Worktree> {
+        create_worktree_at(p, title, head_commit(p)?)
+    }
+
     #[test]
     fn slugs() {
         assert_eq!(slug("Corrigir AÇÃO do botão!"), "corrigir-acao-do-botao");
@@ -698,6 +730,32 @@ mod tests {
     }
 
     #[test]
+    fn copies_only_start_from_the_confirmed_commit() {
+        let dir = repo();
+        let p = dir.path().join("repo");
+        commit(&p, "a.txt", "um\n");
+        let seen = preview(&p).unwrap().unwrap();
+        commit(&p, "a.txt", "dois\n");
+        let titles = ["um".to_string(), "dois".to_string()];
+        let refused = create_worktrees(&p, &titles, &seen.base).unwrap_err();
+        assert!(refused.is::<BaseMoved>(), "{refused:#}");
+        assert!(!worktrees_of(&p).exists());
+        assert_eq!(git(&p, &["branch", "--list", "enxame/*"]).unwrap(), "");
+
+        std::fs::write(p.join("a.txt"), "só na pasta\n").unwrap();
+        let seen = preview(&p).unwrap().unwrap();
+        assert_eq!(seen.changed, ["a.txt"]);
+        let made = create_worktrees(&p, &titles, &seen.base).unwrap();
+        assert_eq!(made.len(), 2);
+        for tree in made.into_iter().map(Result::unwrap) {
+            assert_eq!(head_commit(&tree.path).unwrap(), seen.base);
+            assert_eq!(tree.base_commit, seen.base);
+            assert_eq!(std::fs::read_to_string(tree.path.join("a.txt")).unwrap(), "dois\n");
+        }
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "só na pasta\n");
+    }
+
+    #[test]
     fn joined_after_the_merge_and_not_before() {
         let dir = repo();
         let p = dir.path().join("repo");
@@ -766,11 +824,11 @@ mod tests {
     fn worktree_lifecycle_keeps_commits_and_protects_work() {
         let dir = repo();
         let p = dir.path().join("repo");
-        assert!(create_worktree(&p, "x").unwrap_err().to_string().contains("commits"));
+        assert!(at_head(&p, "x").unwrap_err().to_string().contains("commits"));
         commit(&p, "a.txt", "um\ndois\n");
 
-        let w = create_worktree(&p, "Tarefa").unwrap();
-        let w2 = create_worktree(&p, "Tarefa").unwrap();
+        let w = at_head(&p, "Tarefa").unwrap();
+        let w2 = at_head(&p, "Tarefa").unwrap();
         assert_eq!((w.branch.as_str(), w2.branch.as_str()), ("enxame/tarefa", "enxame/tarefa-2"));
         assert_eq!(w.path, p.join(".enxame/tarefa"));
         assert_eq!(uncommitted_count(&p).unwrap(), 0, "as cópias não sujam o projeto");
@@ -815,7 +873,7 @@ mod tests {
         let dir = repo();
         let p = dir.path().join("repo");
         commit(&p, "a.txt", "um\n");
-        let root = create_worktree(&p, "frete").unwrap();
+        let root = at_head(&p, "frete").unwrap();
         let lane = |n: u32| {
             let at = head_commit(&root.path).unwrap();
             create_worktree_at(&p, &format!("frete caminho {n}"), at).unwrap()

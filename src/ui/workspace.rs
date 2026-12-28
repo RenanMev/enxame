@@ -1104,8 +1104,12 @@ impl Workspace {
         let title2 = title.clone();
         let root = project.path.clone();
         let work = cx.background_spawn(async move {
-            let made =
-                if worktree { Some(git::create_worktree(&project.path, &title2)?) } else { None };
+            let made = if worktree {
+                let base = git::head_commit(&project.path)?;
+                git::create_worktrees(&project.path, &[title2], &base)?.pop().transpose()?
+            } else {
+                None
+            };
             anyhow::Ok((project.path, made))
         });
         cx.spawn_in(window, async move |this, cx| {

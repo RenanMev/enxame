@@ -163,7 +163,7 @@ impl Workspace {
             if let Some((name, email)) = author {
                 crate::git::set_identity(&site.repo, &name, &email)?;
             }
-            site.root(&title2)
+            site.root(&title2, &crate::git::head_commit(&site.repo)?)
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;

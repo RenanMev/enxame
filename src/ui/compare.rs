@@ -263,17 +263,22 @@ impl Workspace {
     ) {
         let Some(project) = self.project(project_id).cloned() else { return };
         let work = cx.background_spawn(async move {
-            attempts
-                .into_iter()
-                .map(|a| {
-                    let tree = git::create_worktree(&project.path, &a.slug);
-                    (a, tree)
-                })
-                .collect::<Vec<_>>()
+            let slugs: Vec<_> = attempts.iter().map(|a| a.slug.clone()).collect();
+            let base = git::head_commit(&project.path)?;
+            let trees = git::create_worktrees(&project.path, &slugs, &base)?;
+            anyhow::Ok(attempts.into_iter().zip(trees).collect::<Vec<_>>())
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                let made = match made {
+                    Ok(made) => made,
+                    Err(e) => {
+                        this.new_task_failed(format!("Não consegui criar: {e:#}"), cx);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let many = made.len() > 1;
                 let (mut ids, mut failed) = (vec![], vec![]);
                 for (attempt, tree) in made {
