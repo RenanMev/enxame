@@ -303,6 +303,10 @@ impl Workspace {
                         task.and_then(|t| t.branch.clone())
                             .map(|b| path_chip("branch", Lucide::GitBranch, b.clone(), green(), b)),
                     )
+                    .children(
+                        task.and_then(|t| self.render_conflict_chip(t.id, cx))
+                            .map(|chip| still().child(chip)),
+                    )
                     .children(task.and_then(|t| self.port_chip(t.id, cx)))
                     .children(self.compare_top_button(cx).map(|b| still().child(b)))
                     .when(task.is_some(), |d| {
@@ -688,7 +692,7 @@ impl Workspace {
                     div().max_w(px(90.)).truncate().text_size(px(12.)).text_color(faint()).child(p)
                 }))
             })
-            .children(self.render_clash_mark(id, place).map(|m| {
+            .children(self.render_clash_mark(id, place, cx).map(|m| {
                 // Com o mouse em cima, quem aparece é o que vem com os botões.
                 div()
                     .flex_none()
@@ -733,7 +737,8 @@ impl Workspace {
                         .items_center()
                         // Os botões cobrem o sinal de conflito da linha: ele vem junto.
                         .children(
-                            self.render_clash_mark(id, "botoes").map(|m| div().px(px(6.)).child(m)),
+                            self.render_clash_mark(id, "botoes", cx)
+                                .map(|m| div().px(px(6.)).child(m)),
                         )
                         .children(self.compare_row_button(id, cx))
                         .when(self.is_pilot(id), |d| {

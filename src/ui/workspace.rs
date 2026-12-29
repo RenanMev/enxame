@@ -288,6 +288,7 @@ impl Workspace {
                 }
                 if window.is_window_active() {
                     this.refresh_compare(cx);
+                    this.refresh_radar(cx);
                 }
             });
             if alive.is_err() {
@@ -674,6 +675,7 @@ impl Workspace {
         }
         let parts = TerminalView::prepare(&launch)?;
         let view = cx.new(|cx| TerminalView::new(parts, cx));
+        self.refresh_radar(cx);
         let sub = cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
             let TerminalEvent::StatusChanged(status) = event;
             this.on_status(task, view.entity_id(), *status, window, cx);

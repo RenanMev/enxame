@@ -2,7 +2,7 @@
 //! a pessoa já usa. As funções bloqueiam; chame-as fora da thread da interface.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     io::Read as _,
     os::unix::{
@@ -529,7 +529,7 @@ pub struct FileChange {
 /// arquivos novos.
 pub fn changes(dir: &Path, base: &str) -> Result<Vec<FileChange>> {
     let status = git(dir, &["diff", "--name-status", "--no-renames", "-z", base, "--"])?;
-    let mut kinds = std::collections::HashMap::new();
+    let mut kinds = HashMap::new();
     let mut fields = status.split('\0');
     while let (Some(kind), Some(path)) = (fields.next(), fields.next()) {
         let kind = match kind {
@@ -635,6 +635,16 @@ fn names(list: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Tipo e resumo do que cada caminho tem no disco agora. Fica de fora o que não dá para ler.
+pub fn fingerprints(dir: &Path, paths: &[String]) -> HashMap<String, Vec<u8>> {
+    // Sem a pasta, tudo pareceria apagado, e dois apagados seriam iguais.
+    if !dir.is_dir() {
+        return HashMap::new();
+    }
+    let root = repo_root(dir).unwrap_or_else(|| dir.to_path_buf());
+    paths.iter().filter_map(|p| Some((p.clone(), content(&root.join(p)).ok()?))).collect()
 }
 
 /// Tipo e resumo do que está no disco neste caminho.
