@@ -82,6 +82,7 @@ impl Workspace {
             let moved = h.command != command;
             if moved {
                 self.versions.remove(id);
+                h.observe = None;
             }
             h.command = command;
             h.args = args;
@@ -157,6 +158,52 @@ impl Workspace {
         self.forms.retain(|f| f.id != id);
         self.versions.remove(id);
         self.save_harnesses(cx);
+    }
+
+    fn toggle_observation(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        let checked = self.versions.get(id).and_then(|check| match &check.answer {
+            Some(Version::Found(version)) => self
+                .harnesses
+                .iter()
+                .find(|h| h.id == id)
+                .and_then(|h| harness::observe::checked(h, &check.path, version)),
+            _ => None,
+        });
+        if let Some(h) = self.harnesses.iter_mut().find(|h| h.id == id) {
+            if on && checked.is_none() {
+                return;
+            }
+            h.observe = if on { checked } else { None };
+            self.save_harnesses(cx);
+        }
+    }
+
+    fn render_observation(&self, h: &Harness, cx: &mut Context<Self>) -> Div {
+        let supported = self.versions.get(&h.id).is_some_and(|check| match &check.answer {
+            Some(Version::Found(version)) => {
+                harness::observe::checked(h, &check.path, version).is_some()
+            }
+            _ => false,
+        });
+        let note = if h.id == "codex" {
+            "Codex: observação indisponível. A ativação só para esta execução ainda não foi validada."
+        } else if supported || h.observe.is_some() {
+            "Observar pedidos e fim de turno. Não responde nem aprova ações. Desligar também cala abas abertas."
+        } else {
+            "Observação desligada. Verifique a versão; contrato conferido: Claude Code 2.1.358."
+        };
+        let id = h.id.clone();
+        facts()
+            .when(h.id == "claude", |d| {
+                d.child(
+                    Switch::new(format!("observar-{}", h.id))
+                        .checked(h.observe.is_some())
+                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                            this.toggle_observation(&id, *on, cx);
+                        })),
+                )
+            })
+            .child(note)
     }
 
     pub fn render_harnesses(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -430,6 +477,9 @@ impl Workspace {
                             .child(div().flex_1().child(Input::new(&form.args))),
                     )
                     .child(self.render_origin(h, cx))
+                    .when(h.is_official() && matches!(h.id.as_str(), "claude" | "codex"), |d| {
+                        d.child(self.render_observation(h, cx))
+                    })
                     .child(capabilities(h)),
             )
             .into_any_element()

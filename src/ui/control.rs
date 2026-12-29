@@ -10,7 +10,9 @@ use gpui::{div, prelude::*, px, AnyElement, App, Context, SystemNotification, Wi
 
 use super::{theme::*, widgets::*, workspace::*};
 use crate::{
-    control::{mailbox, rules, Changed, Neighbor, Reply, Request, State, FOLDER_ENV, PASS_ENV},
+    control::{
+        mailbox, observe, rules, Changed, Neighbor, Reply, Request, State, FOLDER_ENV, PASS_ENV,
+    },
     flow::{
         engine::{Place, Progress, Run},
         model::Kind,
@@ -85,6 +87,7 @@ enum Decision {
 #[derive(Default)]
 pub struct Control {
     seats: Vec<Seat>,
+    observed: Vec<observe::Instance>,
     sent: rules::Sent,
     asks: Vec<OpenAsk>,
     /// Quem tem um pedido sendo preparado, ou um terminal aceito ainda sendo criado: até
@@ -115,19 +118,26 @@ impl Workspace {
             let found = cx
                 .background_spawn(async move {
                     let mut out = vec![];
+                    let mut events = vec![];
                     for seat in seats {
+                        events.push((
+                            seat.task,
+                            seat.dir.clone(),
+                            observe::receive(&seat.dir, seat.task),
+                        ));
                         for (id, request) in mailbox::take(&seat.dir, seat.task, &seat.pass) {
                             out.push((Origin { seat: seat.clone(), id }, request));
                         }
                     }
-                    out
+                    (out, events)
                 })
                 .await;
-            if found.is_empty() {
+            if found.0.is_empty() && found.1.iter().all(|(_, _, signals)| signals.is_empty()) {
                 continue;
             }
             let alive = this.update_in(cx, |this, window, cx| {
-                for (from, request) in found {
+                this.apply_observations(found.1, cx);
+                for (from, request) in found.0 {
                     match request {
                         Ok(r) => this.serve(from, r, window, cx),
                         Err(e) => from.reply(Reply::Refused(format!("{e:#}"))),
@@ -139,6 +149,84 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Ativa só a aba de um agente, inclusive uma etapa. Shell e teste não recebem hooks.
+    pub fn observe_launch(
+        &mut self,
+        task: i64,
+        role: &Role,
+        launch: &mut Launch,
+    ) -> Option<observe::Instance> {
+        let h = match role {
+            Role::Agent => self.harness(&self.task(task)?.harness),
+            Role::Step(step, _) => {
+                let def = self.runs.get(&task)?.run.flow.step(*step)?;
+                if def.kind != Kind::Agent {
+                    return None;
+                }
+                self.harness(&def.harness)
+            }
+            _ => return None,
+        };
+        let program =
+            harness::find_program(&launch.program, launch.path_env.as_deref().unwrap_or(""))?;
+        let exe = std::env::current_exe().ok()?;
+        match harness::observe::inject(&h, &program, &self.paths.data, &exe, &mut launch.args) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                eprintln!("enxame: observação indisponível: {e:#}");
+                return None;
+            }
+        }
+        let pass = mailbox::new_pass().ok()?;
+        launch.env.push((observe::INSTANCE_ENV.into(), pass.clone()));
+        Some(observe::Instance {
+            pass,
+            task,
+            project: self.task(task)?.project_id,
+            dir: launch.cwd.clone(),
+            harness: h.id,
+            view: 0,
+            gate: observe::Gate::default(),
+        })
+    }
+
+    pub fn register_observation(&mut self, mut instance: observe::Instance, view: u64) {
+        instance.view = view;
+        self.control.observed.push(instance);
+    }
+
+    fn apply_observations(
+        &mut self,
+        found: Vec<(i64, PathBuf, Vec<(String, observe::Signal)>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let views: std::collections::HashMap<_, _> = self
+            .terminals
+            .values()
+            .flat_map(|set| set.tabs.iter())
+            .map(|tab| (tab.view.entity_id().as_u64(), tab.view.clone()))
+            .collect();
+        self.control.observed.retain(|i| {
+            views.contains_key(&i.view)
+                && self.harnesses.iter().any(|h| h.id == i.harness && h.observe.is_some())
+                && self.tasks.iter().any(|t| t.id == i.task && t.project_id == i.project)
+        });
+        for (task, dir, signals) in found {
+            let effects = observe::route(&mut self.control.observed, task, &dir, signals, |id| {
+                views.get(&id).map_or(0, |v| v.read(cx).touches())
+            });
+            for (id, effect) in effects {
+                if let Some(view) = views.get(&id) {
+                    view.update(cx, |view, cx| match effect {
+                        observe::Effect::Permission => view.agent_asks(cx),
+                        observe::Effect::TurnEnd => view.agent_ended_turn(cx),
+                    });
+                }
+            }
+        }
     }
 
     /// Diz ao programa por onde falar com o app. Sem isso o terminal abre do mesmo jeito.
@@ -871,5 +959,102 @@ fn reach_this_app(path: &mut String) {
         if let Some(dir) = exe.parent() {
             *path = format!("{}:{path}", dir.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use crate::ui::shell_tests::Home;
+    use crate::{
+        harness::observe::Checked,
+        term::{Origin as TermOrigin, Status},
+    };
+
+    #[gpui::test]
+    fn signals_reach_one_tab_once_and_disabling_silences_open_tabs(cx: &mut gpui::TestAppContext) {
+        let home = Home::new();
+        let dir = home.folder("projeto");
+        let store = home.store();
+        let project = store.add_project("loja", &dir).unwrap();
+        let mut task = Task {
+            id: 0,
+            project_id: project.id,
+            title: "shell".into(),
+            harness: harness::TERMINAL.into(),
+            model: None,
+            dir: dir.clone(),
+            branch: None,
+            base_commit: None,
+        };
+        store.add_task(&mut task).unwrap();
+        let w = home.open(cx);
+        let ws = w.ws.clone();
+        w.cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for _ in 0..2 {
+                    let launch = Launch {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), "cat".into()],
+                        cwd: dir.clone(),
+                        path_env: Some("/bin:/usr/bin".into()),
+                        env: vec![],
+                        unset_env: vec![],
+                    };
+                    ws.open_terminal(task.id, launch, Role::Shell, window, cx).unwrap();
+                }
+                ws.harnesses.iter_mut().find(|h| h.id == "claude").unwrap().observe =
+                    Some(Checked {
+                        program: "/fake/claude".into(),
+                        version: "2.1.358 (Claude Code)".into(),
+                        stamp: None,
+                    });
+                let views: Vec<_> =
+                    ws.terminals[&task.id].tabs.iter().map(|t| t.view.clone()).collect();
+                assert_eq!(views.len(), 2);
+                for (n, view) in views.iter().enumerate() {
+                    ws.register_observation(
+                        observe::Instance {
+                            pass: format!("p{n}"),
+                            task: task.id,
+                            project: project.id,
+                            dir: dir.clone(),
+                            harness: "claude".into(),
+                            view: 0,
+                            gate: observe::Gate::default(),
+                        },
+                        view.entity_id().as_u64(),
+                    );
+                }
+                let signal = |event, pass: &str| {
+                    (
+                        pass.into(),
+                        observe::Signal {
+                            event,
+                            session: "session".into(),
+                            turn: Some("turn".into()),
+                            agent: None,
+                        },
+                    )
+                };
+                let start = signal(observe::Event::SessionStart, "p0");
+                let ask = signal(observe::Event::PermissionRequest, "p0");
+                ws.apply_observations(vec![(task.id, dir.clone(), vec![start, ask.clone()])], cx);
+                assert_eq!(views[0].read(cx).origin(), Some(TermOrigin::Permission));
+                assert_ne!(views[1].read(cx).status(), Status::NeedsReply);
+                let event = views[0].read(cx).event().unwrap().id;
+                ws.apply_observations(vec![(task.id, dir.clone(), vec![ask])], cx);
+                assert_eq!(views[0].read(cx).event().unwrap().id, event);
+                assert_eq!(views[0].read(cx).touches(), 0, "nenhum sinal responde à permissão");
+                ws.harnesses.iter_mut().find(|h| h.id == "claude").unwrap().observe = None;
+                ws.apply_observations(
+                    vec![(task.id, dir.clone(), vec![signal(observe::Event::Stop, "p0")])],
+                    cx,
+                );
+                assert_eq!(views[0].read(cx).origin(), Some(TermOrigin::Permission));
+                assert!(ws.control.observed.is_empty());
+                assert_eq!(views[0].read(cx).touches(), 0);
+            })
+        });
     }
 }

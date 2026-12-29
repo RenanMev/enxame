@@ -72,6 +72,8 @@ pub fn origin_label(origin: Option<Origin>) -> SharedString {
         Some(Origin::Question) => "pergunta na tela".into(),
         Some(Origin::Pause { bell: false }) => "pausa estimada".into(),
         Some(Origin::Pause { bell: true }) => "pausa estimada, com campainha".into(),
+        Some(Origin::Permission) => "o agente pede permissão".into(),
+        Some(Origin::TurnEnd) => "o agente encerrou o turno".into(),
         Some(Origin::Exit(0)) => "encerrado".into(),
         Some(Origin::Exit(c)) => format!("falha do processo, código {c}").into(),
     }
@@ -84,6 +86,9 @@ pub fn origin_badge(origin: Option<Origin>, narrow: bool) -> Option<&'static str
         Origin::Question => Some("pergunta"),
         Origin::Pause { .. } if narrow => Some("pausa"),
         Origin::Pause { .. } => Some("pausa estimada"),
+        Origin::Permission => Some("permissão"),
+        Origin::TurnEnd if narrow => Some("turno"),
+        Origin::TurnEnd => Some("fim de turno"),
         Origin::Output | Origin::Exit(_) => None,
     }
 }
@@ -353,6 +358,8 @@ mod tests {
             bell(false),
             Ended::Notice.label().to_string(),
             origin_label(Some(Origin::Exit(2))).to_string(),
+            origin_label(Some(Origin::Permission)).to_string(),
+            origin_label(Some(Origin::TurnEnd)).to_string(),
             Ended::Passed.label().to_string(),
         ];
         let distinct: std::collections::HashSet<_> = texts.iter().collect();
@@ -368,6 +375,8 @@ mod tests {
             Origin::Question,
             Origin::Pause { bell: false },
             Origin::Pause { bell: true },
+            Origin::Permission,
+            Origin::TurnEnd,
             Origin::Exit(0),
             Origin::Exit(1),
         ] {
@@ -377,6 +386,8 @@ mod tests {
         for narrow in [true, false] {
             let badge = |o| origin_badge(Some(o), narrow);
             assert_ne!(badge(Origin::Question), badge(Origin::Pause { bell: false }));
+            assert_ne!(badge(Origin::Permission), badge(Origin::Question));
+            assert_ne!(badge(Origin::TurnEnd), badge(Origin::Pause { bell: false }));
         }
     }
 }

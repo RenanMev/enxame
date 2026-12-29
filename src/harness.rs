@@ -2,6 +2,7 @@
 //! oficial que a pessoa instalou; login e assinatura ficam com ele.
 
 mod capabilities;
+pub mod observe;
 pub mod version;
 
 pub use capabilities::{Capability, Support};
@@ -46,6 +47,8 @@ pub struct Harness {
     /// A pessoa diz que este agente já repete sozinho até a tarefa ficar pronta (um Ralph
     /// dentro do próprio CLI). Dois controladores na mesma tarefa não têm limite certo.
     pub own_loop: bool,
+    /// Observação consentida, ligada ao programa e à versão conferidos.
+    pub observe: Option<observe::Checked>,
 }
 
 impl Default for Harness {
@@ -61,6 +64,7 @@ impl Default for Harness {
             api_env: vec![],
             subscription_only: true,
             own_loop: false,
+            observe: None,
         }
     }
 }
@@ -256,6 +260,7 @@ impl Harness {
             ("pedido", self.prompt != base.prompt),
             ("chaves de API", self.api_env != base.api_env),
             ("só assinatura", self.subscription_only != base.subscription_only),
+            ("observação", self.observe != base.observe),
         ]
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))

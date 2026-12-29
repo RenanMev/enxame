@@ -115,6 +115,10 @@ fn main() {
         }
         return;
     }
+    // Chamado pelos hooks de um agente que o Enxame abriu.
+    if let Some(code) = control::observe::run(&args) {
+        std::process::exit(code);
+    }
     if let Some(code) = control::cli::run(&args) {
         std::process::exit(code);
     }

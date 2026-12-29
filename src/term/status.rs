@@ -27,6 +27,10 @@ pub enum Origin {
     Question,
     /// O programa parou de escrever. É um palpite: ele pode só estar calado.
     Pause { bell: bool },
+    /// O hook do agente disse que ele pede permissão.
+    Permission,
+    /// O hook do agente disse que o turno acabou. Não diz que o trabalho está certo.
+    TurnEnd,
     /// O processo saiu.
     Exit(i32),
 }
@@ -63,6 +67,16 @@ const REFLOW: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(1800);
 const WARMUP: Duration = Duration::from_millis(1000);
 const ECHO: Duration = Duration::from_millis(350);
+/// Escrevendo este tempo todo sem pergunta na tela, o pedido do agente já foi decidido por
+/// outro hook ou pelo modo automático, sem menu.
+const RELEASE: Duration = Duration::from_secs(4);
+
+/// Um pedido de permissão que veio do hook.
+#[derive(Debug)]
+struct Wanted {
+    event: Event,
+    writing_since: Option<Instant>,
+}
 
 #[derive(Debug)]
 pub struct Tracker {
@@ -80,6 +94,9 @@ pub struct Tracker {
     last_resize: Option<Instant>,
     /// A campainha tocou desde a última entrada. É só um detalhe da pausa.
     bell: bool,
+    wanted: Option<Wanted>,
+    /// O fim atual veio do hook, não de um silêncio.
+    turn_ended: bool,
 }
 
 impl Default for Tracker {
@@ -95,6 +112,8 @@ impl Default for Tracker {
             ended: None,
             last_resize: None,
             bell: false,
+            wanted: None,
+            turn_ended: false,
         }
     }
 }
@@ -105,7 +124,9 @@ impl Tracker {
         match self.status {
             Status::Idle => None,
             Status::Working => Some(Origin::Output),
+            Status::NeedsReply if self.wanted.is_some() => Some(Origin::Permission),
             Status::NeedsReply => Some(Origin::Question),
+            Status::Done if self.turn_ended => Some(Origin::TurnEnd),
             Status::Done => Some(Origin::Pause { bell: self.bell }),
             Status::Exited(code) => Some(Origin::Exit(code)),
         }
@@ -122,7 +143,40 @@ impl Tracker {
 
     /// A pergunta que ainda pode estar na tela, mesmo que uma seta tenha mudado o estado.
     pub fn question(&self) -> Option<Event> {
-        self.asked.as_ref().map(|a| a.event)
+        self.asked.as_ref().map(|a| a.event).or(self.wanted.as_ref().map(|w| w.event))
+    }
+
+    /// O hook avisou que o agente pede permissão. Com o menu já na tela, é o mesmo pedido.
+    pub fn permission(&mut self, now: Instant) {
+        if matches!(self.status, Status::Exited(_)) {
+            return;
+        }
+        let on_screen = self.asked.as_ref().filter(|a| a.gone.is_none());
+        let event = match on_screen.filter(|_| self.status == Status::NeedsReply) {
+            Some(asked) => asked.event,
+            None => {
+                self.asked = None;
+                Event::new(now)
+            }
+        };
+        self.wanted = Some(Wanted { event, writing_since: None });
+        self.status = Status::NeedsReply;
+    }
+
+    /// O hook avisou que o turno acabou. Uma pergunta que está na tela continua valendo.
+    pub fn turn_end(&mut self, now: Instant) {
+        let asking = self.status == Status::NeedsReply && self.wanted.is_none();
+        if matches!(self.status, Status::Exited(_)) || asking {
+            return;
+        }
+        self.wanted = None;
+        self.asked = None;
+        self.asking_since = None;
+        self.burst_start = None;
+        self.status = Status::Done;
+        self.turn_ended = true;
+        // O mesmo fim que uma pausa já tenha anunciado.
+        self.ended.get_or_insert_with(|| Event::new(now));
     }
 
     /// Qualquer programa toca a campainha por qualquer motivo: ela não muda o estado.
@@ -141,6 +195,7 @@ impl Tracker {
         self.asking_since = None;
         self.changing = None;
         self.bell = false;
+        self.wanted = None;
         self.touched();
         if !matches!(self.status, Status::Exited(_)) {
             self.ended = None;
@@ -191,6 +246,7 @@ impl Tracker {
                 self.bell = false;
             }
             self.status = Status::Working;
+            self.turn_ended = false;
         }
     }
 
@@ -198,6 +254,7 @@ impl Tracker {
         if !matches!(self.status, Status::Exited(_)) {
             self.status = Status::Exited(code);
             self.asked = None;
+            self.wanted = None;
             self.ended = (code != 0).then(|| Event::new(now));
         }
     }
@@ -224,7 +281,22 @@ impl Tracker {
         }
         if now - last < QUIET {
             // O Claude pisca um sinal acima da pergunta: o silêncio nunca chega.
-            let Some(key) = question::read(&screen()).map(|q| q.key()) else {
+            let screen = screen();
+            if let Some(wanted) = &mut self.wanted {
+                if asks_for_reply(&screen) {
+                    wanted.writing_since = None;
+                } else if now - *wanted.writing_since.get_or_insert(now) >= RELEASE {
+                    self.wanted = None;
+                    self.gone(now);
+                    self.status = Status::Working;
+                    self.turn_ended = false;
+                    return;
+                }
+            }
+            let Some(key) = question::read(&screen).map(|q| q.key()) else {
+                if self.wanted.is_some() {
+                    return;
+                }
                 self.asking_since = None;
                 self.gone(now);
                 if self.status == Status::NeedsReply {
@@ -233,7 +305,10 @@ impl Tracker {
                 return;
             };
             let since = *self.asking_since.get_or_insert(now);
-            if self.status != Status::NeedsReply {
+            if self.status == Status::NeedsReply && self.asked.is_none() {
+                // O menu do pedido que o hook já anunciou.
+                self.ask(key, now);
+            } else if self.status != Status::NeedsReply {
                 if now - since >= QUIET {
                     self.status = Status::NeedsReply;
                     self.ask(key, now);
@@ -254,6 +329,13 @@ impl Tracker {
         self.last_output = None;
         self.burst_start = None;
         let screen = screen();
+        if let Some(wanted) = &mut self.wanted {
+            // O silêncio não desfaz o pedido: o menu pode não ser dos que o app reconhece.
+            wanted.writing_since = None;
+            if !asks_for_reply(&screen) {
+                return;
+            }
+        }
         if asks_for_reply(&screen) {
             let key =
                 question::read(&screen).map_or_else(|| question::loose_key(&screen), |q| q.key());
@@ -283,7 +365,9 @@ impl Tracker {
         match &mut self.asked {
             Some(asked) if same => (asked.key, asked.gone) = (key, None),
             _ => {
-                let event = Event::new(now);
+                // O menu que aparece depois do hook não é um pedido novo.
+                let unseen = self.wanted.as_ref().filter(|_| self.asked.is_none());
+                let event = unseen.map_or_else(|| Event::new(now), |w| w.event);
                 self.asked = Some(Asked { key, event, touched: false, gone: None });
             }
         }
@@ -655,6 +739,84 @@ mod tests {
         run(&mut t, s, 2500, 4000);
         t.tick(at(s, 4400), || done.into());
         assert_eq!(t.origin(), Some(Origin::Output));
+    }
+
+    #[test]
+    fn a_permission_from_the_agent_outlasts_the_estimated_pause() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        run(&mut t, s, 0, 2000);
+        t.permission(at(s, 2100));
+        let id = t.event().unwrap().id;
+        t.tick(at(s, 4500), || "um menu que o app não conhece".into());
+        t.tick(at(s, 9000), String::new);
+        assert_eq!((t.status, t.origin()), (Status::NeedsReply, Some(Origin::Permission)));
+        t.seen();
+        assert_eq!(t.event().map(|e| e.id), Some(id), "olhar não responde");
+        t.input(at(s, 9500));
+        assert_eq!((t.status, t.origin()), (Status::Idle, None));
+    }
+
+    #[test]
+    fn the_menu_and_the_hook_are_one_event() {
+        for hook_first in [true, false] {
+            let (mut t, s) = (Tracker::default(), Instant::now());
+            run(&mut t, s, 0, 2000);
+            let id = if hook_first {
+                t.permission(at(s, 2100));
+                let id = t.event().unwrap().id;
+                draw(&mut t, s, 2200, MENU);
+                id
+            } else {
+                let id = draw(&mut t, s, 2200, MENU).unwrap();
+                t.permission(at(s, 4300));
+                id
+            };
+            assert_eq!(t.event().unwrap().id, id, "{hook_first}");
+            blink(&mut t, s, 5000, 12_000, MENU);
+            assert_eq!((t.event().unwrap().id, t.origin()), (id, Some(Origin::Permission)));
+        }
+    }
+
+    #[test]
+    fn a_permission_decided_without_the_person_is_released_by_the_output() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        run(&mut t, s, 0, 2000);
+        t.permission(at(s, 2100));
+        blink(&mut t, s, 2200, 5000, "● Rodando");
+        assert_eq!(t.status, Status::NeedsReply, "pode ainda estar desenhando o menu");
+        blink(&mut t, s, 5000, 8000, "● Rodando");
+        assert_eq!((t.status, t.origin()), (Status::Working, Some(Origin::Output)));
+        assert_eq!(t.question(), None);
+    }
+
+    #[test]
+    fn the_agent_ends_the_turn_once() {
+        let (mut t, s) = (Tracker::default(), Instant::now());
+        run(&mut t, s, 0, 2000);
+        t.permission(at(s, 2100));
+        t.turn_end(at(s, 2500));
+        assert_eq!(t.origin(), Some(Origin::TurnEnd));
+        let id = t.event().unwrap().id;
+        t.tick(at(s, 5000), String::new);
+        assert_eq!((t.origin(), t.event().unwrap().id), (Some(Origin::TurnEnd), id));
+        // Voltou a escrever: o que vier depois já é de novo um palpite.
+        run(&mut t, s, 6000, 8000);
+        t.tick(at(s, 10_000), String::new);
+        assert_eq!(t.origin(), Some(Origin::Pause { bell: false }));
+        // A pausa estimada antes do aviso é o mesmo fim.
+        let before = t.event().unwrap().id;
+        t.turn_end(at(s, 10_100));
+        assert_eq!((t.origin(), t.event().unwrap().id), (Some(Origin::TurnEnd), before));
+
+        // Nada disto mexe num processo que saiu, nem esconde um menu aberto.
+        let mut t = Tracker::default();
+        draw(&mut t, s, 0, MENU);
+        t.turn_end(at(s, 2500));
+        assert_eq!(t.origin(), Some(Origin::Question));
+        t.exit(1, at(s, 3000));
+        t.permission(at(s, 3100));
+        t.turn_end(at(s, 3200));
+        assert_eq!(t.origin(), Some(Origin::Exit(1)));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod mailbox;
+pub mod observe;
 pub mod rules;
 
 use serde::{Deserialize, Serialize};

@@ -175,6 +175,21 @@ impl TerminalView {
         self.tracker.origin()
     }
 
+    /// Quantas vezes a pessoa mexeu aqui.
+    pub fn touches(&self) -> u64 {
+        self.touches
+    }
+
+    /// O hook do agente avisou um pedido de permissão. Nada é respondido por isso.
+    pub fn agent_asks(&mut self, cx: &mut Context<Self>) {
+        self.with_status(cx, |t| t.permission(Instant::now()));
+    }
+
+    /// O hook do agente avisou o fim do turno.
+    pub fn agent_ended_turn(&mut self, cx: &mut Context<Self>) {
+        self.with_status(cx, |t| t.turn_end(Instant::now()));
+    }
+
     /// O que espera a pessoa neste terminal.
     pub fn event(&self) -> Option<Event> {
         self.tracker.event()
@@ -296,8 +311,12 @@ impl TerminalView {
 
     fn with_status(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Tracker)) {
         let before = (self.tracker.status, self.tracker.event());
+        let origin = self.tracker.origin();
         f(&mut self.tracker);
         self.tell_change(before, cx);
+        if self.tracker.origin() != origin {
+            cx.notify();
+        }
     }
 
     fn tell_change(&self, (status, event): (Status, Option<Event>), cx: &mut Context<Self>) {

@@ -25,6 +25,9 @@ use crate::git;
 const NAME: &str = ".controle";
 const REQUEST: &str = "pedido";
 const REPLY: &str = "resposta";
+const EVENT: &str = "evento";
+/// Um evento são quatro identificadores; isto sobra.
+pub const MAX_EVENT: u64 = 4096;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_PER_ROUND: usize = 20;
 /// Quem pediu já desistiu.
@@ -128,6 +131,32 @@ pub fn take(dir: &Path, task: i64, pass: &str) -> Vec<(String, Result<Request>)>
     out
 }
 
+/// Os eventos dos hooks, do mais antigo para o mais novo. Cada um sai uma vez só; o grande
+/// demais, o velho e o que não é um arquivo somem sem resposta.
+pub fn events(dir: &Path, task: i64) -> Vec<Vec<u8>> {
+    let Ok(folder) = open(dir, task, false) else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(at(&folder, "")) else { return vec![] };
+    let mut names: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| Path::new(n).extension().is_some_and(|x| x == EVENT))
+        .collect();
+    names.sort();
+    names.truncate(MAX_PER_ROUND);
+    let mut out = vec![];
+    for name in names {
+        let path = at(&folder, &name);
+        let age = std::fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .map_or(Duration::ZERO, |t| t.elapsed().unwrap_or_default());
+        let bytes = bytes(&path, MAX_EVENT);
+        if std::fs::remove_file(&path).is_ok() && age < STALE {
+            out.extend(bytes.ok());
+        }
+    }
+    out
+}
+
 pub fn reply(dir: &Path, task: i64, id: &str, reply: &Reply) -> Result<()> {
     let folder = open(dir, task, false)?;
     write(&at(&folder, id), REPLY, &serde_json::to_vec(reply)?)
@@ -138,18 +167,22 @@ fn valid(id: &str) -> bool {
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    serde_json::from_slice(&bytes(path, MAX_BYTES)?).context("pedido inválido")
+}
+
+fn bytes(path: &Path, max: u64) -> Result<Vec<u8>> {
     // Sem esperar: um FIFO no lugar do arquivo travaria o app.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    if !meta.is_file() || meta.len() > max {
         bail!("pedido grande demais ou inválido");
     }
-    let mut text = String::new();
-    file.take(MAX_BYTES).read_to_string(&mut text)?;
-    serde_json::from_str(&text).context("pedido inválido")
+    let mut out = vec![];
+    file.take(max).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Escreve ao lado e renomeia: quem lê nunca vê um arquivo pela metade.
@@ -165,6 +198,27 @@ fn write(base: &Path, kind: &str, bytes: &[u8]) -> Result<()> {
 
 // ---- o lado de quem pede ----
 
+/// A pasta que o app deu a este terminal, aberta sem seguir links.
+fn own(folder: &Path) -> Result<File> {
+    // Um git clean pode ter apagado também a regra que oculta os pedidos.
+    let dir = folder.ancestors().nth(3).context("pasta de controle inválida")?;
+    let task = folder.file_name().and_then(|n| n.to_str()).context("terminal inválido")?;
+    if folder != git::worktrees_of(dir).join(NAME).join(task) {
+        bail!("pasta de controle inválida");
+    }
+    open(dir, task.parse()?, true)
+}
+
+/// Deixa um evento para o app, sem esperar nada dele.
+pub fn tell(folder: &Path, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > MAX_EVENT {
+        bail!("evento grande demais");
+    }
+    let folder = own(folder)?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    write(&at(&folder, &format!("{nanos:020}-{}", std::process::id())), EVENT, bytes)
+}
+
 /// Faz o pedido e espera a resposta. `None`: a pessoa ainda não decidiu até o prazo.
 pub fn ask(
     folder: &Path,
@@ -174,13 +228,7 @@ pub fn ask(
     decision: Duration,
 ) -> Result<Option<Reply>> {
     let mut deadline = Instant::now() + first;
-    // Um git clean pode ter apagado também a regra que oculta os pedidos.
-    let dir = folder.ancestors().nth(3).context("pasta de controle inválida")?;
-    let task = folder.file_name().and_then(|n| n.to_str()).context("terminal inválido")?;
-    if folder != git::worktrees_of(dir).join(NAME).join(task) {
-        bail!("pasta de controle inválida");
-    }
-    let folder = open(dir, task.parse()?, true)?;
+    let folder = own(folder)?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let base = at(&folder, &format!("{}-{nanos}", std::process::id()));
     write(&base, REQUEST, &serde_json::to_vec(&(pass, request))?)

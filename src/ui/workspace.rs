@@ -669,12 +669,16 @@ impl Workspace {
             anyhow::bail!("a pasta {} não existe mais", launch.cwd.display());
         }
         self.give_control(task, &mut launch);
+        let observed = self.observe_launch(task, &role, &mut launch);
         // Numa cópia de fluxo, o terminal sabe a porta sugerida a ela.
         if let Some(port) = crate::flow::work::port_of(&launch.cwd) {
             launch.env.push(("PORTA".into(), port.to_string()));
         }
         let parts = TerminalView::prepare(&launch)?;
         let view = cx.new(|cx| TerminalView::new(parts, cx));
+        if let Some(instance) = observed {
+            self.register_observation(instance, view.entity_id().as_u64());
+        }
         self.refresh_radar(cx);
         let sub = cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
             let TerminalEvent::StatusChanged(status) = event;

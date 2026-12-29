@@ -213,3 +213,41 @@ Remover um terminal apaga a pasta do worktree, inclusive arquivos ignorados pelo
 O Enxame é gratuito para fins não comerciais. Você pode usar, modificar e compartilhar o programa gratuitamente sob os termos da [Licença de Uso Não Comercial do Enxame](LICENSE). A licença proíbe vender o programa, cobrar pelo acesso a ele ou usá-lo para desenvolver, operar ou comercializar produtos ou serviços com finalidade comercial.
 
 As fontes Inter e JetBrains Mono seguem a SIL Open Font License, em `assets/fonts/`. Os logos em `assets/agentes/` são marcas dos seus donos e servem só para identificar cada agente.
+
+
+### Observar sinais do agente (opcional)
+
+Em **Agentes**, clique em **Verificar versão** do Claude Code e depois ligue a observação.
+A opção vem desligada, inclusive para configurações antigas. O contrato conferido é o do
+Claude Code **2.1.358**; outras versões precisam de nova validação. A conferência executa
+somente `--version`. O programa e seu caminho real ficam ligados à escolha: trocar o
+comando desliga a observação. Mudar o destino, o tamanho ou a data de modificação do
+programa impede a injeção até uma nova conferência.
+
+Ao abrir uma nova aba de agente ou de etapa, o Enxame soma `--plugin-dir` aos argumentos
+existentes. O plugin fica em `observe/claude` dentro da pasta de dados do Enxame. Nenhum
+hook é gravado em `~/.claude`, `~/.codex` ou no projeto; os plugins e as configurações da
+pessoa continuam presentes. Os hooks são comandos de observação que sempre saem com zero,
+sem resposta de permissão. Se uma política do CLI impedir o plugin, a heurística do
+terminal continua funcionando.
+
+O hook lê um JSON de até 1 MiB e descarta prompt, resposta, comando e caminho de histórico.
+Só repassa evento, sessão, turno e identificador de subagente ao canal temporário da aba,
+com teto de 4 KiB. Os sinais são consumidos uma vez, não vão ao banco e não conferem o
+resultado do trabalho. **Permissão** significa que o agente pediu ajuda; **fim de turno**
+não aprova a etapa nem substitui o teste. Sessões antigas, eventos de outra aba/projeto,
+pacotes inválidos e duplicados são descartados. O fim de um subagente não encerra o principal.
+O canal associa processos locais do mesmo usuário; não é uma fronteira contra um processo
+que já consiga ler o ambiente desse usuário.
+
+Para desligar, desmarque a opção em Agentes: as abas abertas deixam de entregar sinais e
+as novas não carregam o plugin. O arquivo do plugin pode ser removido com todas essas abas
+fechadas (a próxima ativação o recria); a configuração do CLI não precisa ser restaurada.
+
+O **Codex está indisponível para ativação** nesta entrega. Seus eventos são cobertos por
+fixtures sanitizadas, mas a injeção somente por execução, mantendo a revisão e confiança dos
+hooks, ainda não foi validada no Codex 0.180.0 instalado. O Enxame não grava hooks globais
+nem ignora essa revisão. Documentação dos contratos: [Claude Code](https://code.claude.com/docs/en/hooks)
+e [Codex](https://learn.chatgpt.com/docs/hooks). Os testes não iniciam um turno real nem usam
+credenciais; a chegada dos hooks de uma conversa autenticada ainda precisa de conferência
+manual na versão suportada.
