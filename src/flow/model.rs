@@ -44,6 +44,8 @@ pub struct Step {
     /// Quem trabalha nela; em Juntar, quem resolve conflitos.
     pub harness: String,
     pub model: String,
+    /// Reutiliza a conversa desta etapa anterior, enquanto o terminal estiver aberto.
+    pub conversation_from: Option<StepId>,
     pub skills: Vec<String>,
     /// Uma revisão aprova ou pede ajustes, em vez de só terminar.
     pub review: bool,
@@ -64,6 +66,7 @@ impl Default for Step {
             links: BTreeMap::new(),
             harness: "claude".into(),
             model: String::new(),
+            conversation_from: None,
             skills: vec![],
             review: false,
             writes: true,
@@ -185,6 +188,7 @@ pub enum Problem {
     Endless(StepId),
     Loose(Vec<StepId>),
     NoText(StepId),
+    Conversation(StepId),
     /// Um Ralph com um teto de tentativas que não existe.
     Attempts,
     /// Um Ralph com um prazo que não existe.
@@ -197,7 +201,11 @@ impl Problem {
     pub fn step(&self) -> Option<StepId> {
         match self {
             Self::Empty | Self::Attempts | Self::Minutes | Self::Shape => None,
-            Self::Crossed(s) | Self::Open(s) | Self::Endless(s) | Self::NoText(s) => Some(*s),
+            Self::Crossed(s)
+            | Self::Open(s)
+            | Self::Endless(s)
+            | Self::NoText(s)
+            | Self::Conversation(s) => Some(*s),
             Self::Loose(all) => all.first().copied(),
         }
     }
@@ -219,6 +227,11 @@ impl Problem {
             }
             Self::Endless(s) => format!("“{}” está numa volta que nunca termina.", name(s)),
             Self::NoText(s) => format!("Falta o comando de “{}”.", name(s)),
+            Self::Conversation(s) => format!(
+                "Confira a conversa de “{}”: escolha uma etapa anterior no mesmo caminho, com o \
+                 mesmo agente e modelo, ou Nova conversa.",
+                name(s)
+            ),
             Self::Attempts => format!("Escolha de 1 a {MAX_ATTEMPTS} tentativas no total."),
             Self::Minutes => format!("Escolha um prazo de 1 a {MAX_MINUTES} minutos."),
             Self::Shape => "Um Ralph é a tarefa, um agente que altera arquivos e um teste que \
@@ -261,6 +274,60 @@ impl Flow {
 
     pub fn next_id(&self) -> StepId {
         self.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    /// Só percorre uma sequência inequívoca, sem atravessar divisões nem junções.
+    /// Devoluções não são predecessoras: elas retomam uma conversa já existente.
+    pub fn conversation_sources(&self, id: StepId) -> Vec<StepId> {
+        let Some(target) = self.step(id).filter(|s| s.kind == Kind::Agent) else {
+            return vec![];
+        };
+        let mut found = vec![];
+        let mut seen = BTreeSet::from([id]);
+        let mut at = id;
+        loop {
+            let parents: Vec<_> = self
+                .steps
+                .iter()
+                .flat_map(|s| {
+                    s.live_links()
+                        .filter(move |(exit, targets)| *exit != Exit::No && targets.contains(&at))
+                        .map(move |(_, targets)| (s, targets.len()))
+                })
+                .collect();
+            let [(parent, 1)] = parents.as_slice() else { break };
+            if !seen.insert(parent.id) || matches!(parent.kind, Kind::Start | Kind::Join) {
+                break;
+            }
+            if parent.kind == Kind::Agent
+                && parent.harness == target.harness
+                && parent.model.trim() == target.model.trim()
+            {
+                found.push(parent.id);
+            }
+            at = parent.id;
+        }
+        found
+    }
+
+    pub fn conversation_root(&self, id: StepId) -> StepId {
+        let mut at = id;
+        let mut seen = BTreeSet::new();
+        while seen.insert(at) {
+            let Some(from) = self.step(at).and_then(|s| s.conversation_from) else { break };
+            at = from;
+        }
+        at
+    }
+
+    pub fn conversation_label(&self, step: &Step) -> String {
+        match step.conversation_from {
+            Some(from) => format!(
+                "Continua de {}",
+                self.step(from).map_or("etapa removida", |s| s.name.as_str())
+            ),
+            None => "Nova conversa".into(),
+        }
     }
 
     /// Percorre o fluxo uma vez e diz em que caminho cada etapa roda. Cada divisão
@@ -316,6 +383,11 @@ impl Flow {
         out.problems.extend(crossed.into_iter().map(Problem::Crossed));
         out.problems.extend(self.endless(&out.lanes).map(Problem::Endless));
         for s in &self.steps {
+            if let Some(from) = s.conversation_from {
+                if !self.conversation_sources(s.id).contains(&from) {
+                    out.problems.push(Problem::Conversation(s.id));
+                }
+            }
             if s.kind == Kind::Command && s.text.trim().is_empty() && out.lanes.contains_key(&s.id)
             {
                 out.problems.push(Problem::NoText(s.id));
@@ -626,6 +698,7 @@ impl Flow {
 pub const HEAD: f32 = 52.;
 pub const TEXT: f32 = 44.;
 pub const SKILLS: f32 = 26.;
+pub const CONVERSATION: f32 = 26.;
 pub const EXIT: f32 = 30.;
 
 /// O texto mostrado no cartão; em Juntar ele explica o conflito.
@@ -640,6 +713,9 @@ pub fn height(step: &Step) -> f32 {
 /// Centro da saída, medido do topo da etapa.
 pub fn exit_y(step: &Step, index: usize) -> f32 {
     let mut y = HEAD;
+    if step.kind == Kind::Agent {
+        y += CONVERSATION;
+    }
     if shows_text(step) {
         y += TEXT;
     }
@@ -996,6 +1072,66 @@ mod tests {
             let text = serde_json::to_string(&f).unwrap();
             assert_eq!(serde_json::from_str::<Flow>(&text).unwrap(), f);
         }
+    }
+
+    #[test]
+    fn conversations_survive_json_and_old_steps_start_separately() {
+        let mut f = agent_flows().remove(1);
+        f.step_mut(3).unwrap().conversation_from = Some(2);
+        f.step_mut(4).unwrap().conversation_from = Some(3);
+        assert_eq!(f.blocker(), None);
+        assert_eq!(f.conversation_root(4), 2);
+        assert_eq!(f.conversation_root(5), 5, "a revisão continua independente");
+        let mut value = serde_json::to_value(&f).unwrap();
+        assert_eq!(serde_json::from_value::<Flow>(value.clone()).unwrap(), f);
+        for s in value["steps"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("conversation_from");
+        }
+        let old: Flow = serde_json::from_value(value).unwrap();
+        assert!(old.steps.iter().all(|s| s.conversation_from.is_none()));
+    }
+
+    #[test]
+    fn conversations_require_matching_agents_models_and_existing_sources() {
+        let mut f = agent_flows().remove(1);
+        f.step_mut(3).unwrap().conversation_from = Some(2);
+        f.step_mut(2).unwrap().model = "outro".into();
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)));
+        f.step_mut(2).unwrap().model.clear();
+        f.step_mut(2).unwrap().harness = "codex".into();
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)));
+        f.step_mut(2).unwrap().harness = "claude".into();
+        assert_eq!(f.blocker(), None);
+        f.step_mut(3).unwrap().conversation_from = Some(4);
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)), "não vem do futuro");
+        f.step_mut(3).unwrap().conversation_from = Some(3);
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)), "não pode apontar para si");
+        f.step_mut(3).unwrap().conversation_from = Some(2);
+        f.remove(2);
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)), "não perde a escolha em silêncio");
+    }
+
+    #[test]
+    fn conversations_cross_commands_but_not_parallel_boundaries() {
+        let mut f = agent_flows().remove(1);
+        f.step_mut(3).unwrap().kind = Kind::Command;
+        f.step_mut(3).unwrap().text = "cargo test".into();
+        f.step_mut(3).unwrap().links = [(Exit::Ok, vec![4])].into();
+        assert!(f.conversation_sources(4).contains(&2));
+        f.step_mut(4).unwrap().conversation_from = Some(2);
+        assert_eq!(f.blocker(), None);
+
+        let mut split = Flow::empty("Paralelo");
+        let a = split.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        let b = split.add(Kind::Agent, Some((a, Exit::Next)), None).unwrap();
+        let c = split.add(Kind::Agent, Some((a, Exit::Next)), None).unwrap();
+        let join = split.close_split(b).unwrap();
+        let after = split.add(Kind::Agent, Some((join, Exit::Next)), None).unwrap();
+        assert!(split.conversation_sources(b).is_empty());
+        assert!(split.conversation_sources(c).is_empty());
+        assert!(split.conversation_sources(after).is_empty());
+        split.step_mut(c).unwrap().conversation_from = Some(b);
+        assert!(split.analyze().problems.contains(&Problem::Conversation(c)));
     }
 
     #[test]

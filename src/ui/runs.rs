@@ -799,7 +799,12 @@ impl Workspace {
 
     fn step_tab(&self, task: i64, step: StepId) -> Option<(usize, &Tab)> {
         let set = self.terminals.get(&task)?;
-        set.tabs.iter().enumerate().find(|(_, t)| t.step == Some(step))
+        let flow = &self.runs.get(&task)?.run.flow;
+        let root = flow.conversation_root(step);
+        set.tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.step.is_some_and(|s| flow.conversation_root(s) == root))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -828,6 +833,16 @@ impl Workspace {
             anyhow::bail!("a pasta {} não existe mais", dir.display());
         }
         notice::prepare(&dir, step, round)?;
+        // A aba pertence à conversa; o dono atual recebe eventos, perguntas e saídas.
+        // Uma mudança de etapa precisa das instruções completas, não só do resumo.
+        let existing = self.step_tab(task, step).map(|(index, tab)| (index, tab.step));
+        let changed = existing.is_some_and(|(_, owner)| owner != Some(step));
+        if let Some((index, _)) = existing {
+            if let Some(set) = self.terminals.get_mut(&task) {
+                set.tabs[index].step = Some(step);
+                set.tabs[index].label = def.name.clone().into();
+            }
+        }
         let open = self.step_tab(task, step).is_some_and(|(_, tab)| {
             let view = tab.view.read(cx);
             // Trocar o terminal apagaria o que a pessoa escreveu ou a pergunta que ela vê:
@@ -840,11 +855,25 @@ impl Workspace {
             live.asked.insert(step, now);
             live.outbox.remove(&step);
             if open {
-                live.outbox.insert(step, Letter { text: follow, force, since: now });
+                live.outbox.insert(
+                    step,
+                    Letter { text: if changed { fresh } else { follow }, force, since: now },
+                );
                 return Ok(());
             }
         }
         let h = self.harness(&def.harness).allowing(&notice::command_path(&dir, step));
+        if def.conversation_from.is_some() {
+            self.say(
+                format!(
+                    "“{}” começou uma conversa nova: o terminal anterior não está aberto. \
+                 A tarefa e o resumo foram incluídos.",
+                    def.name
+                ),
+                false,
+                cx,
+            );
+        }
         let model = Some(def.model.trim()).filter(|m| !m.is_empty());
         let launch = Launch {
             program: harness::expand_home(&h.command).to_string_lossy().into_owned(),
@@ -950,7 +979,9 @@ impl Workspace {
         cx.notify();
         let Status::Exited(code) = status else { return };
         // O terminal pode já ter sido trocado por outro da mesma etapa.
-        let Some((_, tab)) = self.step_tab(task, step).filter(|(_, t)| t.view.entity_id() == view)
+        let Some((_, tab)) = self
+            .step_tab(task, step)
+            .filter(|(_, t)| t.step == Some(step) && t.view.entity_id() == view)
         else {
             return;
         };
@@ -1825,3 +1856,7 @@ fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)
         State::Working => (text(), true, "trabalhando".into()),
     })
 }
+
+#[cfg(test)]
+#[path = "conversation_tests.rs"]
+mod conversation_tests;

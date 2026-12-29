@@ -10,7 +10,7 @@ A sua branch é a **branch de integração**. Confira que é uma `enxame/...`; s
 
 ## 2. Distribua
 
-Cada tarefa livre vai para um fluxo do Enxame, mesmo a pequena: ele abre um agente por etapa, só avança quando cada uma termina e põe outro agente para conferir. A pessoa acompanha tudo na barra lateral. O seu trabalho é escolher, juntar e consertar o que a junção pedir.
+Cada tarefa livre vai para um fluxo do Enxame, mesmo a pequena: ele só avança quando cada etapa termina. No editor de Fluxos, a pessoa escolhe se cada etapa abre uma conversa nova ou continua a de uma etapa anterior. Prefira continuar a conversa entre atividades dependentes, como reproduzir e corrigir, e uma conversa nova para revisão independente. A pessoa acompanha tudo na barra lateral. O seu trabalho é escolher, juntar e consertar o que a junção pedir.
 
 ```bash
 enxame fluxos

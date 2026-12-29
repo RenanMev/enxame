@@ -911,6 +911,28 @@ impl Workspace {
         };
         let agent = def.kind == Kind::Agent;
         let uses_agent = agent || def.kind == Kind::Join;
+        let sources = e.flow.conversation_sources(id);
+        let conversations =
+            std::iter::once(None).chain(sources.iter().copied().map(Some)).map(|from| {
+                let label = from.map_or_else(
+                    || "Nova conversa".to_string(),
+                    |source| {
+                        format!(
+                            "Continuar de {}",
+                            e.flow.step(source).map_or("", |s| s.name.as_str())
+                        )
+                    },
+                );
+                chip(
+                    SharedString::from(format!("conversa-{from:?}")),
+                    def.conversation_from == from,
+                )
+                .max_w(px(PANEL - 32.))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(cx.listener(move |t, _, w, cx| {
+                    t.set_step(id, None, w, cx, |s| s.conversation_from = from);
+                }))
+            });
         let harnesses = self.harnesses.iter().map(|h| {
             let (on, installed) = (h.id == def.harness, self.is_installed(&h.id));
             let harness = h.id.clone();
@@ -1092,6 +1114,28 @@ impl Workspace {
                 })
                 .when(agent, |d| {
                     d.child(block(
+                        "Conversa",
+                        div().flex().flex_col().gap(px(8.))
+                            .child(div().flex().flex_wrap().gap(px(6.)).children(conversations))
+                            .child(div().text_size(px(12.)).text_color(muted()).child(
+                                "Continuar mantém o histórico no mesmo terminal. Só aparecem etapas \
+                                 anteriores no mesmo caminho, com o mesmo agente e modelo. Se o \
+                                 terminal fechar, uma conversa nova recebe a tarefa e o resumo."
+                            ))
+                            .when(def.review && def.conversation_from.is_some(), |d| {
+                                d.child(div().text_size(px(12.)).text_color(coral()).child(
+                                    "Esta revisão compartilha o histórico de quem fez o trabalho. \
+                                     Escolha Nova conversa para uma revisão independente."
+                                ))
+                            })
+                            .when(def.conversation_from.is_some_and(|s| !sources.contains(&s)), |d| {
+                                d.child(div().text_size(px(12.)).text_color(coral()).child(
+                                    "A etapa escolhida não é mais compatível. Escolha outra conversa."
+                                ))
+                            })
+                            .into_any_element(),
+                    ))
+                    .child(block(
                         "Skills, na ordem de uso",
                         div()
                             .flex()
