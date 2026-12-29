@@ -48,6 +48,7 @@ actions!(
         NewTask,
         AddProject,
         NewShell,
+        StartRalph,
         CloseTab,
         NextTab,
         PreviousTab,

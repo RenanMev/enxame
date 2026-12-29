@@ -131,3 +131,187 @@ fn a_missing_folder_offers_no_way_around(cx: &mut TestAppContext) {
     assert!(w.cx.debug_bounds("continuar-fluxo").is_none());
     assert_eq!((progress(&mut w), lab.log().len()), (Progress::Paused, 0));
 }
+
+/// Percurso público: o shell fica à frente, a prévia não dispara nada e o agente
+/// simulado entrega o aviso pelo mesmo arquivo que um agente real usa.
+fn quick_lab<'a>(
+    command: &str,
+    attempts: &str,
+    cx: &'a mut TestAppContext,
+) -> (Home, Window<'a>, PathBuf) {
+    let home = Home::new();
+    let project = home.folder("loja");
+    repo(&project);
+    home.task(&project, &project, harness::TERMINAL);
+    let program = home.folder("bin").join("claude");
+    let script = "#!/bin/sh\nmkdir -p .enxame\nn=$(cat .enxame/round 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > .enxame/round\nprintf '{\"outcome\":\"ok\",\"summary\":\"Conferido pelo agente simulado\"}' > .enxame/aviso-2-$n.json\nexec sleep 60\n";
+    let done = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""])
+        .arg(&program)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(done.success());
+    std::fs::write(
+        home.folder("config").join("harnesses.json"),
+        serde_json::json!([{"id":"claude","command":program}]).to_string(),
+    )
+    .unwrap();
+    let mut w = home.open(cx);
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.select_task(1, window, cx);
+        })
+    });
+    spin(&mut w, |ws, cx| ws.terminals[&1].tabs[0].view.read(cx).text(0).contains("cwd="));
+    w.cx.simulate_input("rascunho");
+    spin(&mut w, |ws, cx| ws.terminals[&1].tabs[0].view.read(cx).text(0).contains("rascunho"));
+    w.click("novo-ralph");
+    spin(
+        &mut w,
+        |ws, _| matches!(&ws.modal,Some(super::modals::Modal::NewTask(f)) if !f.checking && f.shown_base().is_some()),
+    );
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            let Some(super::modals::Modal::NewTask(f)) = &mut ws.modal else { panic!() };
+            f.prompt.update(cx, |p, cx| p.set_value("Corrigir frete", window, cx));
+            f.author_name.update(cx, |p, cx| p.set_value("Teste", window, cx));
+            f.author_email.update(cx, |p, cx| p.set_value("teste@example.com", window, cx));
+            let r = f.ralph.as_mut().unwrap();
+            r.command.update(cx, |p, cx| p.set_value(command, window, cx));
+            r.attempts.update(cx, |p, cx| p.set_value(attempts, window, cx));
+        })
+    });
+    (home, w, project)
+}
+
+fn spin(w: &mut Window, done: impl Fn(&super::workspace::Workspace, &gpui::App) -> bool) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    loop {
+        w.cx.run_until_parked();
+        if w.read(&done) {
+            return;
+        }
+        assert!(
+            Instant::now() < limit,
+            "condição não ocorreu: {:?}",
+            w.read(|ws, _| (
+                ws.toast.as_ref().map(|t| t.text.clone()),
+                ws.runs.values().map(|l| l.run.clone()).collect::<Vec<_>>(),
+                match &ws.modal {
+                    Some(super::modals::Modal::NewTask(f)) => f.error.clone(),
+                    _ => None,
+                }
+            ))
+        );
+        w.cx.executor().advance_clock(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn quick_ralph_previews_runs_twice_and_keeps_the_shell_draft(cx: &mut TestAppContext) {
+    let (home,mut w,_)=quick_lab("n=$(cat .enxame/tests 2>/dev/null || echo 0); n=$((n+1)); echo $n > .enxame/tests; echo SEG$((40+2)); test $n -eq 2","3",cx);
+    w.click("conferir-ralph");
+    assert_eq!(home.store().tasks().unwrap().len(), 1, "prévia não inicia agente");
+    w.click("conferir-ralph");
+    spin(&mut w, |ws, _| ws.runs.values().any(|l| l.run.progress == Progress::Finished));
+    let id = w.read(|ws, _| *ws.runs.keys().next().unwrap());
+    let run = w.read(|ws, _| ws.runs[&id].run.clone());
+    assert_eq!(
+        run.tests.iter().map(|t| (t.attempt, t.passed)).collect::<Vec<_>>(),
+        [(1, false), (2, true)]
+    );
+    assert!(!run.record().contains("SEG42"));
+    assert_eq!(w.read(|ws, _| ws.active), Some(1));
+    assert!(w.read(|ws, cx| ws.terminals[&1].tabs[0].view.read(cx).has_draft()));
+    w.click("aba-ralph");
+    w.click("registro-ralph");
+    assert!(w.read(|ws,_|matches!(&ws.modal,Some(super::modals::Modal::Record(s)) if s.contains("Teste passou")&&!s.contains("SEG42"))));
+    w.keys("escape");
+    w.click("voltar-shell");
+    assert_eq!(w.read(|ws, _| ws.active), Some(1));
+    assert!(w.read(|ws, cx| ws.terminals[&1].tabs[0].view.read(cx).has_draft()));
+}
+
+#[gpui::test]
+fn quick_ralph_limit_one_preserves_work_and_names_the_cause(cx: &mut TestAppContext) {
+    let (_home, mut w, _) =
+        quick_lab("echo SEG$((40+2)); echo trabalho > .enxame/feito; exit 1", "1", cx);
+    w.click("conferir-ralph");
+    w.click("conferir-ralph");
+    spin(&mut w, |ws, _| ws.runs.values().any(|l| l.run.cause().is_some()));
+    let run = w.read(|ws, _| ws.runs.values().next().unwrap().run.clone());
+    assert_eq!(run.cause(), Some(crate::flow::engine::Cause::Attempts));
+    assert_eq!(run.tests.len(), 1);
+    assert!(run.places.values().next().unwrap().dir.join(".enxame/feito").exists());
+    assert!(!run.record().contains("SEG42"));
+}
+
+#[gpui::test]
+fn quick_ralph_rejects_invalid_settings_and_reconfirms_edits(cx: &mut TestAppContext) {
+    let (home, mut w, _) = quick_lab("true", "0", cx);
+    w.click("conferir-ralph");
+    assert!(w.read(
+        |ws, _| matches!(&ws.modal,Some(super::modals::Modal::NewTask(f)) if f.error.is_some())
+    ));
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            if let Some(super::modals::Modal::NewTask(f)) = &mut ws.modal {
+                f.ralph.as_ref().unwrap().attempts.update(cx, |i, cx| i.set_value("1", window, cx));
+            }
+        })
+    });
+    w.click("conferir-ralph");
+    w.cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            if let Some(super::modals::Modal::NewTask(f)) = &mut ws.modal {
+                f.ralph
+                    .as_ref()
+                    .unwrap()
+                    .command
+                    .update(cx, |i, cx| i.set_value("false", window, cx));
+            }
+        })
+    });
+    w.click("conferir-ralph");
+    assert_eq!(home.store().tasks().unwrap().len(), 1, "alteração exige conferir de novo");
+}
+
+#[gpui::test]
+fn quick_ralph_keeps_a_test_result_received_while_paused(cx: &mut TestAppContext) {
+    let (_home,mut w,_)=quick_lab("echo tentativa >> .enxame/conta; touch .enxame/iniciou; while [ ! -f .enxame/soltar ]; do sleep 0.02; done; echo SEG$((40+2)); true","3",cx);
+    w.click("conferir-ralph");
+    w.click("conferir-ralph");
+    spin(&mut w, |ws, _| {
+        ws.runs
+            .values()
+            .any(|l| l.run.places.values().any(|p| p.dir.join(".enxame/iniciou").exists()))
+    });
+    let (id, dir) = w.read(|ws, _| {
+        let (&id, l) = ws.runs.iter().next().unwrap();
+        (id, l.run.places.values().next().unwrap().dir.clone())
+    });
+    w.click("aba-ralph");
+    w.click("pausar-ralph");
+    let before = w.read(|ws, _| ws.runs[&id].run.spent_ms);
+    std::fs::write(dir.join(".enxame/soltar"), "").unwrap();
+    spin(&mut w, |ws, cx| {
+        ws.terminals[&id].tabs.iter().any(|t| {
+            t.step == Some(3) && matches!(t.view.read(cx).status(), crate::term::Status::Exited(0))
+        })
+    });
+    assert_eq!(w.read(|ws, _| ws.runs[&id].run.progress), Progress::Paused);
+    assert!(w.read(|ws, _| ws.runs[&id].run.tests.is_empty()));
+    assert_eq!(w.read(|ws, _| ws.runs[&id].run.spent_ms), before);
+    w.click("retomar-fluxo");
+    spin(&mut w, |ws, _| ws.runs[&id].run.progress == Progress::Finished);
+    let run = w.read(|ws, _| ws.runs[&id].run.clone());
+    assert_eq!(run.tests.len(), 1);
+    assert_eq!(run.attempt(), Some((1, 3)));
+    assert_eq!(std::fs::read_to_string(dir.join(".enxame/conta")).unwrap(), "tentativa\n");
+    assert!(!run.record().contains("SEG42"));
+}

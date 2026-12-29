@@ -32,6 +32,7 @@ use crate::{
 
 pub enum Modal {
     NewTask(NewTaskForm),
+    Record(String),
     AddProject(ProjectForm),
     /// `lost` é `None` enquanto confere o que se perderia.
     RemoveTask {
@@ -70,6 +71,7 @@ pub struct NewTaskForm {
     pub harness: String,
     /// Em vez de um agente só, um fluxo inteiro.
     pub flow: Option<i64>,
+    pub ralph: Option<QuickRalph>,
     /// Comandos que preparam cada cópia do projeto, um por linha; só os fluxos usam.
     pub setup: Entity<TextareaState>,
     /// O remoto do projeto, para a revisão do preparo. `None` enquanto não foi lido.
@@ -99,10 +101,22 @@ pub struct NewTaskForm {
     _subs: [Subscription; 3],
 }
 
+pub struct QuickRalph {
+    pub command: Entity<InputState>,
+    pub attempts: Entity<InputState>,
+    pub minutes: Entity<InputState>,
+    pub confirmed: Option<String>,
+    _subs: Vec<Subscription>,
+}
+
 impl NewTaskForm {
     /// Se abrir agora criaria uma cópia do projeto.
     pub fn isolates(&self) -> bool {
-        self.can_isolate && (self.flow.is_some() || self.worktree || self.extra.count() > 1)
+        self.can_isolate
+            && (self.flow.is_some()
+                || self.ralph.is_some()
+                || self.worktree
+                || self.extra.count() > 1)
     }
 
     /// O commit que está na tela.
@@ -215,6 +229,7 @@ impl Workspace {
         let author_email = plain("Seu e-mail", cx);
         let form = NewTaskForm {
             flow: None,
+            ralph: None,
             setup,
             origin: None,
             approved: None,
@@ -243,6 +258,223 @@ impl Workspace {
         self.choose_harness(harness, window, cx);
         self.choose_project(project, window, cx);
         name.update(cx, |n, cx| n.focus(window, cx));
+    }
+
+    pub fn open_ralph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_task(None, window, cx);
+        let candidate = self
+            .harnesses
+            .iter()
+            .find(|h| self.is_installed(&h.id) && !h.own_loop)
+            .map(|h| h.id.clone());
+        let field = |value: &str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).default_value(value))
+        };
+        let quick = QuickRalph {
+            command: field("", window, cx),
+            attempts: field("3", window, cx),
+            minutes: field("60", window, cx),
+            confirmed: None,
+            _subs: vec![],
+        };
+        if let Some(Modal::NewTask(form)) = &mut self.modal {
+            form.ralph = Some(quick);
+            form.harness = candidate.unwrap_or_default();
+            form.prompt.update(cx, |p, cx| p.focus(window, cx));
+            let quick = form.ralph.as_mut().unwrap();
+            let fields = [
+                &quick.command,
+                &quick.attempts,
+                &quick.minutes,
+                &form.name,
+                &form.author_name,
+                &form.author_email,
+            ];
+            quick._subs = fields
+                .into_iter()
+                .map(|field| {
+                    cx.subscribe_in(field, window, |_, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                })
+                .collect();
+            quick._subs.push(cx.subscribe_in(
+                &form.prompt,
+                window,
+                |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        cx.notify();
+    }
+
+    fn ralph_fingerprint(&self, form: &NewTaskForm, cx: &gpui::App) -> String {
+        let r = form.ralph.as_ref().unwrap();
+        format!(
+            "{:?}",
+            (
+                form.project,
+                &form.harness,
+                form.shown_base(),
+                form.prompt.read(cx).value(),
+                form.name.read(cx).value(),
+                r.command.read(cx).value(),
+                r.attempts.read(cx).value(),
+                r.minutes.read(cx).value(),
+                form.setup.read(cx).value(),
+                form.author_name.read(cx).value(),
+                form.author_email.read(cx).value()
+            )
+        )
+    }
+
+    fn submit_ralph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::NewTask(form)) = &self.modal else { return };
+        if form.busy || form.checking || form.waits_for_base() {
+            return;
+        }
+        let Some(r) = &form.ralph else { return };
+        let request = form.prompt.read(cx).value().trim().to_string();
+        let command = r.command.read(cx).value().trim().to_string();
+        let attempts = r.attempts.read(cx).value().parse::<u32>().unwrap_or(0);
+        let minutes = r.minutes.read(cx).value().parse::<u32>().unwrap_or(0);
+        let flow = crate::flow::model::ralph_with(&form.harness, &command, attempts, minutes);
+        let author = (
+            form.author_name.read(cx).value().trim().to_string(),
+            form.author_email.read(cx).value().trim().to_string(),
+        );
+        let error = flow.refuses(&request).or_else(|| {
+            if command.is_empty() {
+                Some("Diga o comando de teste.".into())
+            } else if !form.can_isolate {
+                Some("O Ralph precisa de um projeto com git e pelo menos um commit.".into())
+            } else if !self.is_installed(&form.harness)
+                || form.harness.is_empty()
+                || form.harness == harness::TERMINAL
+            {
+                Some("Escolha um agente instalado.".into())
+            } else if self.setup_unapproved(form, cx) {
+                Some("Revise e aprove o preparo antes de começar.".into())
+            } else if form.needs_author && (author.0.is_empty() || !author.1.contains('@')) {
+                Some("Diga o nome e o e-mail que assinam os commits.".into())
+            } else {
+                flow.rival_loop(|id| self.harness(id))
+            }
+        });
+        let stamp = self.ralph_fingerprint(form, cx);
+        let confirmed = r.confirmed.as_ref() == Some(&stamp);
+        let (project, name, base, cancel, setup, needs_author) = (
+            form.project,
+            form.name.read(cx).value().trim().to_string(),
+            form.shown_base(),
+            form.cancel.clone(),
+            form.setup.read(cx).value().trim().to_string(),
+            form.needs_author,
+        );
+        if let Some(Modal::NewTask(form)) = &mut self.modal {
+            form.error = error.clone().map(Into::into);
+            if error.is_none() {
+                form.ralph.as_mut().unwrap().confirmed = Some(stamp);
+                form.busy = confirmed;
+            }
+        }
+        cx.notify();
+        if error.is_some() || !confirmed {
+            return;
+        }
+        let Some(base) = base else { return };
+        if let Err(e) = self.store.set_setup(project, &setup) {
+            self.new_task_failed(format!("Não consegui salvar: {e:#}"), cx);
+            return;
+        }
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project) {
+            p.setup = setup;
+        }
+        self.start_flow_task(
+            project,
+            flow,
+            request,
+            name,
+            needs_author.then_some(author),
+            base,
+            cancel,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    fn render_quick_ralph(&self, form: &NewTaskForm, cx: &mut Context<Self>) -> AnyElement {
+        let r = form.ralph.as_ref().unwrap();
+        let confirmed = r.confirmed.as_ref() == Some(&self.ralph_fingerprint(form, cx));
+        let agents = self
+            .harnesses
+            .iter()
+            .filter(|h| self.is_installed(&h.id) && !h.own_loop)
+            .map(|h| {
+                let id = h.id.clone();
+                chip(SharedString::from(format!("ralph-agente-{id}")), form.harness == id)
+                    .child(h.name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(Modal::NewTask(f)) = &mut this.modal {
+                            f.harness = id.clone();
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let fields = div().id("campos-ralph").max_h(px(420.)).overflow_y_scroll().flex().flex_col().gap(px(10.))
+            .child(heading("Começar Ralph"))
+            .child(hint("O shell continua aberto. O agente trabalha numa cópia própria e repete até o teste passar ou atingir o limite."))
+            .child(line_of("Objetivo","obrigatório",Textarea::new(&form.prompt).h(px(64.))))
+            .child(line_of("Agente","",options(agents)))
+            .child(line_of("Teste","comando no shell",Input::new(&r.command)))
+            .child(line_of("Tentativas","1 a 20",Input::new(&r.attempts)))
+            .child(line_of("Prazo","minutos, 1 a 1440",Input::new(&r.minutes)))
+            .child(line_of("Nome","opcional",Input::new(&form.name)))
+            .child(line_of("Base","",render_base(form)))
+            .child(div().text_size(px(12.)).text_color(muted()).child(format!("Cópia: .enxame/{} · branch enxame/{} (o Git escolhe um sufixo se já existir)",git::slug(&task_title(form.name.read(cx).value().as_ref(),form.prompt.read(cx).value().as_ref(),"Ralph")),git::slug(&task_title(form.name.read(cx).value().as_ref(),form.prompt.read(cx).value().as_ref(),"Ralph")))))
+            .child(line_of("Preparo","opcional",Textarea::new(&form.setup).h(px(48.))))
+            .child(self.render_setup_review(form,cx))
+            .when(form.needs_author,|d|d.child(line_of("Autor","",Input::new(&form.author_name))).child(line_of("E-mail","",Input::new(&form.author_email))))
+            .when(confirmed,|d|d.child(div().child(heading("Confira antes de iniciar")).child(format!("Agente: {}\nTeste: {}\nTentativas: {} · prazo: {} min\nBase: {}",form.harness,r.command.read(cx).value(),r.attempts.read(cx).value(),r.minutes.read(cx).value(),form.shown_base().unwrap_or_default()))))
+            .children(form.error.clone().map(error_line))
+;
+        div()
+            .p(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(fields)
+            .child(
+                footer()
+                    .justify_end()
+                    .child(quiet(
+                        "cancelar",
+                        "Cancelar",
+                        cx.listener(|this, _, w, cx| this.close_modal(w, cx)),
+                    ))
+                    .child(
+                        primary(
+                            "conferir-ralph",
+                            if form.busy {
+                                "Abrindo…"
+                            } else if confirmed {
+                                "Iniciar Ralph"
+                            } else {
+                                "Conferir comando e base"
+                            },
+                            cx.listener(|this, _, w, cx| this.submit(w, cx)),
+                        )
+                        .debug_selector(|| "conferir-ralph".into()),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub fn open_new_task_with_flow(
@@ -628,6 +860,10 @@ impl Workspace {
         if self.submit_extra(window, cx) {
             return;
         }
+        if matches!(&self.modal, Some(Modal::NewTask(f)) if f.ralph.is_some()) {
+            self.submit_ralph(window, cx);
+            return;
+        }
         if matches!(&self.modal, Some(Modal::NewTask(f)) if f.flow.is_some()) {
             self.submit_flow(window, cx);
             return;
@@ -723,6 +959,15 @@ impl Workspace {
     pub fn render_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (width, top, body) = match self.modal.as_ref()? {
             Modal::NewTask(form) => (560., 96., self.render_new_task(form, cx)),
+            Modal::Record(text) => (
+                640.,
+                72.,
+                div()
+                    .p(px(24.))
+                    .child(heading("Registro do Ralph"))
+                    .child(div().mt(px(12.)).whitespace_normal().child(text.clone()))
+                    .into_any_element(),
+            ),
             Modal::AddProject(form) => (480., 160., self.render_add_project(form, cx)),
             Modal::RemoveTask { id, lost, busy } => {
                 (440., 200., self.render_remove_task(*id, lost.as_ref(), *busy, cx))
@@ -797,6 +1042,9 @@ impl Workspace {
     }
 
     fn render_new_task(&self, form: &NewTaskForm, cx: &mut Context<Self>) -> AnyElement {
+        if form.ralph.is_some() {
+            return self.render_quick_ralph(form, cx);
+        }
         if let Some(picker) = &form.extra.issues {
             return self.render_issues(form.project, true, picker, cx);
         }

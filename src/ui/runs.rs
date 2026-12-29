@@ -110,6 +110,8 @@ pub struct LiveRun {
     cancelling: bool,
     /// O último chamado de cada etapa.
     calls: HashMap<StepId, term::Event>,
+    deferred: Vec<Event>,
+    pub return_to: Option<i64>,
     /// Quando o fluxo pausou ou terminou.
     stopped: term::Event,
     /// A pasta, o git e os processos estão sendo conferidos antes de retomar.
@@ -141,6 +143,8 @@ impl LiveRun {
         let now = Instant::now();
         Self {
             // As etapas que já chamavam antes de o app fechar.
+            deferred: vec![],
+            return_to: None,
             calls: run.needs().map(|(id, _)| (id, term::Event::new(now))).collect(),
             stopped: term::Event::new(now),
             token: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -274,6 +278,23 @@ impl Workspace {
         let Some(flow) = self.flows.iter().find(|f| f.id == flow).map(|f| f.flow.clone()) else {
             return;
         };
+        self.start_flow_task(project, flow, request, name, author, base, cancel, false, window, cx);
+    }
+
+    pub fn start_flow_task(
+        &mut self,
+        project: i64,
+        flow: crate::flow::model::Flow,
+        request: String,
+        name: String,
+        author: Option<(String, String)>,
+        base: String,
+        cancel: git::Cancel,
+        background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let return_to = self.active;
         let Some(site) = self.site(project) else { return };
         let title = task_title(&name, &request, &flow.name);
         let title2 = title.clone();
@@ -322,7 +343,12 @@ impl Workspace {
                         this.link_started(id, cx);
                         this.close_busy_modal();
                         this.begin_run(id, Run::new(flow, request, place), window, cx);
-                        this.select_task(id, window, cx);
+                        if background {
+                            this.runs.get_mut(&id).unwrap().return_to = return_to;
+                            this.focus_terminal(window, cx);
+                        } else {
+                            this.select_task(id, window, cx);
+                        }
                     }
                     Err(e) => this.creation_failed("Não consegui começar", e, cx),
                 }
@@ -435,7 +461,7 @@ impl Workspace {
         &mut self,
         task: i64,
         token: u64,
-        seen: Check,
+        mut seen: Check,
         accept: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -447,6 +473,15 @@ impl Workspace {
         if live.run.progress != Progress::Paused {
             return;
         }
+        // Um resultado recebido nesta sessão dispensa repetir o comando, mas não dispensa
+        // conferir a pasta e o commit.
+        seen.pending.retain(|p| {
+            !(p.trouble == recovery::Trouble::Unknown
+                && live
+                    .deferred
+                    .iter()
+                    .any(|e| matches!(e, Event::Command {step,..} if *step == p.step)))
+        });
         // Um problema novo precisa ser mostrado antes de ser aceito.
         let known = |p: &Pending| accept && p.trouble.may_skip() && live.pending.contains(p);
         if !seen.pending.iter().all(known) {
@@ -458,7 +493,23 @@ impl Workspace {
         // O tempo em pausa não entra no prazo.
         self.beat(task, window, cx);
         let Some(live) = self.runs.get_mut(&task) else { return };
-        let actions = live.run.resume(&seen.keep);
+        let mut keep = seen.keep;
+        for event in &live.deferred {
+            match event {
+                Event::Command { step, .. }
+                | Event::Notice { step, .. }
+                | Event::Closed { step, .. }
+                | Event::Failed { step, .. } => {
+                    keep.insert(*step);
+                }
+                _ => {}
+            }
+        }
+        let deferred = std::mem::take(&mut live.deferred);
+        let mut actions = live.run.resume(&keep);
+        for event in deferred {
+            actions.extend(live.run.on(event));
+        }
         self.act(task, actions, window, cx);
         self.watch_runs(window, cx);
     }
@@ -501,6 +552,7 @@ impl Workspace {
         }
         // Um pedido que ainda não foi colado não sai mais.
         live.outbox.clear();
+        live.deferred.clear();
         match self.store.save_run(task, &live.run) {
             Ok(()) => {
                 self.say("Fluxo cancelado. O trabalho e os terminais continuam aqui.", false, cx)
@@ -542,6 +594,10 @@ impl Workspace {
         // O prazo pode ter acabado entre duas rondas: ele vale antes do que chegou agora.
         self.beat(task, window, cx);
         let Some(live) = self.runs.get_mut(&task) else { return };
+        if live.run.progress == Progress::Paused && !matches!(event, Event::Clock { .. }) {
+            live.deferred.push(event);
+            return;
+        }
         let before = live.run.clone();
         let actions = live.run.on(event);
         // A ronda repete perguntas; sem mudança não há o que gravar nem desenhar.
@@ -697,6 +753,13 @@ impl Workspace {
                     return;
                 }
                 for event in events {
+                    if let Event::Notice { step, round, .. } | Event::Failed { step, round, .. } =
+                        &event
+                    {
+                        if let Some(live) = this.runs.get_mut(&task) {
+                            live.checking.remove(&(*step, *round));
+                        }
+                    }
                     this.tell(task, event, window, cx);
                 }
             })
@@ -1139,6 +1202,44 @@ impl Workspace {
     }
 
     /// As abas de um fluxo rodando: o quadro e o terminal de cada etapa.
+    pub fn quick_ralph_tabs(&self, project: i64, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut ids: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.project_id == project
+                    && self.runs.get(&t.id).is_some_and(|l| l.run.flow.name == "Ralph")
+            })
+            .map(|t| t.id)
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .map(|id| {
+                let run = &self.runs[&id].run;
+                let label = format!(
+                    "Ralph · {} · {}",
+                    run.summary_state(),
+                    ralph_line(run).unwrap_or_default()
+                );
+                tab_box(("ralph", id as u64), false)
+                    .child(label)
+                    .debug_selector(|| "aba-ralph".into())
+                    .on_click(cx.listener(move |this, _, w, cx| this.select_task(id, w, cx)))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn pause_run(&mut self, task: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.beat(task, window, cx);
+        let Some(live) = self.runs.get_mut(&task) else { return };
+        live.run.pause();
+        if let Err(e) = self.store.save_run(task, &live.run) {
+            self.say(format!("Pausei, mas não gravei: {e:#}"), true, cx);
+        }
+        cx.notify();
+    }
+
     pub fn render_flow_tabs(&self, task: i64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let live = self.runs.get(&task)?;
         let set = self.terminals.get(&task);
@@ -1183,9 +1284,11 @@ impl Workspace {
                 .items_center()
                 .gap(px(4.))
                 .child(
-                    tab_box("aba-fluxo", overview).child("Fluxo").on_click(
-                        cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
-                    ),
+                    tab_box("aba-fluxo", overview)
+                        .child(if live.run.flow.name == "Ralph" { "Ralph" } else { "Fluxo" })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
+                        ),
                 )
                 .children(tabs)
                 .child(icon_button(
@@ -1210,6 +1313,7 @@ impl Workspace {
                     .size_full()
                     .flex()
                     .flex_col()
+                    .child(self.render_ralph_controls(task, live, cx))
                     .child(div().flex_1().min_h_0().child(view))
                     .children(self.render_command_bar(tab, cx))
                     .into_any_element()
@@ -1257,6 +1361,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .child(self.render_ralph_controls(task, live, cx))
             .when(live.run.progress == Progress::Paused, |d| {
                 d.child(self.render_paused(task, live, cx))
             })
@@ -1277,6 +1382,76 @@ impl Workspace {
                     .child(self.render_run_panel(task, live, cx)),
             )
             .into_any_element()
+    }
+
+    fn render_ralph_controls(
+        &self,
+        task: i64,
+        live: &LiveRun,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        if live.run.flow.name != "Ralph" {
+            return div();
+        }
+        let status = format!(
+            "{} · {}{}",
+            live.run.summary_state(),
+            ralph_line(&live.run).unwrap_or_default(),
+            live.run.cause().map(|c| format!(" · {}", c.label())).unwrap_or_default()
+        );
+        let back = live.return_to.filter(|id| self.task(*id).is_some());
+        div()
+            .flex_none()
+            .p(px(8.))
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(div().debug_selector(|| "estado-ralph".into()).child(status))
+            .when(live.run.progress == Progress::Running, |d| {
+                d.child(
+                    secondary(
+                        "pausar-ralph",
+                        "Pausar",
+                        cx.listener(move |this, _, w, cx| this.pause_run(task, w, cx)),
+                    )
+                    .debug_selector(|| "pausar-ralph".into()),
+                )
+            })
+            .child(
+                secondary(
+                    "registro-ralph",
+                    "Abrir registro",
+                    cx.listener(move |this, _, w, cx| {
+                        if let Some(live) = this.runs.get(&task) {
+                            let record = live.run.record();
+                            this.open_modal(super::modals::Modal::Record(record), w, cx);
+                        }
+                    }),
+                )
+                .debug_selector(|| "registro-ralph".into()),
+            )
+            .children((!live.overview).then(|| self.render_cancel(task, live, cx)).flatten())
+            .children(
+                (matches!(live.run.progress, Progress::Paused | Progress::Cancelled)
+                    && (!self.open_steps(task, cx).is_empty()
+                        || live.run.steps.values().any(|s| {
+                            s.dispatch
+                                .as_ref()
+                                .and_then(|d| d.process.as_ref())
+                                .is_some_and(|p| p.alive())
+                        })))
+                .then_some("Há programas ainda rodando; eles não foram encerrados."),
+            )
+            .when_some(back, |d, id| {
+                d.child(
+                    secondary(
+                        "voltar-shell",
+                        "Voltar ao shell",
+                        cx.listener(move |this, _, w, cx| this.select_task(id, w, cx)),
+                    )
+                    .debug_selector(|| "voltar-shell".into()),
+                )
+            })
     }
 
     /// A faixa do fluxo parado: o que impede de continuar, a última falha e o saldo.
@@ -1300,8 +1475,7 @@ impl Workspace {
             let text = if live.looking {
                 "Conferindo a pasta, o git e os processos…"
             } else {
-                "O fluxo está pausado. Ao retomar, confiro a pasta e o git, e as etapas que \
-                 estavam no meio continuam na mesma tentativa."
+                "O fluxo está pausado: novos disparos estão suspensos. Programas já abertos podem continuar rodando. Ao retomar, confiro a pasta e o git e mantenho a tentativa."
             };
             return area
                 .flex()
@@ -1631,7 +1805,7 @@ fn state_look(live: &LiveRun, step: StepId) -> Option<(Hsla, bool, SharedString)
         },
         _ if live.run.progress == Progress::Cancelled => (muted(), true, "cancelada".into()),
         State::Needs(_) => (coral(), true, "precisa de você".into()),
-        _ if paused => (muted(), true, "interrompida".into()),
+        _ if paused => (muted(), true, "novos disparos pausados".into()),
         State::Preparing => (text(), true, "criando a cópia".into()),
         State::Waiting => {
             let text = match s.arrived.len() {

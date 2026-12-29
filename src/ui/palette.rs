@@ -111,6 +111,7 @@ impl Workspace {
 
     fn palette_items(&self, p: &Palette, cx: &Context<Self>) -> Vec<Item> {
         let commands: Vec<(&str, &str, Lucide, Box<dyn Action>)> = vec![
+            ("Começar Ralph", "", Lucide::Repeat, Box::new(StartRalph)),
             ("Novo terminal", "Ctrl Shift N", Lucide::Plus, Box::new(NewTask)),
             ("Começar de uma issue", "Ctrl Shift I", Lucide::CircleDot, Box::new(FromIssue)),
             ("Pedidos salvos", "Ctrl Shift S", Lucide::Bookmark, Box::new(SavedPrompts)),

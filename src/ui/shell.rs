@@ -66,6 +66,7 @@ impl Render for Workspace {
                 d.on_action(cx.listener(|t, _: &NewTask, w, cx| t.open_new_task(None, w, cx)))
                     .on_action(cx.listener(|t, _: &AddProject, w, cx| t.open_add_project(w, cx)))
                     .on_action(cx.listener(|t, _: &NewShell, w, cx| t.open_shell(w, cx)))
+                    .on_action(cx.listener(|t, _: &StartRalph, w, cx| t.open_ralph(w, cx)))
                     .on_action(cx.listener(|t, _: &CloseTab, w, cx| {
                         let index = t.active.and_then(|id| t.terminals.get(&id)).map(|s| s.active);
                         // Com o quadro do fluxo à frente, não há aba para fechar.
@@ -908,6 +909,13 @@ impl Workspace {
             .items_center()
             .gap(px(4.))
             .children(tabs)
+            .children(self.quick_ralph_tabs(task.project_id, cx))
+            .child(
+                chip("novo-ralph", false)
+                    .child("Ralph")
+                    .debug_selector(|| "novo-ralph".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_ralph(w, cx))),
+            )
             .when(agent_gone, |d| {
                 d.child(
                     div()
