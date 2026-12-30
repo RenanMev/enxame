@@ -70,7 +70,7 @@ Start-Sleep 1
 [System.Windows.Forms.SendKeys]::SendWait('^+t')
 Start-Sleep 6
 Foto '2-shell'
-[System.Windows.Forms.SendKeys]::SendWait('enxame listar > saida.txt 2>&1; echo "codigo $?" >> saida.txt; ls -la{ENTER}')
+[System.Windows.Forms.SendKeys]::SendWait('ls -q .. > nomes.txt; enxame listar > saida.txt 2>&1; echo "codigo $?" >> saida.txt; ls -la{ENTER}')
 $answer = Ate 40 'o terminal responder' {
     $text = Get-Content "$project\saida.txt" -Raw -ErrorAction SilentlyContinue
     if ($text -match 'codigo \d+') { $text }
@@ -79,6 +79,11 @@ Start-Sleep 1
 Foto '3-resposta'
 $answer
 if ($answer -notmatch 'codigo 0') { throw 'enxame listar não funcionou dentro do terminal' }
+
+# Sem um idioma UTF-8, o `ls -q` troca cada acento por `?`.
+if ((Get-Content "$project\nomes.txt" -Raw -Encoding utf8) -notmatch 'Minha loção') {
+    throw 'os acentos não aparecem no terminal'
+}
 
 # 5. Fechar o app encerra o que ele abriu.
 Fechar

@@ -99,6 +99,7 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    sys::prepare_environment();
     // Só na frente: o texto de um pedido também pode ter "-V".
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("enxame {}", env!("CARGO_PKG_VERSION"));

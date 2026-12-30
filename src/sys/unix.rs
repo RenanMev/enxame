@@ -19,6 +19,9 @@ pub const PATH_SEPARATOR: char = ':';
 /// Extensões que não fazem parte do nome de um programa.
 pub const RUNNABLE: &[&str] = &[];
 
+/// O ambiente já vem pronto da sessão da pessoa.
+pub fn prepare_environment() {}
+
 pub fn shell() -> String {
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or("/bin/bash".into())
 }

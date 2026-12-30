@@ -35,6 +35,16 @@ pub const PATH_SEPARATOR: char = ';';
 /// Extensões que não fazem parte do nome de um programa.
 pub const RUNNABLE: &[&str] = &["exe", "cmd", "bat", "com"];
 
+/// O Windows não define o idioma do jeito que o bash espera, e sem ele os acentos saem
+/// embaralhados. Chame antes de criar qualquer thread.
+pub fn prepare_environment() {
+    // Vazia, para o bash, é o mesmo que não definida.
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if !["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(set) {
+        std::env::set_var("LANG", "C.UTF-8");
+    }
+}
+
 /// O Git Bash. O `bash` do System32 abriria o WSL, que enxerga outras pastas.
 pub fn shell() -> String {
     static SHELL: OnceLock<String> = OnceLock::new();
