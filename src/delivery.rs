@@ -3,7 +3,6 @@
 
 use std::{
     ffi::OsString,
-    os::unix::process::CommandExt as _,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -15,6 +14,7 @@ use crate::{
     git::{self, DiffLine, LineKind},
     harness, issues,
     process::{self, Output},
+    sys,
     text::clean,
 };
 
@@ -557,12 +557,10 @@ pub fn inside(task_dir: &Path, relative: &str) -> Result<PathBuf> {
         bail!("O caminho {} sai da pasta da tarefa.", relative.display());
     }
     let root = git::repo_root(task_dir).unwrap_or_else(|| task_dir.to_path_buf());
-    let file = root
-        .join(relative)
-        .canonicalize()
+    let file = sys::canonicalize(&root.join(relative))
         .map_err(|_| anyhow!("O arquivo {} não existe mais.", relative.display()))?;
     // Um link simbólico no repositório pode apontar para qualquer lugar.
-    if !file.starts_with(task_dir.canonicalize()?) {
+    if !file.starts_with(sys::canonicalize(task_dir)?) {
         bail!("O arquivo {} aponta para fora da pasta da tarefa.", relative.display());
     }
     Ok(file)
@@ -593,7 +591,7 @@ pub fn find_editor(preferred: &[Option<String>], path: &str) -> Option<(PathBuf,
     for value in preferred.iter().flatten() {
         let mut parts = harness::split_args(value).into_iter();
         let Some(command) = parts.next() else { continue };
-        let name = Path::new(&command).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = sys::program_name(Path::new(&command));
         if GRAPHICAL.contains(&name) {
             if let Some(program) = harness::find_program(&command, path) {
                 // `--wait` só faria o editor segurar um processo à toa.
@@ -606,7 +604,7 @@ pub fn find_editor(preferred: &[Option<String>], path: &str) -> Option<(PathBuf,
 
 /// Cada editor diz a linha do seu jeito. `file` é sempre absoluto.
 pub fn editor_args(program: &Path, file: &Path, line: Option<u32>) -> Vec<OsString> {
-    let name = program.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = sys::program_name(program);
     let with_line = |line: u32| {
         let mut both = file.as_os_str().to_owned();
         both.push(format!(":{line}"));
@@ -637,9 +635,7 @@ pub fn open_in_editor(
     let file = inside(task_dir, relative)?;
     let Some((program, extra)) = find_editor(preferred, path) else {
         // Sem editor, o sistema decide pelo tipo; um atalho ou executável poderia rodar.
-        use std::os::unix::fs::PermissionsExt;
-        let runs = std::fs::metadata(&file)?.permissions().mode() & 0o111 != 0;
-        if runs || file.extension().is_some_and(|e| e == "desktop") {
+        if sys::opening_runs(&file)? {
             bail!("Nenhum editor encontrado, e abrir {relative} pelo sistema poderia executá-lo.");
         }
         return Ok(Some(file));
@@ -651,9 +647,9 @@ pub fn open_in_editor(
         .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Fora do grupo do app: fechar o Enxame não fecha o editor.
-        .process_group(0);
+        .stderr(Stdio::null());
+    // Fora do grupo do app: fechar o Enxame não fecha o editor.
+    sys::detach(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("não abri {}", program.display()))?;
     std::thread::spawn(move || child.wait());
     Ok(None)

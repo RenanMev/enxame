@@ -5,6 +5,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use super::Harness;
+use crate::sys;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Checked {
@@ -25,7 +26,7 @@ pub fn checked(h: &Harness, program: &Path, version: &str) -> Option<Checked> {
     if !supports(h, version) {
         return None;
     }
-    let program = program.canonicalize().ok()?;
+    let program = sys::canonicalize(program).ok()?;
     Some(Checked { stamp: stamp(&program), program, version: version.into() })
 }
 
@@ -46,7 +47,7 @@ pub fn inject(
 ) -> Result<bool> {
     let Some(check) = &h.observe else { return Ok(false) };
     if !supports(h, &check.version)
-        || program.canonicalize().ok().as_ref() != Some(&check.program)
+        || sys::canonicalize(program).ok().as_ref() != Some(&check.program)
         || check.stamp.is_none()
         || stamp(program) != check.stamp
     {
@@ -73,7 +74,7 @@ pub fn inject(
     .into_iter()
     .map(|event| {
         let command =
-            format!("{} observar claude {event}", crate::text::shell_quote(&exe.to_string_lossy()));
+            format!("{} observar claude {event}", crate::text::shell_quote(&sys::shell_path(exe)));
         (
             event.into(),
             serde_json::json!([{"hooks":[{"type":"command","command":command,"timeout":3}]}]),

@@ -18,6 +18,8 @@ use std::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::sys;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptStyle {
@@ -137,7 +139,7 @@ impl Harness {
         if self.id == "claude" && self.is_official() {
             self.args.push(format!(
                 "--allowedTools=Bash({} *)",
-                crate::text::shell_quote(&command.to_string_lossy())
+                crate::text::shell_quote(&sys::shell_path(command))
             ));
         }
         self
@@ -377,14 +379,15 @@ pub fn login_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
         let own = std::env::var("PATH").unwrap_or_default();
-        let from_shell = query_shell_path().unwrap_or_default();
+        // No Windows o ambiente do app já é o da pessoa, e o bash o escreveria do jeito dele.
+        let from_shell = if cfg!(windows) { None } else { query_shell_path() }.unwrap_or_default();
         let mut parts: Vec<&str> = Vec::new();
-        for p in from_shell.split(':').chain(own.split(':')) {
+        for p in from_shell.split(sys::PATH_SEPARATOR).chain(own.split(sys::PATH_SEPARATOR)) {
             if !p.is_empty() && !parts.contains(&p) {
                 parts.push(p);
             }
         }
-        parts.join(":")
+        parts.join(&sys::PATH_SEPARATOR.to_string())
     })
 }
 
@@ -428,9 +431,7 @@ pub fn flow() -> Harness {
     Harness { id: FLOW.into(), name: "Fluxo".into(), ..Default::default() }
 }
 
-pub fn shell() -> String {
-    std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or("/bin/bash".into())
-}
+pub use crate::sys::shell;
 
 /// Argumentos e variáveis de ambiente.
 pub type ShellSetup = (Vec<String>, Vec<(String, String)>);
@@ -457,7 +458,6 @@ pub fn short_prompt(shell: &str, data: &Path, dir: &Path, project: &Path) -> Opt
 
 fn query_shell_path() -> Option<String> {
     const MARK: &str = "__ENXAME_PATH__";
-    use std::os::unix::process::CommandExt as _;
     let mut cmd = Command::new(shell());
     cmd.args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$(printenv PATH)\"")])
         .stdin(Stdio::null())
@@ -465,12 +465,7 @@ fn query_shell_path() -> Option<String> {
         .stderr(Stdio::null());
     // Sessão própria: um shell interativo não pode mexer no terminal de quem
     // abriu o app.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    sys::isolate(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -516,14 +511,10 @@ pub fn running<'a>(args: &[String], known: &'a [Harness]) -> Option<&'a Harness>
 }
 
 pub fn find_program(command: &str, path: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let runnable =
-        |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if command.contains('/') {
-        let p = expand_home(command);
-        return runnable(&p).then_some(p);
+    if command.contains(std::path::is_separator) {
+        return sys::runnable(&expand_home(command));
     }
-    path.split(':').map(|d| Path::new(d).join(command)).find(|p| runnable(p))
+    std::env::split_paths(path).find_map(|dir| sys::runnable(&dir.join(command)))
 }
 
 pub fn expand_home(path: &str) -> PathBuf {

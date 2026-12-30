@@ -166,8 +166,7 @@ impl TerminalView {
     /// O programa saiu com `code` porque alguém o interrompeu. Há os que tratam o Ctrl C e
     /// saem com 0, e o shell soma 128 ao número do sinal que encerrou um filho.
     pub fn cancelled(&self, code: i32) -> bool {
-        let signals = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGKILL, libc::SIGTERM];
-        self.asked_to_stop || self.session.stopped() || signals.contains(&(code - 128))
+        self.asked_to_stop || self.session.stopped() || crate::sys::interrupted(code)
     }
 
     /// Que sinal levou ao estado atual.
@@ -546,6 +545,7 @@ impl TerminalView {
                 self.selecting = true;
                 cx.notify();
             }
+            #[cfg(target_os = "linux")]
             MouseButton::Middle => {
                 if let Some(text) = cx.read_from_primary().and_then(|i| i.text()) {
                     self.paste_text(&text, cx);
@@ -601,6 +601,7 @@ impl TerminalView {
             let mut term = self.session.term.lock();
             match term.selection_to_string().filter(|t| !t.is_empty()) {
                 Some(_text) => {
+                    #[cfg(target_os = "linux")]
                     cx.write_to_primary(ClipboardItem::new_string(_text));
                 }
                 None => term.selection = None,

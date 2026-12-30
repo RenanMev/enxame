@@ -63,7 +63,7 @@ pub struct Side<'a> {
 
 /// Resolvido fora da interface; aliases de uma pasta compartilham a mesma chave.
 pub fn directory_key(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    crate::sys::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Um escritor por tarefa, sem terminais arquivados ou encerrados. As pastas já vêm

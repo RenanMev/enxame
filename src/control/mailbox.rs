@@ -6,12 +6,7 @@
 //! segue links: senão um agente isolado faria o app escrever em outro lugar.
 
 use std::{
-    fs::{DirBuilder, File, OpenOptions},
     io::{ErrorKind, Read as _, Write as _},
-    os::{
-        fd::AsRawFd as _,
-        unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
-    },
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +14,10 @@ use std::{
 use anyhow::{bail, Context as _, Result};
 
 use super::{Reply, Request};
-use crate::git;
+use crate::{
+    git,
+    sys::{self, Folder},
+};
 
 /// Com ponto na frente: nenhuma cópia de trabalho recebe um nome assim.
 const NAME: &str = ".controle";
@@ -39,7 +37,7 @@ const LEFTOVER: Duration = Duration::from_secs(3600);
 /// Não protege contra processos do mesmo usuário que leiam o pedido ou o ambiente.
 pub fn new_pass() -> Result<String> {
     let mut bytes = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    sys::random(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
@@ -49,25 +47,16 @@ pub fn prepare(dir: &Path, task: i64) -> Result<PathBuf> {
     Ok(git::worktrees_of(dir).join(NAME).join(task.to_string()))
 }
 
-/// Um caminho dentro de uma pasta já aberta: trocar a pasta por um link não muda nada.
-fn at(folder: &File, name: &str) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd())).join(name)
-}
-
-fn open(dir: &Path, task: i64, create: bool) -> Result<File> {
-    let mut folder = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
+fn open(dir: &Path, task: i64, create: bool) -> Result<Folder> {
+    let mut folder = Folder::open(dir)?;
     for name in [".enxame", NAME, &task.to_string()] {
-        let path = at(&folder, name);
         if create {
-            match DirBuilder::new().mode(0o700).create(&path) {
+            match folder.create(name) {
                 Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
                 _ => {}
             }
         }
-        folder = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)?;
+        folder = folder.enter(name)?;
         if create && name == NAME {
             ignore(&folder)?;
         }
@@ -75,15 +64,9 @@ fn open(dir: &Path, task: i64, create: bool) -> Result<File> {
     Ok(folder)
 }
 
-fn ignore(folder: &File) -> Result<()> {
-    let path = at(folder, ".gitignore");
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-    {
+fn ignore(folder: &Folder) -> Result<()> {
+    let path = folder.at(".gitignore");
+    match sys::create_private(&path) {
         Ok(mut file) => file.write_all(b"*\n")?,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             // Uma regra diferente pode expor o passe ao git.
@@ -100,10 +83,10 @@ fn ignore(folder: &File) -> Result<()> {
 pub fn take(dir: &Path, task: i64, pass: &str) -> Vec<(String, Result<Request>)> {
     // Um `git clean` do agente apaga a pasta; ela volta no próximo pedido.
     let Ok(folder) = open(dir, task, false) else { return vec![] };
-    let Ok(entries) = std::fs::read_dir(at(&folder, "")) else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(folder.at("")) else { return vec![] };
     let mut out = vec![];
     for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
-        let path = at(&folder, &name);
+        let path = folder.at(&name);
         let age = std::fs::symlink_metadata(&path)
             .and_then(|m| m.modified())
             .map_or(Duration::ZERO, |t| t.elapsed().unwrap_or_default());
@@ -135,7 +118,7 @@ pub fn take(dir: &Path, task: i64, pass: &str) -> Vec<(String, Result<Request>)>
 /// demais, o velho e o que não é um arquivo somem sem resposta.
 pub fn events(dir: &Path, task: i64) -> Vec<Vec<u8>> {
     let Ok(folder) = open(dir, task, false) else { return vec![] };
-    let Ok(entries) = std::fs::read_dir(at(&folder, "")) else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(folder.at("")) else { return vec![] };
     let mut names: Vec<_> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
@@ -145,7 +128,7 @@ pub fn events(dir: &Path, task: i64) -> Vec<Vec<u8>> {
     names.truncate(MAX_PER_ROUND);
     let mut out = vec![];
     for name in names {
-        let path = at(&folder, &name);
+        let path = folder.at(&name);
         let age = std::fs::symlink_metadata(&path)
             .and_then(|m| m.modified())
             .map_or(Duration::ZERO, |t| t.elapsed().unwrap_or_default());
@@ -159,7 +142,7 @@ pub fn events(dir: &Path, task: i64) -> Vec<Vec<u8>> {
 
 pub fn reply(dir: &Path, task: i64, id: &str, reply: &Reply) -> Result<()> {
     let folder = open(dir, task, false)?;
-    write(&at(&folder, id), REPLY, &serde_json::to_vec(reply)?)
+    write(&folder.at(id), REPLY, &serde_json::to_vec(reply)?)
 }
 
 fn valid(id: &str) -> bool {
@@ -172,10 +155,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 
 fn bytes(path: &Path, max: u64) -> Result<Vec<u8>> {
     // Sem esperar: um FIFO no lugar do arquivo travaria o app.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = sys::open_plain(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > max {
         bail!("pedido grande demais ou inválido");
@@ -189,7 +169,7 @@ fn bytes(path: &Path, max: u64) -> Result<Vec<u8>> {
 fn write(base: &Path, kind: &str, bytes: &[u8]) -> Result<()> {
     let tmp = base.with_extension("tmp");
     std::fs::remove_file(&tmp).ok();
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut file = sys::create_private(&tmp)?;
     file.write_all(bytes)?;
     drop(file);
     std::fs::rename(&tmp, base.with_extension(kind))?;
@@ -199,7 +179,7 @@ fn write(base: &Path, kind: &str, bytes: &[u8]) -> Result<()> {
 // ---- o lado de quem pede ----
 
 /// A pasta que o app deu a este terminal, aberta sem seguir links.
-fn own(folder: &Path) -> Result<File> {
+fn own(folder: &Path) -> Result<Folder> {
     // Um git clean pode ter apagado também a regra que oculta os pedidos.
     let dir = folder.ancestors().nth(3).context("pasta de controle inválida")?;
     let task = folder.file_name().and_then(|n| n.to_str()).context("terminal inválido")?;
@@ -216,7 +196,7 @@ pub fn tell(folder: &Path, bytes: &[u8]) -> Result<()> {
     }
     let folder = own(folder)?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    write(&at(&folder, &format!("{nanos:020}-{}", std::process::id())), EVENT, bytes)
+    write(&folder.at(&format!("{nanos:020}-{}", std::process::id())), EVENT, bytes)
 }
 
 /// Faz o pedido e espera a resposta. `None`: a pessoa ainda não decidiu até o prazo.
@@ -230,7 +210,7 @@ pub fn ask(
     let mut deadline = Instant::now() + first;
     let folder = own(folder)?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let base = at(&folder, &format!("{}-{nanos}", std::process::id()));
+    let base = folder.at(&format!("{}-{nanos}", std::process::id()));
     write(&base, REQUEST, &serde_json::to_vec(&(pass, request))?)
         .context("não consegui escrever o pedido; o agente está em modo somente leitura?")?;
     let answer = base.with_extension(REPLY);
@@ -266,6 +246,7 @@ pub fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::{
         os::unix::fs::{symlink, FileTypeExt as _},
         process::Command,

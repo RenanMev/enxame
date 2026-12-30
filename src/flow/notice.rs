@@ -4,7 +4,6 @@
 
 use std::{
     io::Write as _,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -12,7 +11,7 @@ use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use super::model::StepId;
-use crate::{git, text::shell_quote};
+use crate::{git, sys, text::shell_quote};
 
 /// Subcomando interno do binário, chamado pelo comando que fica no worktree.
 pub const SUBCOMMAND: &str = "avisar";
@@ -68,7 +67,7 @@ fn prepare_with(exe: &str, dir: &Path, step: StepId, round: u32) -> Result<()> {
     // Recria: o projeto pode ter posto ali um link para outro arquivo.
     std::fs::remove_file(&path).ok();
     std::fs::write(&path, script)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    sys::make_executable(&path)?;
     Ok(())
 }
 

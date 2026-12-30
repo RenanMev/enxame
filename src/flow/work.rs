@@ -36,7 +36,7 @@ pub struct Site {
 /// Resume o que a pessoa aprovou: o projeto, de onde ele veio e o texto da receita. O que
 /// os scripts chamados por ela fazem fica de fora.
 pub fn digest(repo: &Path, origin: Option<&str>, setup: &str) -> String {
-    let repo = repo.canonicalize().unwrap_or_else(|_| repo.into());
+    let repo = crate::sys::canonicalize(repo).unwrap_or_else(|_| repo.into());
     let mut sum = Sha256::new();
     for part in [repo.as_os_str().as_encoded_bytes(), origin.unwrap_or("").as_bytes()] {
         // O tamanho na frente: duas divisões diferentes não dão o mesmo resumo.
@@ -149,9 +149,11 @@ pub fn server(dir: &Path, port: u16) -> Server {
         }
     }
     if sockets.is_empty() {
-        return Server::Free;
+        // Sem o `/proc`, dá para saber que a porta está em uso, mas não por quem.
+        let known = cfg!(target_os = "linux") || bindable(port);
+        return if known { Server::Free } else { Server::Taken };
     }
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.into());
+    let dir = crate::sys::canonicalize(dir).unwrap_or_else(|_| dir.into());
     let ours = std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|process| {
         let process = process.path();
         std::fs::read_link(process.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&dir))

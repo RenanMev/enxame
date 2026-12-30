@@ -25,7 +25,7 @@ use parking_lot::{FairMutex, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use super::palette;
-use crate::process::Process;
+use crate::{process::Process, sys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dims {
@@ -132,8 +132,10 @@ impl Session {
             pixel_height: 0,
         })?;
 
-        let mut cmd = CommandBuilder::new(&launch.program);
-        cmd.args(&launch.args);
+        let (program, args) =
+            sys::launch(&launch.program, &launch.args, launch.path_env.as_deref());
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
         cmd.cwd(&launch.cwd);
         if let Some(path) = &launch.path_env {
             cmd.env("PATH", path);
@@ -188,7 +190,7 @@ impl Session {
         })?;
 
         let mut reader = pair.master.try_clone_reader()?;
-        let fd = pair.master.as_raw_fd();
+        let waiter = sys::Waiter::new(&*pair.master);
         let dirty = Arc::new(AtomicBool::new(false));
         let reader_thread = {
             let (term, dirty, ui) = (term.clone(), dirty.clone(), ui_tx.clone());
@@ -203,7 +205,7 @@ impl Session {
                 loop {
                     // Um quadro sincronizado (modo 2026) aberto e nunca fechado
                     // congelaria a tela; depois de 150 ms ele é liberado.
-                    if parser.sync_bytes_count() > 0 && !readable(fd, 150) {
+                    if parser.sync_bytes_count() > 0 && !waiter.readable(150) {
                         parser.stop_sync(&mut *term.lock());
                         wake();
                     }
@@ -229,7 +231,7 @@ impl Session {
             std::thread::Builder::new().name("pty-fim".into()).spawn(move || {
                 let end = child.wait();
                 let by = end.as_ref().ok().and_then(|s| s.signal());
-                stopped.store(end.is_err() || by.is_some_and(asks_to_stop), Ordering::Release);
+                stopped.store(end.is_err() || by.is_some_and(sys::asks_to_stop), Ordering::Release);
                 let code = end.map(|s| s.exit_code() as i32).unwrap_or(-1);
                 exited.store(true, Ordering::Release);
                 // Dá à leitura a chance de entregar as últimas linhas.
@@ -303,15 +305,10 @@ impl Session {
 
     /// A linha de comando do programa em primeiro plano; `None` se for o próprio shell.
     pub fn foreground(&self) -> Option<Vec<String>> {
-        let group = self.master.process_group_leader()?;
-        if self.exited.load(Ordering::Acquire) || Some(group as u32) == self.pid {
+        if self.exited.load(Ordering::Acquire) {
             return None;
         }
-        let line = std::fs::read(format!("/proc/{group}/cmdline")).ok()?;
-        let args = line.split(|b| *b == 0).filter(|a| !a.is_empty());
-        let args: Vec<_> = args.map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        // Quem acabou de sair ainda tem número, mas já não tem linha de comando.
-        (!args.is_empty()).then_some(args)
+        sys::foreground(&*self.master, self.pid)
     }
 
     /// O programa que a sessão abriu; `None` se ele já terminou.
@@ -362,15 +359,15 @@ pub fn wait_closed() {
 impl Session {
     /// Encerra o programa e o que ele tiver iniciado no mesmo grupo.
     pub fn close(&mut self) {
-        let Some(pid) = self.pid.take().map(|p| p as i32) else { return };
+        let Some(pid) = self.pid.take() else { return };
         if self.exited.load(Ordering::Acquire) {
             return;
         }
         CLOSING.fetch_add(1, Ordering::AcqRel);
-        unsafe { libc::kill(-pid, libc::SIGHUP) };
+        sys::hang_up(pid);
         std::thread::spawn(move || {
             // O líder pode sair antes dos filhos: o que conta é o grupo.
-            let gone = || unsafe { libc::kill(-pid, 0) } != 0;
+            let gone = || !sys::group_alive(pid);
             for _ in 0..30 {
                 if gone() {
                     break;
@@ -378,7 +375,7 @@ impl Session {
                 std::thread::sleep(Duration::from_millis(50));
             }
             if !gone() {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                sys::kill(pid);
             }
             CLOSING.fetch_sub(1, Ordering::AcqRel);
         });
@@ -389,21 +386,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-/// Os sinais de quem manda parar, pelo nome que o sistema dá; os outros são defeitos do
-/// próprio programa.
-fn asks_to_stop(name: &str) -> bool {
-    [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGKILL].iter().any(|s| {
-        let known = unsafe { libc::strsignal(*s) };
-        !known.is_null() && unsafe { std::ffi::CStr::from_ptr(known) }.to_string_lossy() == name
-    })
-}
-
-fn readable(fd: Option<i32>, timeout_ms: i32) -> bool {
-    let Some(fd) = fd else { return true };
-    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut poll, 1, timeout_ms) != 0 }
 }
 
 /// Texto colado nunca pode conter ESC: um `ESC[201~` no meio encerraria a

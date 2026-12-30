@@ -1368,8 +1368,7 @@ impl Workspace {
     // ---- projetos ----
 
     pub fn add_project(&mut self, path: &Path) -> Result<i64> {
-        let path = path
-            .canonicalize()
+        let path = crate::sys::canonicalize(path)
             .with_context(|| format!("não encontrei a pasta {}", path.display()))?;
         if !path.is_dir() {
             anyhow::bail!("{} não é uma pasta", path.display());

@@ -3,12 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::OsStr,
     io::Read as _,
-    os::unix::{
-        ffi::OsStrExt as _,
-        fs::{MetadataExt as _, OpenOptionsExt as _},
-    },
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -19,6 +14,8 @@ use std::{
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use sha2::{Digest as _, Sha256};
+
+use crate::sys::{self, Stamp};
 
 fn command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -102,10 +99,7 @@ pub fn worktrees_of(project: &Path) -> PathBuf {
 
 /// Reconhece só a regra que o Enxame escreve, sem esperar por um FIFO.
 pub fn ignores_all(path: &Path) -> std::io::Result<bool> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = sys::open_plain(path)?;
     let mut rule = Vec::new();
     if file.metadata()?.is_file() {
         file.take(3).read_to_end(&mut rule)?;
@@ -618,7 +612,7 @@ pub fn version(dir: &Path, base: &str) -> Result<Version> {
         // Um repositório aninhado vem com uma barra no fim.
         let name = path.strip_suffix(b"/").unwrap_or(path);
         add(name);
-        add(&content(&root.join(OsStr::from_bytes(name)))?);
+        add(&content(&root.join(sys::path_from_git(name)))?);
         add(index.unwrap_or_default());
     }
     Ok(Version { base, hash: hex(&all.finalize()) })
@@ -657,7 +651,7 @@ fn content(path: &Path) -> Result<Vec<u8>> {
     };
     let tagged = |tag: &[u8], body: &[u8]| [tag, body].concat();
     if meta.is_symlink() {
-        return Ok(tagged(b"link ", std::fs::read_link(path)?.as_os_str().as_bytes()));
+        return Ok(tagged(b"link ", std::fs::read_link(path)?.as_os_str().as_encoded_bytes()));
     }
     if meta.is_dir() {
         // Uma pasta no lugar de um arquivo: o que há nela já está na lista de novos.
@@ -678,36 +672,6 @@ fn content(path: &Path) -> Result<Vec<u8>> {
     Ok(tagged(if executable { b"exec " } else { b"arq " }, &hash))
 }
 
-/// O que muda no arquivo quando alguém escreve nele. O `ctime` não dá para falsificar.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    place: (u64, u64),
-    size: u64,
-    mode: u32,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    fn of(m: &std::fs::Metadata) -> Self {
-        Self {
-            place: (m.dev(), m.ino()),
-            size: m.size(),
-            mode: m.mode(),
-            modified: (m.mtime(), m.mtime_nsec()),
-            changed: (m.ctime(), m.ctime_nsec()),
-        }
-    }
-
-    /// Mexido agora há pouco, poderia mudar de novo sem mudar de data.
-    fn settled(&self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        now - self.modified.0.max(self.changed.0) > 2
-    }
-}
-
 /// Se é executável e o resumo dos bytes. O painel pergunta a cada poucos segundos: um
 /// arquivo que ninguém tocou não é lido de novo.
 fn file_hash(path: &Path) -> Result<(bool, [u8; 32])> {
@@ -715,13 +679,9 @@ fn file_hash(path: &Path) -> Result<(bool, [u8; 32])> {
         parking_lot::Mutex::new(BTreeMap::new());
     const MAX_SEEN: usize = 20_000;
 
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("não li {}", path.display()))?;
+    let mut file = sys::open_plain(path).with_context(|| format!("não li {}", path.display()))?;
     let stamp = Stamp::of(&file.metadata()?);
-    let executable = stamp.mode & 0o100 != 0;
+    let executable = stamp.executable();
     if let Some((_, hash)) = SEEN.lock().get(path).filter(|(s, _)| *s == stamp) {
         return Ok((executable, *hash));
     }
@@ -878,6 +838,7 @@ pub fn parse_diff(text: &str) -> Vec<DiffLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

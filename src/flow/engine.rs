@@ -1402,7 +1402,8 @@ impl Run {
         let (Some(def), Some(place)) = (self.flow.step(step), self.place(step)) else {
             return String::new();
         };
-        let command = crate::text::shell_quote(&command_path(&place.dir, step).to_string_lossy());
+        let command =
+            crate::text::shell_quote(&crate::sys::shell_path(&command_path(&place.dir, step)));
         let writes = def.writes || def.kind == Kind::Join;
         let rule = if writes {
             "Faça commit de tudo antes de avisar."

@@ -22,6 +22,7 @@ use crate::{
     harness::{self, Start},
     kanban,
     store::{SavedFlow, Task},
+    sys,
     term::Launch,
 };
 
@@ -954,10 +955,10 @@ fn changed(f: git::FileChange) -> Changed {
 /// `enxame` no terminal tem de ser este app, e não outra versão instalada.
 fn reach_this_app(path: &mut String) {
     let Ok(exe) = std::env::current_exe() else { return };
-    let found = harness::find_program("enxame", path).and_then(|p| p.canonicalize().ok());
+    let found = harness::find_program("enxame", path).and_then(|p| sys::canonicalize(&p).ok());
     if found.as_ref() != Some(&exe) && exe.exists() {
         if let Some(dir) = exe.parent() {
-            *path = format!("{}:{path}", dir.display());
+            *path = format!("{}{}{path}", dir.display(), sys::PATH_SEPARATOR);
         }
     }
 }
