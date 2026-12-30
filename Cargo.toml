@@ -1,6 +1,6 @@
 [package]
 name = "enxame"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Agentes de código em paralelo, cada um numa cópia própria do projeto"
 license-file = "LICENSE"

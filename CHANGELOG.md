@@ -2,6 +2,12 @@
 
 O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), e as versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
+## [0.2.1] - 2026-12-30
+
+### Corrigido
+
+- No Windows, os acentos no nome das pastas e dos arquivos apareciam embaralhados no terminal.
+
 ## [0.2.0] - 2026-12-30
 
 Primeira versão com pacotes prontos para baixar.
