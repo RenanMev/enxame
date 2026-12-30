@@ -24,7 +24,7 @@ use super::{
     workspace::*,
 };
 use crate::{
-    flow::model::{Exit, Flow, Kind, Problem, Step, StepId},
+    flow::model::{self, Exit, Flow, Kind, Problem, Step, StepId},
     store::SavedFlow,
 };
 
@@ -184,6 +184,7 @@ impl Workspace {
             Ok(()) => {
                 self.flows.retain(|f| f.id != id);
                 self.editor = None;
+                self.load_boards(cx);
                 self.show_flows(window, cx);
             }
             Err(e) => self.say(format!("Não removi o fluxo: {e:#}"), true, cx),
@@ -379,7 +380,7 @@ impl Workspace {
         match self.page {
             Page::Flows => self.editor.as_mut().map(|e| &mut e.board),
             Page::Task => self.active.and_then(|id| self.runs.get_mut(&id)).map(|r| &mut r.board),
-            Page::Harnesses | Page::Compare => None,
+            Page::Harnesses | Page::Compare | Page::Kanban => None,
         }
     }
 
@@ -576,6 +577,17 @@ impl Workspace {
                         this.create_flow(Flow::empty("Novo fluxo"), window, cx)
                     })),
             )
+            .child(
+                chip("novo-ralph", false)
+                    .gap(px(6.))
+                    .text_color(muted())
+                    .child(Icon::new(IconName::Plus).size(px(13.)))
+                    .child("Novo Ralph")
+                    .tooltip(tip("Um agente e um teste, até o teste passar ou o limite acabar"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.create_flow(model::ralph(), window, cx)
+                    })),
+            )
     }
 
     pub fn render_flows(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -667,6 +679,19 @@ impl Workspace {
                 cx.listener(move |t, _, w, cx| t.open_modal(Modal::RemoveFlow(id), w, cx)),
             ))
             .child(div().flex_1())
+            .child(
+                chip("fluxo-de-agentes", e.flow.agents)
+                    .gap(px(6.))
+                    .children(e.flow.agents.then(|| Icon::new(IconName::Check).size(px(13.))))
+                    .child("Agentes podem usar")
+                    .tooltip(tip("Um agente pode executar este fluxo numa tarefa do quadro"))
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        t.edit(None, w, cx, |f| {
+                            f.agents = !f.agents;
+                            Ok(())
+                        });
+                    })),
+            )
             .child(primary(
                 "usar-fluxo",
                 "Usar este fluxo",
@@ -886,6 +911,28 @@ impl Workspace {
         };
         let agent = def.kind == Kind::Agent;
         let uses_agent = agent || def.kind == Kind::Join;
+        let sources = e.flow.conversation_sources(id);
+        let conversations =
+            std::iter::once(None).chain(sources.iter().copied().map(Some)).map(|from| {
+                let label = from.map_or_else(
+                    || "Nova conversa".to_string(),
+                    |source| {
+                        format!(
+                            "Continuar de {}",
+                            e.flow.step(source).map_or("", |s| s.name.as_str())
+                        )
+                    },
+                );
+                chip(
+                    SharedString::from(format!("conversa-{from:?}")),
+                    def.conversation_from == from,
+                )
+                .max_w(px(PANEL - 32.))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(cx.listener(move |t, _, w, cx| {
+                    t.set_step(id, None, w, cx, |s| s.conversation_from = from);
+                }))
+            });
         let harnesses = self.harnesses.iter().map(|h| {
             let (on, installed) = (h.id == def.harness, self.is_installed(&h.id));
             let harness = h.id.clone();
@@ -949,9 +996,28 @@ impl Workspace {
                 icon,
                 tip,
                 cx.listener(move |t, _, w, cx| {
-                    t.set_step(id, None, w, cx, |s| {
-                        s.max_returns = s.max_returns.saturating_add_signed(by).clamp(1, 20)
-                    })
+                    // No Ralph o limite é do fluxo inteiro e conta a primeira tentativa.
+                    t.edit(None, w, cx, |f| {
+                        if let Some(n) = &mut f.attempts {
+                            *n = n.saturating_add_signed(by).clamp(1, model::MAX_ATTEMPTS);
+                        } else if let Some(s) = f.step_mut(id) {
+                            s.max_returns = s.max_returns.saturating_add_signed(by).clamp(1, 20);
+                        }
+                        Ok(())
+                    });
+                }),
+            )
+        };
+        let deadline = |key: &'static str, icon: Icon, tip: &'static str, more: bool| {
+            icon_button(
+                key,
+                icon,
+                tip,
+                cx.listener(move |t, _, w, cx| {
+                    t.edit(None, w, cx, |f| {
+                        f.minutes = Some(model::step_minutes(f.minutes, more));
+                        Ok(())
+                    });
                 }),
             )
         };
@@ -1048,6 +1114,28 @@ impl Workspace {
                 })
                 .when(agent, |d| {
                     d.child(block(
+                        "Conversa",
+                        div().flex().flex_col().gap(px(8.))
+                            .child(div().flex().flex_wrap().gap(px(6.)).children(conversations))
+                            .child(div().text_size(px(12.)).text_color(muted()).child(
+                                "Continuar mantém o histórico no mesmo terminal. Só aparecem etapas \
+                                 anteriores no mesmo caminho, com o mesmo agente e modelo. Se o \
+                                 terminal fechar, uma conversa nova recebe a tarefa e o resumo."
+                            ))
+                            .when(def.review && def.conversation_from.is_some(), |d| {
+                                d.child(div().text_size(px(12.)).text_color(coral()).child(
+                                    "Esta revisão compartilha o histórico de quem fez o trabalho. \
+                                     Escolha Nova conversa para uma revisão independente."
+                                ))
+                            })
+                            .when(def.conversation_from.is_some_and(|s| !sources.contains(&s)), |d| {
+                                d.child(div().text_size(px(12.)).text_color(coral()).child(
+                                    "A etapa escolhida não é mais compatível. Escolha outra conversa."
+                                ))
+                            })
+                            .into_any_element(),
+                    ))
+                    .child(block(
                         "Skills, na ordem de uso",
                         div()
                             .flex()
@@ -1083,12 +1171,38 @@ impl Workspace {
                             .items_center()
                             .gap(px(4.))
                             .text_size(px(13.))
-                            .child(div().flex_1().child("Devoluções antes de chamar você"))
+                            .child(div().flex_1().child(if e.flow.attempts.is_some() {
+                                "Tentativas no total"
+                            } else {
+                                "Devoluções antes de chamar você"
+                            }))
                             .child(step_count("menos", Icon::new(IconName::Minus), "Menos", -1))
                             .child(
-                                div().w(px(20.)).text_center().child(def.max_returns.to_string()),
+                                div()
+                                    .w(px(20.))
+                                    .text_center()
+                                    .child(e.flow.attempts.unwrap_or(def.max_returns).to_string()),
                             )
                             .child(step_count("mais", Icon::new(IconName::Plus), "Mais", 1)),
+                    )
+                })
+                .when(returns && e.flow.attempts.is_some(), |d| {
+                    let now = e.flow.minutes.map_or("sem".into(), |m| format!("{m} min"));
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(13.))
+                            .child(div().flex_1().child("Prazo de trabalho"))
+                            .child(deadline(
+                                "menos-prazo",
+                                Icon::new(IconName::Minus),
+                                "Menos",
+                                false,
+                            ))
+                            .child(div().w(px(60.)).text_center().child(now))
+                            .child(deadline("mais-prazo", Icon::new(IconName::Plus), "Mais", true)),
                     )
                 })
                 .child(block(

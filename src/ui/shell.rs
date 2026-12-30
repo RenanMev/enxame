@@ -9,7 +9,6 @@ use gpui::{
 };
 use gpui_component::{
     input::{Input, MoveDown, MoveUp},
-    tooltip::Tooltip,
     Icon, IconName, TitleBar,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -44,6 +43,7 @@ impl Render for Workspace {
             Page::Harnesses => self.render_harnesses(cx),
             Page::Flows => self.render_flows(cx),
             Page::Compare => self.render_compare(cx),
+            Page::Kanban => self.render_board(window.is_window_active(), cx),
             Page::Task => self.render_task(cx),
         };
         let show_changes =
@@ -66,6 +66,7 @@ impl Render for Workspace {
                 d.on_action(cx.listener(|t, _: &NewTask, w, cx| t.open_new_task(None, w, cx)))
                     .on_action(cx.listener(|t, _: &AddProject, w, cx| t.open_add_project(w, cx)))
                     .on_action(cx.listener(|t, _: &NewShell, w, cx| t.open_shell(w, cx)))
+                    .on_action(cx.listener(|t, _: &StartRalph, w, cx| t.open_ralph(w, cx)))
                     .on_action(cx.listener(|t, _: &CloseTab, w, cx| {
                         let index = t.active.and_then(|id| t.terminals.get(&id)).map(|s| s.active);
                         // Com o quadro do fluxo à frente, não há aba para fechar.
@@ -227,6 +228,7 @@ impl Render for Workspace {
                             ),
                     ),
             )
+            .children(self.render_open_ask(cx))
             .children(self.render_modal(cx))
             .children(self.render_toast(cx))
     }
@@ -274,6 +276,7 @@ impl Workspace {
                     }))
                     .when(self.page == Page::Flows, |d| d.child(self.render_flow_list(cx)))
                     .when(self.page == Page::Compare, |d| d.child(self.compare_title(cx)))
+                    .when(self.page == Page::Kanban, |d| d.child(self.board_title(cx)))
                     .child(div().flex_1())
                     .when(!self.sidebar_open, |d| {
                         let n = self.waiting(cx);
@@ -301,6 +304,11 @@ impl Workspace {
                         task.and_then(|t| t.branch.clone())
                             .map(|b| path_chip("branch", Lucide::GitBranch, b.clone(), green(), b)),
                     )
+                    .children(
+                        task.and_then(|t| self.render_conflict_chip(t.id, cx))
+                            .map(|chip| still().child(chip)),
+                    )
+                    .children(task.and_then(|t| self.port_chip(t.id, cx)))
                     .children(self.compare_top_button(cx).map(|b| still().child(b)))
                     .when(task.is_some(), |d| {
                         d.child(
@@ -337,7 +345,7 @@ impl Workspace {
             .iter()
             .filter_map(|id| self.task(*id))
             .map(|t| {
-                let row = self.render_task_row(t, true, awake, cx);
+                let row = self.render_task_row(t, true, false, awake, cx);
                 let (item, height) = self.render_active_item(t, row, cx);
                 extra += height;
                 item
@@ -473,26 +481,38 @@ impl Workspace {
     /// Cabeçalho que recolhe e, abaixo, os terminais do projeto.
     fn render_project(&self, project: &Project, awake: bool, cx: &mut Context<Self>) -> AnyElement {
         let id = project.id;
-        let tasks: Vec<_> = self.tasks.iter().filter(|t| t.project_id == id).collect();
+        let tasks = self.tasks_in(id);
         let count = tasks.len();
         let open = !self.collapsed.contains(&id);
         let group = SharedString::from(format!("grupo-{id}"));
-        let rows: Vec<_> =
-            tasks.into_iter().map(|t| self.render_task_row(t, false, awake, cx)).collect();
-        // Um projeto vazio já oferece o próximo passo.
-        let rows =
-            if count > 0 {
-                rows
-            } else {
-                vec![sidebar_link("primeiro", Icon::new(IconName::Plus), "Novo terminal")
+        let rows: Vec<_> = tasks
+            .into_iter()
+            .map(|(t, helper)| self.render_task_row(t, false, helper, awake, cx))
+            .collect();
+        // Um projeto vazio já oferece os próximos passos.
+        let rows = if count > 0 {
+            rows
+        } else {
+            let step = |link: gpui::Stateful<gpui::Div>| link.mx(px(8.)).pl(px(31.));
+            vec![
+                step(sidebar_link("shell", Icon::new(Lucide::SquareTerminal), "Abrir shell"))
+                    .id(("primeiro-shell", id as u64))
+                    .debug_selector(|| format!("primeiro-shell-{id}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_project_shell(id, window, cx)
+                    }))
+                    .into_any_element(),
+                step(sidebar_link("primeiro", Icon::new(IconName::Plus), "Novo terminal"))
                     .id(("primeiro", id as u64))
-                    .mx(px(8.))
-                    .pl(px(31.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_new_task(Some(id), window, cx)
                     }))
-                    .into_any_element()]
-            };
+                    .into_any_element(),
+            ]
+        };
+        let board = self.render_board_row(id, cx);
+        let lines = rows.len() + board.is_some() as usize;
+        let rows: Vec<_> = board.into_iter().chain(rows).collect();
         // Os botões só aparecem com o mouse em cima, no lugar da contagem.
         let actions = div()
             .absolute()
@@ -514,6 +534,19 @@ impl Workspace {
                     }),
                 ))
             })
+            .children(self.board_switch(id, cx))
+            .child(
+                icon_button(
+                    ("shell-em", id as u64),
+                    Lucide::SquareTerminal,
+                    "Abrir shell neste projeto",
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_project_shell(id, window, cx)
+                    }),
+                )
+                .debug_selector(|| format!("shell-em-{id}")),
+            )
             .child(icon_button(
                 ("nova-em", id as u64),
                 IconName::Plus,
@@ -562,7 +595,7 @@ impl Workspace {
             )
             .child(motion::reveal(
                 ("conteudo", id as u64),
-                rows_height(count.max(1)),
+                rows_height(lines),
                 open,
                 row_list(rows),
             ))
@@ -574,12 +607,15 @@ impl Workspace {
         &self,
         task: &Task,
         in_active: bool,
+        helper: bool,
         awake: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = task.id;
+        let indent = if helper { 18. } else { 0. };
         let on = self.active == Some(id) && self.page == Page::Task;
         let status = self.status(id, cx);
+        let said = self.status_text(id, cx);
         let (added, removed) = self.totals.get(&id).copied().unwrap_or_default();
         let place = if in_active { "ativa" } else { "tarefa" };
         let group = SharedString::from(format!("{place}-{id}"));
@@ -600,6 +636,8 @@ impl Workspace {
             .then(|| self.visible_tasks().iter().position(|t| *t == id))
             .flatten()
             .filter(|n| *n < 9);
+        // Trabalhando, a linha só tem o tempo e sobra lugar.
+        let project_from = if status == Some(Status::Working) { 250. } else { 330. };
         let row = div()
             .id((place, id as u64))
             .group(group.clone())
@@ -608,7 +646,12 @@ impl Workspace {
             .mx(px(8.))
             .px(px(10.))
             // Dentro do projeto, o nome alinha com o nome do projeto.
-            .when(!in_active, |d| d.pl(px(34.)))
+            .when(!in_active, |d| d.pl(px(34. + indent)))
+            // O fio que liga o ajudante a quem o abriu.
+            .when(helper, |d| {
+                let thread = div().absolute().left(px(17.)).top(px(-GAP)).bottom(px(0.));
+                d.child(thread.w(px(1.)).bg(line_strong()))
+            })
             .rounded(px(7.))
             .flex()
             .items_center()
@@ -625,9 +668,10 @@ impl Workspace {
                     div()
                         .id("estado")
                         .flex_none()
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(status_label(status)).build(window, cx)
-                        })
+                        .tooltip(tip(match &project {
+                            Some(name) => format!("{said} · {name}"),
+                            None => said.to_string(),
+                        }))
                         .child(motion::live_mark(status, awake)),
                 )
             })
@@ -642,30 +686,41 @@ impl Workspace {
                     .child(task.title.clone()),
             )
             .children(self.render_row_badges(id, in_active, cx))
-            // Na barra estreita o tempo vale mais que o nome do projeto.
-            .when(in_active && self.sidebar_width >= 250., |d| {
+            // Na barra estreita o estado e o tempo valem mais que o nome do projeto, que
+            // continua na dica do ponto.
+            .when(in_active && self.sidebar_width >= project_from, |d| {
                 d.children(project.map(|p| {
                     div().max_w(px(90.)).truncate().text_size(px(12.)).text_color(faint()).child(p)
                 }))
             })
-            // Dentro do projeto o sinal fica no recuo: os botões do hover cobrem a direita.
-            // Sem sinal, o recuo mostra o logo do agente.
-            .children(match self.render_clash_mark(id, place) {
-                mark if in_active => mark,
-                mark => mark
-                    .or_else(|| {
-                        let icon = task_icon(&task.harness)?.size(px(13.));
-                        Some(icon.text_color(faint()).into_any_element())
-                    })
-                    .map(|m| {
-                        div().absolute().left(px(12.)).top(px(11.)).child(m).into_any_element()
-                    }),
+            .children(self.render_clash_mark(id, place, cx).map(|m| {
+                // Com o mouse em cima, quem aparece é o que vem com os botões.
+                div()
+                    .flex_none()
+                    .child(m)
+                    .when(!in_active, |d| d.group_hover(group.clone(), |s| s.opacity(0.)))
+            }))
+            .when(!in_active, |d| {
+                d.children(task_icon(&self.shown_harness(task)).map(|icon| {
+                    let icon = icon.size(px(13.)).text_color(faint());
+                    div().absolute().left(px(12. + indent)).top(px(11.)).child(icon)
+                }))
             })
             .when(!in_active, |d| {
                 d.child(div().flex_none().group_hover(group.clone(), |s| s.opacity(0.)).map(|d| {
                     match number {
                         Some(n) => d.child(keycap((n + 1).to_string())),
-                        None => d.child(stat(added, removed)),
+                        None => match self.helper_mark(id, helper, cx) {
+                            Some((said, color)) => d.child(
+                                div()
+                                    .max_w(px(110.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(color)
+                                    .child(said),
+                            ),
+                            None => d.child(stat(added, removed)),
+                        },
                     }
                 }))
             })
@@ -680,7 +735,27 @@ impl Workspace {
                         .opacity(0.)
                         .group_hover(group, |s| s.opacity(1.))
                         .flex()
+                        .items_center()
+                        // Os botões cobrem o sinal de conflito da linha: ele vem junto.
+                        .children(
+                            self.render_clash_mark(id, "botoes", cx)
+                                .map(|m| div().px(px(6.)).child(m)),
+                        )
                         .children(self.compare_row_button(id, cx))
+                        .when(self.is_pilot(id), |d| {
+                            d.child(
+                                icon_button(
+                                    ("cancelar-ajudantes", id as u64),
+                                    Lucide::UserX,
+                                    "Não deixar abrir mais ajudantes",
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.stop_pilot(id, cx)
+                                    }),
+                                )
+                                .size(px(24.)),
+                            )
+                        })
                         .child(
                             icon_button(
                                 ("renomear-tarefa", id as u64),
@@ -735,6 +810,31 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// O que um ajudante, ou um fluxo andando, está fazendo agora.
+    fn helper_mark(&self, id: i64, helper: bool, cx: &gpui::App) -> Option<(String, gpui::Hsla)> {
+        let flow = self.run_line(id);
+        if self
+            .runs
+            .get(&id)
+            .is_some_and(|l| l.run.progress == crate::flow::engine::Progress::Cancelled)
+        {
+            return Some(("cancelado".into(), muted()));
+        }
+        match self.status(id, cx)? {
+            Status::NeedsReply if helper || flow.is_some() => {
+                Some(("precisa de você".into(), coral()))
+            }
+            Status::Working if helper || flow.is_some() => {
+                Some((flow.unwrap_or("trabalhando".into()), muted()))
+            }
+            Status::Done | Status::Exited(_) if helper && flow.is_some() => {
+                Some(("pronta".into(), green()))
+            }
+            Status::Exited(code) if code != 0 => Some((format!("falha, código {code}"), coral())),
+            _ => None,
+        }
+    }
+
     fn render_tabs(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let id = task.id;
         let set = self.terminals.get(&id);
@@ -745,14 +845,10 @@ impl Workspace {
             .flat_map(|s| s.tabs.iter().enumerate())
             .map(|(i, tab)| {
                 let on = set.is_some_and(|s| s.active == i);
-                let label: SharedString = if tab.agent {
-                    let name = self.harness(&task.harness).name;
-                    match &task.model {
-                        Some(model) => format!("{name} · {model}").into(),
-                        None => name.into(),
-                    }
-                } else {
-                    tab.label.clone()
+                let name = self.tab_name(task, tab);
+                let label: SharedString = match &task.model {
+                    Some(model) if tab.agent => format!("{name} · {model}").into(),
+                    _ => name,
                 };
                 let group = SharedString::from(format!("aba-{i}"));
                 div()
@@ -778,8 +874,8 @@ impl Workspace {
                     ))
                     .children(self.render_command_mark(&tab.view, cx))
                     .children(
-                        agent_icon(&task.harness)
-                            .filter(|_| tab.agent)
+                        self.tab_harness(task, tab)
+                            .and_then(|id| agent_icon(&id))
                             .map(|i| div().mr(px(3.)).child(i.size(px(13.)))),
                     )
                     .child(label)
@@ -813,6 +909,13 @@ impl Workspace {
             .items_center()
             .gap(px(4.))
             .children(tabs)
+            .children(self.quick_ralph_tabs(task.project_id, cx))
+            .child(
+                chip("novo-ralph", false)
+                    .child("Ralph")
+                    .debug_selector(|| "novo-ralph".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_ralph(w, cx))),
+            )
             .when(agent_gone, |d| {
                 d.child(
                     div()
@@ -857,6 +960,9 @@ impl Workspace {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(lost) = self.render_lost_run(id).filter(|_| current.is_none()) {
+            return lost;
+        }
         let Some(task) = self.task(id) else { return div().into_any_element() };
         let status = self.status(id, cx);
         let on_agent = current.is_some_and(|t| t.agent);
@@ -916,14 +1022,12 @@ impl Workspace {
                             .justify_between()
                             .text_size(px(13.))
                             .text_color(muted())
-                            .child(format!(
-                                "O {what} foi {}.",
-                                match status {
-                                    Some(Status::Exited(0)) | None => "encerrado".to_string(),
-                                    Some(Status::Exited(c)) => format!("encerrado com erro {c}"),
-                                    _ => String::new(),
+                            .child(match status {
+                                Some(Status::Exited(c)) if c != 0 => {
+                                    format!("O processo do {what} falhou com código {c}.")
                                 }
-                            ))
+                                _ => format!("O {what} foi encerrado."),
+                            })
                             .child(restart(cx)),
                     )
                 })
@@ -959,15 +1063,19 @@ impl Workspace {
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let no_projects = self.projects.is_empty();
-        let (title, text) = if no_projects {
+        // O mesmo projeto que Ctrl Shift T usa sem nada aberto.
+        let first = self.projects.first().map(|p| p.name.clone());
+        let (title, text) = if first.is_none() {
             (
                 "Vários terminais, uma janela",
                 "Abra a pasta de um projeto. Cada terminal pode ter uma cópia do código com \
                  branch própria, e você escolhe o que roda nele.",
             )
         } else {
-            ("Nenhum terminal aberto", "Abra um e escolha o que roda nele: seu shell ou um agente.")
+            (
+                "Nenhum terminal aberto",
+                "Abra seu shell agora, ou um novo terminal para escolher um agente.",
+            )
         };
         center()
             .child(logo(64.))
@@ -984,18 +1092,33 @@ impl Workspace {
                     .text_color(muted())
                     .child(text),
             )
-            .child(if no_projects {
-                primary(
+            .map(|d| match first {
+                None => d.child(primary(
                     "abrir-primeiro",
                     "Abrir projeto",
                     cx.listener(|this, _, window, cx| this.open_add_project(window, cx)),
-                )
-            } else {
-                primary(
-                    "criar-primeira",
-                    "Novo terminal",
-                    cx.listener(|this, _, window, cx| this.open_new_task(None, window, cx)),
-                )
+                )),
+                Some(project) => d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(
+                            primary(
+                                "abrir-shell",
+                                format!("Abrir shell em {project}"),
+                                cx.listener(|this, _, window, cx| this.open_shell(window, cx)),
+                            )
+                            .debug_selector(|| "abrir-shell".into())
+                            .child(enter_key()),
+                        )
+                        .child(secondary(
+                            "criar-primeira",
+                            "Novo terminal",
+                            cx.listener(|this, _, window, cx| this.open_new_task(None, window, cx)),
+                        )),
+                ),
             })
             .into_any_element()
     }
@@ -1033,7 +1156,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(px(14.))
-                        .child(toast.text)
+                        .child(div().min_w_0().child(toast.text))
                         .children(toast.action.map(|(label, run)| {
                             secondary(
                                 "aviso-acao",
@@ -1121,7 +1244,7 @@ fn divider(which: Divider, cx: &mut Context<Workspace>) -> impl IntoElement {
 
 pub const TOP: f32 = 46.;
 /// Alturas fixas: o recolher precisa saber até onde abrir.
-const ROW: f32 = 34.;
+pub const ROW: f32 = 34.;
 const GAP: f32 = 2.;
 const SECTION: f32 = 32.;
 

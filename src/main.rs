@@ -1,17 +1,21 @@
 mod commands;
 mod conflict;
+mod control;
 mod delivery;
 mod flow;
 mod git;
 mod harness;
 mod issues;
+mod kanban;
 mod process;
 mod queue;
 mod store;
+mod sys;
 mod term;
 mod text;
 mod ui;
 mod usage;
+mod waiting;
 
 use std::borrow::Cow;
 
@@ -49,6 +53,7 @@ icon_assets!(
         PanelLeft,
         X,
         Trash,
+        UserX,
         LogOut,
         ArrowDown,
         MessageSquare,
@@ -94,7 +99,8 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    // Só na frente: o texto de um pedido também pode ter "-V".
+    if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("enxame {}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -110,16 +116,23 @@ fn main() {
         }
         return;
     }
+    // Chamado pelos hooks de um agente que o Enxame abriu.
+    if let Some(code) = control::observe::run(&args) {
+        std::process::exit(code);
+    }
+    if let Some(code) = control::cli::run(&args) {
+        std::process::exit(code);
+    }
+    // Um comando errado não pode abrir outra janela.
+    if let Some(unknown) = args.first() {
+        eprintln!("Não conheço “{unknown}”. Veja: enxame ajuda");
+        std::process::exit(2);
+    }
     gpui_platform::application().with_assets(AppAssets).run(|cx| {
         gpui_component::init(cx);
         ui::theme::init(cx);
         cx.set_reduce_motion(ui::motion::system_reduces_motion());
-        term::bind_keys(cx);
-        ui::workspace::bind_keys(cx);
-        ui::flows::bind_keys(cx);
-        ui::delivery::bind_keys(cx);
-        ui::bind_start_keys(cx);
-        ui::attention::bind_keys(cx);
+        ui::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

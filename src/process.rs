@@ -2,13 +2,42 @@
 
 use std::{
     io::Read,
-    os::unix::process::CommandExt as _,
     process::{Command, Stdio},
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::sys::{self, boot, started};
+
+/// Um programa que continua reconhecível depois de o app fechar: o número sozinho pode já
+/// ser de outro.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    /// A inicialização do computador e o instante, dentro dela, em que o programa começou.
+    pub born: String,
+}
+
+impl Process {
+    /// `None` se o programa já terminou.
+    pub fn of(pid: u32) -> Option<Self> {
+        Some(Self { pid, born: format!("{}:{}", boot()?, started(pid)?) })
+    }
+
+    /// Ele, ou algo do grupo que ele liderava, continua rodando.
+    pub fn alive(&self) -> bool {
+        if started(self.pid).is_some() {
+            return Self::of(self.pid).as_ref() == Some(self);
+        }
+        // O líder pode sair antes dos filhos, e o número não é reaproveitado enquanto o grupo
+        // existir. Depois de reiniciar o computador, é outro grupo.
+        let same_boot = boot().is_some_and(|b| self.born.split(':').next() == Some(b.as_str()));
+        same_boot && sys::group_alive(self.pid)
+    }
+}
 
 /// O que passar disto em cada saída é descartado.
 const MAX_OUTPUT: usize = 1 << 20;
@@ -30,13 +59,7 @@ impl Output {
 /// Bloqueia; chame fora da thread da interface.
 pub fn run(mut cmd: Command, timeout: Duration) -> Result<Output> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // SAFETY: `setsid` é seguro entre o fork e o exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    sys::isolate(&mut cmd);
     let name = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn().with_context(|| format!("não abri {name}"))?;
     let out = read(child.stdout.take().context("sem saída")?);
@@ -49,11 +72,9 @@ pub fn run(mut cmd: Command, timeout: Duration) -> Result<Output> {
         if started.elapsed() > timeout {
             // O grupo todo: um hook ou um ssh pendurado morre junto. Primeiro com
             // educação, para o git apagar o próprio `index.lock`.
-            let group = -(child.id() as i32);
-            // SAFETY: o filho é líder do próprio grupo.
-            unsafe { libc::kill(group, libc::SIGTERM) };
+            sys::ask_to_end(child.id());
             std::thread::sleep(Duration::from_millis(500));
-            unsafe { libc::kill(group, libc::SIGKILL) };
+            sys::kill(child.id());
             child.wait().ok();
             bail!("Demorou mais de {} s e foi interrompido.", timeout.as_secs());
         }
@@ -91,11 +112,33 @@ fn drain(rx: Receiver<Vec<u8>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt as _;
 
     fn sh(script: &str, timeout: Duration) -> Result<Output> {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         run(cmd, timeout)
+    }
+
+    #[test]
+    fn a_process_is_recognized_until_the_whole_group_ends() {
+        let mut leader = Command::new("sh");
+        // O filho ignora o fim do líder.
+        leader.args(["-c", "sleep 60 & read x"]).stdin(Stdio::piped()).process_group(0);
+        let mut leader = leader.spawn().unwrap();
+        let seen = Process::of(leader.id()).unwrap();
+        assert!(seen.alive());
+        assert!(!Process { born: "outro:1".into(), ..seen.clone() }.alive(), "número reusado");
+        drop(leader.stdin.take());
+        leader.wait().unwrap();
+        assert!(seen.alive(), "o filho continua");
+        // SAFETY: é o grupo criado acima.
+        unsafe { libc::kill(-(seen.pid as i32), libc::SIGKILL) };
+        let limit = Instant::now() + Duration::from_secs(10);
+        while seen.alive() {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

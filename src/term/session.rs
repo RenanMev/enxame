@@ -25,6 +25,7 @@ use parking_lot::{FairMutex, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use super::palette;
+use crate::{process::Process, sys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dims {
@@ -48,6 +49,7 @@ impl Dimensions for Dims {
 #[derive(Debug)]
 pub enum SessionEvent {
     Output,
+    Bell,
     CopyToClipboard(String),
     Exited(i32),
 }
@@ -67,6 +69,7 @@ pub struct Proxy {
     input: mpsc::Sender<Vec<u8>>,
     ui: async_channel::Sender<SessionEvent>,
     size: Arc<Mutex<WindowSize>>,
+    rang: Arc<AtomicBool>,
 }
 
 impl EventListener for Proxy {
@@ -87,6 +90,12 @@ impl EventListener for Proxy {
             Event::ClipboardStore(_, text) => {
                 self.ui.try_send(SessionEvent::CopyToClipboard(text)).ok();
             }
+            // Um programa pode tocar milhares de vezes; uma na fila basta.
+            Event::Bell => {
+                if !self.rang.swap(true, Ordering::AcqRel) {
+                    self.ui.try_send(SessionEvent::Bell).ok();
+                }
+            }
             // Ler a área de transferência a pedido do programa fica bloqueado:
             // o conteúdo pode ser uma senha.
             _ => {}
@@ -102,9 +111,13 @@ pub struct Session {
     pub dims: Dims,
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
+    /// Alguém o encerrou com um sinal; o código sozinho pareceria uma falha comum.
+    stopped: Arc<AtomicBool>,
     /// Marcado pela thread de leitura e limpo pela interface: junta várias
     /// leituras num único redesenho.
     pub dirty: Arc<AtomicBool>,
+    /// O mesmo para a campainha.
+    pub rang: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -119,8 +132,10 @@ impl Session {
             pixel_height: 0,
         })?;
 
-        let mut cmd = CommandBuilder::new(&launch.program);
-        cmd.args(&launch.args);
+        let (program, args) =
+            sys::launch(&launch.program, &launch.args, launch.path_env.as_deref());
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
         cmd.cwd(&launch.cwd);
         if let Some(path) = &launch.path_env {
             cmd.env("PATH", path);
@@ -150,7 +165,13 @@ impl Session {
             cell_width: 8,
             cell_height: 18,
         }));
-        let proxy = Proxy { input: input_tx.clone(), ui: ui_tx.clone(), size: size.clone() };
+        let rang = Arc::new(AtomicBool::new(false));
+        let proxy = Proxy {
+            input: input_tx.clone(),
+            ui: ui_tx.clone(),
+            size: size.clone(),
+            rang: rang.clone(),
+        };
         let config = Config {
             scrolling_history: 5_000,
             kitty_keyboard: true,
@@ -169,7 +190,7 @@ impl Session {
         })?;
 
         let mut reader = pair.master.try_clone_reader()?;
-        let fd = pair.master.as_raw_fd();
+        let waiter = sys::Waiter::new(&*pair.master);
         let dirty = Arc::new(AtomicBool::new(false));
         let reader_thread = {
             let (term, dirty, ui) = (term.clone(), dirty.clone(), ui_tx.clone());
@@ -184,7 +205,7 @@ impl Session {
                 loop {
                     // Um quadro sincronizado (modo 2026) aberto e nunca fechado
                     // congelaria a tela; depois de 150 ms ele é liberado.
-                    if parser.sync_bytes_count() > 0 && !readable(fd, 150) {
+                    if parser.sync_bytes_count() > 0 && !waiter.readable(150) {
                         parser.stop_sync(&mut *term.lock());
                         wake();
                     }
@@ -204,10 +225,14 @@ impl Session {
         };
 
         let exited = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
         {
-            let exited = exited.clone();
+            let (exited, stopped) = (exited.clone(), stopped.clone());
             std::thread::Builder::new().name("pty-fim".into()).spawn(move || {
-                let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
+                let end = child.wait();
+                let by = end.as_ref().ok().and_then(|s| s.signal());
+                stopped.store(end.is_err() || by.is_some_and(sys::asks_to_stop), Ordering::Release);
+                let code = end.map(|s| s.exit_code() as i32).unwrap_or(-1);
                 exited.store(true, Ordering::Release);
                 // Dá à leitura a chance de entregar as últimas linhas.
                 for _ in 0..20 {
@@ -220,9 +245,24 @@ impl Session {
             })?;
         }
 
-        let session =
-            Session { term, input: input_tx, master: pair.master, size, dims, pid, exited, dirty };
+        let session = Session {
+            term,
+            input: input_tx,
+            master: pair.master,
+            size,
+            dims,
+            pid,
+            exited,
+            stopped,
+            dirty,
+            rang,
+        };
         Ok((session, ui_rx))
+    }
+
+    /// O programa não terminou sozinho: um sinal o encerrou.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// `false`: o programa fechou e ninguém vai ler.
@@ -261,6 +301,19 @@ impl Session {
             })
             .ok();
         true
+    }
+
+    /// A linha de comando do programa em primeiro plano; `None` se for o próprio shell.
+    pub fn foreground(&self) -> Option<Vec<String>> {
+        if self.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        sys::foreground(&*self.master, self.pid)
+    }
+
+    /// O programa que a sessão abriu; `None` se ele já terminou.
+    pub fn process(&self) -> Option<Process> {
+        self.pid.and_then(Process::of)
     }
 
     /// Texto visível na parte ativa da tela, uma linha por linha.
@@ -306,15 +359,15 @@ pub fn wait_closed() {
 impl Session {
     /// Encerra o programa e o que ele tiver iniciado no mesmo grupo.
     pub fn close(&mut self) {
-        let Some(pid) = self.pid.take().map(|p| p as i32) else { return };
+        let Some(pid) = self.pid.take() else { return };
         if self.exited.load(Ordering::Acquire) {
             return;
         }
         CLOSING.fetch_add(1, Ordering::AcqRel);
-        unsafe { libc::kill(-pid, libc::SIGHUP) };
+        sys::hang_up(pid);
         std::thread::spawn(move || {
             // O líder pode sair antes dos filhos: o que conta é o grupo.
-            let gone = || unsafe { libc::kill(-pid, 0) } != 0;
+            let gone = || !sys::group_alive(pid);
             for _ in 0..30 {
                 if gone() {
                     break;
@@ -322,7 +375,7 @@ impl Session {
                 std::thread::sleep(Duration::from_millis(50));
             }
             if !gone() {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                sys::kill(pid);
             }
             CLOSING.fetch_sub(1, Ordering::AcqRel);
         });
@@ -333,12 +386,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-fn readable(fd: Option<i32>, timeout_ms: i32) -> bool {
-    let Some(fd) = fd else { return true };
-    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut poll, 1, timeout_ms) != 0 }
 }
 
 /// Texto colado nunca pode conter ESC: um `ESC[201~` no meio encerraria a
@@ -385,6 +432,41 @@ mod tests {
         let (s, rx) = sh("printf 'ol\\303\\241 \\033[31mverm\\033[0m'; exit 3");
         assert_eq!(wait_exit(&rx), 3);
         assert_eq!(s.screen_text().lines().next(), Some("olá verm"));
+    }
+
+    #[test]
+    fn a_signal_is_told_apart_from_a_failure() {
+        let run = |script: &str| {
+            let (s, rx) = sh(script);
+            (wait_exit(&rx), s.stopped())
+        };
+        for signal in ["HUP", "INT", "QUIT", "TERM", "KILL"] {
+            assert_eq!(run(&format!("ulimit -c 0; kill -{signal} $$")), (1, true), "{signal}");
+        }
+        assert_eq!(run("ulimit -c 0; kill -SEGV $$"), (1, false));
+        assert_eq!(run("exit 1"), (1, false));
+        assert_eq!(run("exit 0"), (0, false));
+    }
+
+    #[test]
+    fn bells_arrive_once_until_they_are_handled() {
+        // O BEL que fecha um título de janela não é campainha.
+        let (s, rx) = sh("printf '\\033]0;titulo\\007'; read x; printf '\\007\\007\\007fim'");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!s.rang.load(Ordering::Acquire));
+        s.write("\r");
+        let (mut bells, start) = (0, Instant::now());
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(5), "o processo não terminou");
+            match rx.try_recv() {
+                Ok(SessionEvent::Bell) => bells += 1,
+                Ok(SessionEvent::Exited(_)) => break,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert_eq!(bells, 1);
+        assert!(s.screen_text().contains("fim"));
     }
 
     #[test]
@@ -435,6 +517,20 @@ mod tests {
         wait_closed();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(alive_in_group(pid), 0);
+    }
+
+    #[test]
+    fn the_program_in_front_is_seen_until_it_leaves() {
+        let (s, _rx) = sh("set -m; sleep 1; read x");
+        let until = |want: Option<&str>| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while s.foreground().as_ref().map(|a| a[0].as_str()) != want {
+                assert!(Instant::now() < end, "esperava {want:?}: {:?}", s.foreground());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until(Some("sleep"));
+        until(None);
     }
 
     #[test]

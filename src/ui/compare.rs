@@ -38,6 +38,8 @@ pub struct Extra {
     pub issues: Option<IssuePicker>,
     pub list: Option<PromptList>,
     pub naming: Option<Naming>,
+    /// A tarefa do quadro, com o projeto dela, que este terminal vai levar.
+    pub card: Option<(i64, i64)>,
 }
 
 impl Extra {
@@ -146,6 +148,7 @@ impl Workspace {
             self.toggle_compare(window, cx);
         }
         let Some(Modal::NewTask(form)) = &mut self.modal else { return };
+        let isolated = form.isolates();
         let agents = &mut form.extra.agents;
         match agents.iter().position(|a| *a == id) {
             // Sempre sobra um.
@@ -158,8 +161,12 @@ impl Workspace {
         let first = agents[0].clone();
         form.error = None;
         let flow = form.flow.take();
+        let reload = !isolated && form.isolates();
         if flow.is_some() || form.harness != first {
             self.choose_harness(first, window, cx);
+        }
+        if reload {
+            self.load_base(cx);
         }
         cx.notify();
     }
@@ -170,6 +177,12 @@ impl Workspace {
         if matches!(self.modal, Some(Modal::Prompts(_))) {
             self.submit_list(window, cx);
             return true;
+        }
+        match &self.modal {
+            Some(Modal::Card(_)) => self.submit_card(window, cx),
+            Some(Modal::Columns(_)) => self.submit_columns(window, cx),
+            Some(Modal::CardIssues(_)) => self.pick_issue(None, window, cx),
+            _ => {}
         }
         let Some(Modal::NewTask(form)) = &self.modal else { return false };
         if form.extra.issues.is_some() {
@@ -183,7 +196,6 @@ impl Workspace {
         if form.flow.is_some() {
             return false;
         }
-        let isolate = form.worktree && form.can_isolate;
         let branch = form
             .extra
             .branch
@@ -191,10 +203,10 @@ impl Workspace {
             .map(|b| b.read(cx).value().trim().trim_start_matches("enxame/").to_string())
             .filter(|b| !b.is_empty());
         let many = form.extra.count() > 1;
-        if !many && !(branch.is_some() && isolate) {
+        if !many && !(branch.is_some() && form.isolates()) {
             return false;
         }
-        if form.busy || form.checking {
+        if form.busy || form.checking || form.waits_for_base() {
             return true;
         }
         let request = if form.harness == harness::TERMINAL {
@@ -217,7 +229,7 @@ impl Workspace {
         let name = form.name.read(cx).value().to_string();
         let model =
             Some(form.model.read(cx).value().trim().to_string()).filter(|m| !m.is_empty() && !many);
-        let project = form.project;
+        let (project, commit, cancel) = (form.project, form.shown_base(), form.cancel.clone());
         let base = task_title(&name, &request, &self.harness(&agents[0]).name);
         let branch = branch.unwrap_or_else(|| base.clone());
         let attempts: Vec<Attempt> = agents
@@ -237,8 +249,12 @@ impl Workspace {
             form.error = error.clone().map(Into::into);
         }
         cx.notify();
-        if error.is_none() {
-            self.create_attempts(project, attempts, model, request, window, cx);
+        if let Some(commit) = commit.filter(|_| error.is_none()) {
+            // Como na lista, vale o último dos agentes.
+            if let Some(last) = attempts.last() {
+                self.remember_harness(last.harness.clone(), cx);
+            }
+            self.create_attempts(project, attempts, model, request, commit, cancel, window, cx);
         }
         true
     }
@@ -250,22 +266,34 @@ impl Workspace {
         attempts: Vec<Attempt>,
         model: Option<String>,
         prompt: String,
+        base: String,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(project) = self.project(project_id).cloned() else { return };
+        let (root, asked) = (project.path.clone(), cancel.clone());
         let work = cx.background_spawn(async move {
-            attempts
-                .into_iter()
-                .map(|a| {
-                    let tree = git::create_worktree(&project.path, &a.slug);
-                    (a, tree)
-                })
-                .collect::<Vec<_>>()
+            let slugs: Vec<_> = attempts.iter().map(|a| a.slug.clone()).collect();
+            let trees = git::create_worktrees(&project.path, &slugs, &base, &asked)?;
+            anyhow::Ok(attempts.into_iter().zip(trees).collect::<Vec<_>>())
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                if cancel.is_set() {
+                    let trees: Vec<_> = made.into_iter().flatten().flat_map(|(_, t)| t).collect();
+                    cx.background_spawn(async move { git::undo_worktrees(&root, &trees) }).detach();
+                    return;
+                }
+                let made = match made {
+                    Ok(made) => made,
+                    Err(e) => {
+                        this.creation_failed("Não consegui criar", e, cx);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let many = made.len() > 1;
                 let (mut ids, mut failed) = (vec![], vec![]);
                 for (attempt, tree) in made {
@@ -302,6 +330,7 @@ impl Workspace {
                     }
                 }
                 this.load_groups(cx);
+                this.link_started(first, cx);
                 this.close_busy_modal();
                 this.select_task(first, window, cx);
                 for id in ids {
@@ -435,6 +464,9 @@ impl Workspace {
     /// Chamado quando um terminal sai: o número dele pode ser reaproveitado.
     pub fn after_removal(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.load_groups(cx);
+        self.load_openers();
+        // A tarefa do quadro que estava com ele ficou sem dono.
+        self.load_boards(cx);
         self.start.compare.columns.remove(&id);
         if self.start.compare.queue.first() != Some(&id) {
             return;
@@ -735,7 +767,7 @@ impl Workspace {
                             .gap(px(10.))
                             .text_size(px(12.))
                             .text_color(faint())
-                            .child(status_label(status))
+                            .child(self.status_text(id, cx))
                             .child(count)
                             .child(stat(added, removed)),
                     ),

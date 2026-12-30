@@ -85,6 +85,13 @@ impl Queue {
         }
     }
 
+    /// Nada espera para sair, e o último que saiu já foi visto em andamento.
+    pub fn settled(&self, now: Instant) -> bool {
+        let starting = matches!(self.in_flight, Some((when, false))
+            if now.saturating_duration_since(when) < NO_SIGNAL);
+        self.items.is_empty() && !starting
+    }
+
     /// Só sai da fila o que foi de fato enviado; recusado continua no lugar.
     pub fn result(&mut self, id: i64, r: Delivery, now: Instant) {
         if r == Delivery::Sent {

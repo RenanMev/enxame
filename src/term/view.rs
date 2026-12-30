@@ -23,10 +23,10 @@ use super::{
     element::{Metrics, TerminalElement},
     keys, palette,
     session::{Dims, Launch, Proxy, Session, SessionEvent},
-    status::{asks_for_reply, Status, Tracker},
+    status::{asks_for_reply, Event, Origin, Status, Tracker},
 };
 
-use crate::ui::theme;
+use crate::{process::Process, ui::theme};
 
 actions!(terminal, [Copy, Paste, ScrollPageUp, ScrollPageDown, ZoomIn, ZoomOut, ZoomReset]);
 
@@ -56,6 +56,7 @@ pub fn bind_keys(cx: &mut App) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TerminalEvent {
+    /// O estado mudou, ou o mesmo estado agora é de outro pedido.
     StatusChanged(Status),
 }
 
@@ -69,6 +70,15 @@ pub enum Delivery {
     Draft,
     /// O programa já saiu.
     Closed,
+    /// O texto colado não apareceu na tela: pode não ser o campo de pedidos.
+    Unseen,
+}
+
+/// Um texto colado e ainda não enviado.
+pub struct Pasted {
+    text: String,
+    before: String,
+    touches: u64,
 }
 
 type Started = (Session, async_channel::Receiver<SessionEvent>);
@@ -84,6 +94,10 @@ pub struct TerminalView {
     last_output: Instant,
     /// Caracteres digitados e não enviados; `UNKNOWN` quando não dá para contar.
     draft: usize,
+    /// Quantas vezes a pessoa mexeu no terminal.
+    touches: u64,
+    /// A pessoa mandou parar pelo teclado.
+    asked_to_stop: bool,
     selecting: bool,
     /// Botão que o programa do terminal está acompanhando.
     reporting: Option<MouseButton>,
@@ -125,6 +139,8 @@ impl TerminalView {
             ticker: None,
             last_output: Instant::now(),
             draft: 0,
+            touches: 0,
+            asked_to_stop: false,
             selecting: false,
             reporting: None,
             last_cell: None,
@@ -134,8 +150,53 @@ impl TerminalView {
         }
     }
 
+    pub fn foreground(&self) -> Option<Vec<String>> {
+        self.session.foreground()
+    }
+
+    /// O programa desta aba, para reconhecê-lo depois de reabrir o app.
+    pub fn process(&self) -> Option<Process> {
+        self.session.process()
+    }
+
     pub fn status(&self) -> Status {
         self.tracker.status
+    }
+
+    /// O programa saiu com `code` porque alguém o interrompeu. Há os que tratam o Ctrl C e
+    /// saem com 0, e o shell soma 128 ao número do sinal que encerrou um filho.
+    pub fn cancelled(&self, code: i32) -> bool {
+        self.asked_to_stop || self.session.stopped() || crate::sys::interrupted(code)
+    }
+
+    /// Que sinal levou ao estado atual.
+    pub fn origin(&self) -> Option<Origin> {
+        self.tracker.origin()
+    }
+
+    /// Quantas vezes a pessoa mexeu aqui.
+    pub fn touches(&self) -> u64 {
+        self.touches
+    }
+
+    /// O hook do agente avisou um pedido de permissão. Nada é respondido por isso.
+    pub fn agent_asks(&mut self, cx: &mut Context<Self>) {
+        self.with_status(cx, |t| t.permission(Instant::now()));
+    }
+
+    /// O hook do agente avisou o fim do turno.
+    pub fn agent_ended_turn(&mut self, cx: &mut Context<Self>) {
+        self.with_status(cx, |t| t.turn_end(Instant::now()));
+    }
+
+    /// O que espera a pessoa neste terminal.
+    pub fn event(&self) -> Option<Event> {
+        self.tracker.event()
+    }
+
+    /// A pergunta que ainda pode estar na tela.
+    pub fn question(&self) -> Option<Event> {
+        self.tracker.question()
     }
 
     pub fn term(&self) -> Arc<FairMutex<Term<Proxy>>> {
@@ -164,11 +225,25 @@ impl TerminalView {
     /// Cola e envia em nome do app. Nunca por cima de uma pergunta; por cima de um
     /// rascunho, só com `force`.
     pub fn deliver(&mut self, text: &str, force: bool, cx: &mut Context<Self>) -> Delivery {
+        match self.paste_for_app(text, force, cx) {
+            Ok(_) => self.press_enter(cx),
+            Err(refusal) => refusal,
+        }
+    }
+
+    /// Só cola. O texto de outro agente não ganha um Enter antes de `landed` confirmar
+    /// onde ele caiu: num menu que o app não reconhece, o Enter aprovaria algo.
+    pub fn paste_for_app(
+        &mut self,
+        text: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Pasted, Delivery> {
         if self.asking() {
-            return Delivery::Asking;
+            return Err(Delivery::Asking);
         }
         if self.draft > 0 && !force {
-            return Delivery::Draft;
+            return Err(Delivery::Draft);
         }
         // Sem colagem marcada, cada quebra de linha enviaria um pedaço do texto.
         let text = if self.session.mode().contains(TermMode::BRACKETED_PASTE) {
@@ -177,7 +252,29 @@ impl TerminalView {
             text.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         self.session.term.lock().scroll_display(Scroll::Bottom);
-        if !(self.session.paste(&text) && self.session.write(vec![b'\r'])) {
+        let before = self.session.screen_text();
+        if !self.session.paste(&text) {
+            return Err(Delivery::Closed);
+        }
+        self.draft = UNKNOWN;
+        self.with_status(cx, |t| t.input(Instant::now()));
+        cx.notify();
+        Ok(Pasted { text, before, touches: self.touches })
+    }
+
+    /// O resto de um texto cuja primeira linha já apareceu no campo.
+    pub fn paste_rest(&mut self, pasted: &mut Pasted, rest: &str) {
+        pasted.text = format!("{}\n{rest}", pasted.text);
+        self.session.paste(&format!("\n{rest}"));
+    }
+
+    /// Sem colagem marcada o programa lê letra por letra, e uma delas pode ser um atalho.
+    pub fn takes_paste(&self) -> bool {
+        self.session.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn press_enter(&mut self, cx: &mut Context<Self>) -> Delivery {
+        if !self.session.write(vec![b'\r']) {
             return Delivery::Closed;
         }
         self.draft = 0;
@@ -186,16 +283,48 @@ impl TerminalView {
         Delivery::Sent
     }
 
+    /// O que impede um Enter depois da colagem.
+    pub fn interrupted(&self, pasted: &Pasted) -> Option<Delivery> {
+        if matches!(self.tracker.status, Status::Exited(_)) {
+            Some(Delivery::Closed)
+        } else if self.touches != pasted.touches {
+            // A pessoa mexeu no terminal: a decisão é dela.
+            Some(Delivery::Draft)
+        } else {
+            self.asking().then_some(Delivery::Asking)
+        }
+    }
+
+    /// `None`: ainda não dá para dizer. `Sent`: o fim do texto está no campo, falta o Enter.
+    pub fn landed(&self, pasted: &Pasted) -> Option<Delivery> {
+        self.interrupted(pasted).or_else(|| {
+            shows_paste(&pasted.before, &self.session.screen_text(), &pasted.text)
+                .then_some(Delivery::Sent)
+        })
+    }
+
     /// A pessoa está olhando para este terminal: "terminou" já foi visto.
     pub fn mark_seen(&mut self, cx: &mut Context<Self>) {
         self.with_status(cx, |t| t.seen());
     }
 
     fn with_status(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Tracker)) {
-        let before = self.tracker.status;
+        let before = (self.tracker.status, self.tracker.event());
+        let origin = self.tracker.origin();
         f(&mut self.tracker);
-        if self.tracker.status != before {
+        self.tell_change(before, cx);
+        if self.tracker.origin() != origin {
+            cx.notify();
+        }
+    }
+
+    fn tell_change(&self, (status, event): (Status, Option<Event>), cx: &mut Context<Self>) {
+        let now = self.tracker.event();
+        // Uma falha vista deixa de esperar, mas o terminal não encerrou de novo.
+        if self.tracker.status != status || now.is_some() && now != event {
             cx.emit(TerminalEvent::StatusChanged(self.tracker.status));
+        }
+        if self.tracker.status != status || now != event {
             cx.notify();
         }
     }
@@ -211,11 +340,15 @@ impl TerminalView {
                 }
                 self.update_search(cx);
             }
+            SessionEvent::Bell => {
+                self.session.rang.store(false, Ordering::Release);
+                self.with_status(cx, |t| t.bell(Instant::now()));
+            }
             SessionEvent::CopyToClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             SessionEvent::Exited(code) => {
-                self.with_status(cx, |t| t.exit(code));
+                self.with_status(cx, |t| t.exit(code, Instant::now()));
             }
         }
         cx.notify();
@@ -226,13 +359,10 @@ impl TerminalView {
         self.ticker = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let again = this.update(cx, |this, cx| {
-                let before = this.tracker.status;
+                let before = (this.tracker.status, this.tracker.event());
                 let session = &this.session;
                 this.tracker.tick(Instant::now(), || session.screen_text());
-                if this.tracker.status != before {
-                    cx.emit(TerminalEvent::StatusChanged(this.tracker.status));
-                    cx.notify();
-                }
+                this.tell_change(before, cx);
                 let again = this.tracker.pending();
                 if !again {
                     this.ticker = None;
@@ -254,6 +384,7 @@ impl TerminalView {
 
     /// Resposta a uma pergunta escolhida fora do terminal. Quem chama já releu a tela.
     pub fn answer(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.touches += 1;
         self.session.term.lock().scroll_display(Scroll::Bottom);
         self.session.write(bytes);
         self.with_status(cx, |t| t.answered(Instant::now()));
@@ -272,6 +403,7 @@ impl TerminalView {
             (true, true) => b"\x1bOB",
             (false, true) => b"\x1bOA",
         };
+        self.touches += 1;
         self.session.write(key.to_vec());
     }
 
@@ -281,6 +413,8 @@ impl TerminalView {
 
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.draft = leaves_draft(self.draft, &bytes, || self.asking());
+        self.asked_to_stop |= stops(&bytes);
+        self.touches += 1;
         {
             let mut term = self.session.term.lock();
             term.selection = None;
@@ -304,6 +438,7 @@ impl TerminalView {
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.session.term.lock().scroll_display(Scroll::Bottom);
         self.session.paste(text);
+        self.touches += 1;
         self.draft = UNKNOWN;
         self.with_status(cx, |t| t.input(Instant::now()));
         cx.notify();
@@ -354,7 +489,12 @@ impl TerminalView {
     }
 
     /// Avisa o programa sobre o mouse. `button` segue o protocolo do xterm.
-    fn report(&self, button: u8, pressed: bool, row: usize, col: usize, m: &Modifiers) {
+    fn report(&mut self, button: u8, pressed: bool, row: usize, col: usize, m: &Modifiers) {
+        // Passar o mouse (32) não muda nada; clicar e rolar, sim.
+        if button & 32 == 0 {
+            self.touches += 1;
+            self.tracker.touched();
+        }
         let code = button + 4 * m.shift as u8 + 8 * m.alt as u8 + 16 * m.control as u8;
         if self.session.mode().contains(TermMode::SGR_MOUSE) {
             let end = if pressed { 'M' } else { 'm' };
@@ -405,6 +545,7 @@ impl TerminalView {
                 self.selecting = true;
                 cx.notify();
             }
+            #[cfg(target_os = "linux")]
             MouseButton::Middle => {
                 if let Some(text) = cx.read_from_primary().and_then(|i| i.text()) {
                     self.paste_text(&text, cx);
@@ -460,6 +601,7 @@ impl TerminalView {
             let mut term = self.session.term.lock();
             match term.selection_to_string().filter(|t| !t.is_empty()) {
                 Some(_text) => {
+                    #[cfg(target_os = "linux")]
                     cx.write_to_primary(ClipboardItem::new_string(_text));
                 }
                 None => term.selection = None,
@@ -494,6 +636,7 @@ impl TerminalView {
                 (false, true) => "\x1bOB",
                 (false, false) => "\x1b[B",
             };
+            self.touches += 1;
             self.session.write(key.repeat(whole.unsigned_abs() as usize));
         } else {
             self.scroll(Scroll::Delta(whole), cx);
@@ -713,6 +856,13 @@ impl EntityInputHandler for TerminalView {
 
 const UNKNOWN: usize = usize::MAX;
 
+/// Ctrl C ou Ctrl \, também na forma do protocolo do kitty.
+fn stops(bytes: &[u8]) -> bool {
+    matches!(bytes, [3] | [0x1c])
+        || bytes.starts_with(b"\x1b[99;5")
+        || bytes.starts_with(b"\x1b[92;5")
+}
+
 /// Quanto texto sobra por enviar depois destas teclas. A resposta a um menu não conta.
 fn leaves_draft(before: usize, bytes: &[u8], asking: impl Fn() -> bool) -> usize {
     match bytes {
@@ -728,9 +878,45 @@ fn leaves_draft(before: usize, bytes: &[u8], asking: impl Fn() -> bool) -> usize
     }
 }
 
+/// Se a colagem apareceu inteira na tela: o fim dela, ou o resumo que os agentes mostram
+/// no lugar de um texto longo. O campo quebra linhas e desenha bordas no meio.
+fn shows_paste(before: &str, after: &str, pasted: &str) -> bool {
+    const PIECE: usize = 24;
+    let squash = |t: &str| -> String {
+        t.chars().filter(|c| !c.is_whitespace() && !('\u{2500}'..='\u{259f}').contains(c)).collect()
+    };
+    let (before, after, pasted) = (squash(before), squash(after), squash(pasted));
+    let size = pasted.chars().count();
+    let tail: String = pasted.chars().skip(size.saturating_sub(PIECE)).collect();
+    let grew = |piece: &str| {
+        !piece.is_empty() && after.matches(piece).count() > before.matches(piece).count()
+    };
+    grew(&tail) || grew("[Pasted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_only_counts_when_it_shows_up() {
+        let text =
+            "[Pedido do terminal 3, “Login”, pelo Enxame. Não foi a pessoa.]\nRode os testes";
+        let menu = "Apply this change?\n  * Keep\n    Discard";
+        assert!(!shows_paste(menu, menu, text), "um menu desconhecido engole a colagem");
+        assert!(!shows_paste(menu, "Applied!", text));
+        let field = "│ > soa.]            │\n│   Rode os te      │\n│   stes            │";
+        let text_end = "Não foi a pessoa.]\nRode os testes";
+        assert!(
+            shows_paste("│ >  │", field, &text_end[text_end.len() - 20..]),
+            "quebrado entre as bordas do campo"
+        );
+        assert!(shows_paste(">", "> [Pasted text #1 +2 lines]", text));
+        assert!(shows_paste(">", "o Enxame. Não foi a pessoa.]\n  Rode os testes", text));
+        // Só o começo chegou, ou é o mesmo pedido de antes ainda na tela.
+        assert!(!shows_paste(">", "> [Pedido do terminal 3, “Login”, pelo Enxame.", text));
+        assert!(!shows_paste(field, field, &text_end[text_end.len() - 20..]));
+    }
 
     #[test]
     fn dropped_paths() {

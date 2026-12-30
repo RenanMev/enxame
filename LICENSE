@@ -1,21 +1,34 @@
-MIT License
+# Licença de Uso Não Comercial do Enxame — versão 1.0
 
-Copyright (c) 2026 RenanMev
+Copyright (c) 2026 Renan Mev
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+## Permissões
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Os titulares dos direitos autorais concedem uma licença gratuita, mundial e
+não exclusiva para usar, copiar, modificar e redistribuir o Enxame, em código
+fonte ou em formato executável, exclusivamente para fins não comerciais.
+A redistribuição, inclusive de versões modificadas, deve ser gratuita e
+preservar este aviso de direitos autorais e o texto integral desta licença.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+## Restrições
+
+É proibido vender, revender, alugar, cobrar pelo acesso ao Enxame ou incluí-lo
+em uma oferta comercial, inclusive como parte gratuita de uma oferta paga.
+Essas restrições também se aplicam às versões modificadas.
+
+É proibido usar o Enxame ou suas versões modificadas para obter vantagem
+comercial direta ou indireta, inclusive em atividades internas de uma
+empresa, em trabalho remunerado ou para desenvolver, operar, oferecer,
+promover ou comercializar produtos ou serviços com finalidade comercial.
+
+## Componentes de terceiros
+
+As dependências, fontes e demais componentes de terceiros continuam
+regidos por suas próprias licenças.
+
+## Garantias e responsabilidade
+
+O Enxame é fornecido no estado em que se encontra, sem garantias expressas ou
+implícitas, na medida permitida pela legislação aplicável. Na mesma medida,
+os titulares dos direitos autorais não respondem por danos decorrentes do
+uso do Enxame.

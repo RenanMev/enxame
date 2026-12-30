@@ -89,12 +89,10 @@ impl Workspace {
 
     /// Setas nas listas de dentro (issues e pedidos).
     pub fn move_list(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
-        if let Some(Modal::NewTask(form)) = &mut self.modal {
-            if let Some(picker) = &mut form.extra.issues {
-                picker.step(step, cx);
-                cx.notify();
-                return true;
-            }
+        if let Some(picker) = self.issue_picker() {
+            picker.step(step, cx);
+            cx.notify();
+            return true;
         }
         let Some(list) = self.list_ref() else { return false };
         // Editando, as setas são do texto.
@@ -228,7 +226,7 @@ impl Workspace {
                 true,
                 cx,
             ),
-            Delivery::Closed => {
+            Delivery::Closed | Delivery::Unseen => {
                 self.say("Não enviei: o agente foi encerrado. Reabra e tente de novo.", true, cx)
             }
             Delivery::Draft => self.say(

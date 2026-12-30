@@ -6,16 +6,8 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use super::{
-    modals::{Modal, NewTaskForm},
-    theme::*,
-    widgets::*,
-    workspace::*,
-};
-use crate::{
-    harness,
-    issues::{self, Issue},
-};
+use super::{modals::Modal, theme::*, widgets::*, workspace::*};
+use crate::issues::{self, Issue};
 
 actions!(enxame, [FromIssue]);
 
@@ -37,6 +29,27 @@ pub struct IssuePicker {
 }
 
 impl IssuePicker {
+    pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar issue"));
+        let sub =
+            cx.subscribe_in(
+                &query,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(p) = this.issue_picker() {
+                            p.index = 0;
+                            p.scroll.scroll_to_item(0);
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.pick_issue(None, window, cx),
+                    _ => {}
+                },
+            );
+        Self { query, index: 0, scroll: ScrollHandle::new(), found: None, request: 0, _sub: sub }
+    }
+
     fn shown(&self, cx: &App) -> Vec<&Issue> {
         let query = self.query.read(cx).value().to_string();
         match &self.found {
@@ -66,49 +79,36 @@ impl Workspace {
         if !matches!(&self.modal, Some(Modal::NewTask(f)) if f.extra.issues.is_none()) {
             return;
         }
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar issue"));
-        let sub =
-            cx.subscribe_in(
-                &query,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => {
-                        if let Some(p) = this.issue_picker() {
-                            p.index = 0;
-                            p.scroll.scroll_to_item(0);
-                        }
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } => this.pick_issue(None, window, cx),
-                    _ => {}
-                },
-            );
-        let picker = IssuePicker {
-            query: query.clone(),
-            index: 0,
-            scroll: ScrollHandle::new(),
-            found: None,
-            request: 0,
-            _sub: sub,
-        };
+        let picker = IssuePicker::new(window, cx);
         if let Some(Modal::NewTask(form)) = &mut self.modal {
             form.extra.list = None;
             form.extra.issues = Some(picker);
         }
-        query.update(cx, |q, cx| q.focus(window, cx));
+        self.focus_issues(window, cx);
         self.load_issues(cx);
     }
 
-    fn issue_picker(&mut self) -> Option<&mut IssuePicker> {
+    pub fn focus_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.issue_picker() {
+            p.query.clone().update(cx, |q, cx| q.focus(window, cx));
+        }
+    }
+
+    pub fn issue_picker(&mut self) -> Option<&mut IssuePicker> {
         match &mut self.modal {
+            Some(Modal::CardIssues(picker)) => Some(picker),
             Some(Modal::NewTask(form)) => form.extra.issues.as_mut(),
             _ => None,
         }
     }
 
-    fn load_issues(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::NewTask(form)) = &self.modal else { return };
-        let Some(dir) = self.project(form.project).map(|p| p.path.clone()) else { return };
+    pub fn load_issues(&mut self, cx: &mut Context<Self>) {
+        let project = match &self.modal {
+            Some(Modal::NewTask(form)) => form.project,
+            Some(Modal::CardIssues(_)) => self.kanban.project,
+            _ => return,
+        };
+        let Some(dir) = self.project(project).map(|p| p.path.clone()) else { return };
         let Some(picker) = self.issue_picker() else { return };
         // Número global: fechar e reabrir a lista não pode repetir o anterior.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -138,25 +138,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Modal::NewTask(form)) = &self.modal else { return };
-        let Some(picker) = &form.extra.issues else { return };
+        let picker = match &self.modal {
+            Some(Modal::NewTask(form)) => form.extra.issues.as_ref(),
+            Some(Modal::CardIssues(picker)) => Some(picker),
+            _ => None,
+        };
+        let Some(picker) = picker else { return };
         let Some(issue) = picker.shown(cx).get(index.unwrap_or(picker.index)).map(|i| (*i).clone())
         else {
             return;
         };
-        // O terminal puro não recebe pedido: troca pelo último agente usado.
-        let agent = (form.flow.is_none() && form.harness == harness::TERMINAL)
-            .then(|| {
-                let last = self.tasks.iter().rev().map(|t| t.harness.clone());
-                last.chain(self.harnesses.iter().map(|h| h.id.clone()))
-                    .find(|id| self.harnesses.iter().any(|h| h.id == *id) && self.is_installed(id))
-            })
-            .flatten();
+        if matches!(self.modal, Some(Modal::CardIssues(_))) {
+            self.card_from_issue(issue, window, cx);
+            return;
+        }
+        self.prefer_agent(window, cx);
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder("nome-da-branch"));
         branch.update(cx, |b, cx| b.set_value(issue.branch(), window, cx));
-        if let Some(agent) = agent {
-            self.choose_harness(agent, window, cx);
-        }
         let Some(Modal::NewTask(form)) = &mut self.modal else { return };
         form.extra.issues = None;
         form.extra.branch = Some(branch);
@@ -173,7 +171,9 @@ impl Workspace {
 
     pub fn render_issues(
         &self,
-        form: &NewTaskForm,
+        project: i64,
+        // No quadro o projeto já está escolhido.
+        choose: bool,
         picker: &IssuePicker,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -182,7 +182,7 @@ impl Workspace {
             .iter()
             .map(|p| {
                 let id = p.id;
-                chip(("issues-de", id as u64), id == form.project).child(p.name.clone()).on_click(
+                chip(("issues-de", id as u64), id == project).child(p.name.clone()).on_click(
                     cx.listener(move |this, _, window, cx| {
                         this.choose_project(id, window, cx);
                         this.load_issues(cx);
@@ -282,13 +282,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Começar de uma issue"),
-            )
-            .when(self.projects.len() > 1, |d| {
+            .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(if choose {
+                "Começar de uma issue"
+            } else {
+                "Tarefa de uma issue"
+            }))
+            .when(choose && self.projects.len() > 1, |d| {
                 d.child(div().flex().flex_wrap().gap(px(4.)).children(projects))
             })
             .child(Input::new(&picker.query))
@@ -308,9 +307,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().text_size(px(12.)).text_color(faint()).child(
-                        "Setas escolhem, Enter preenche o formulário. Nada é enviado ainda.",
-                    ))
+                    .child(div().flex_1().text_size(px(12.)).text_color(faint()).child(if choose {
+                        "Setas escolhem, Enter preenche o formulário. Nada é enviado ainda."
+                    } else {
+                        "Setas escolhem, Enter cria a tarefa no quadro."
+                    }))
                     .child(quiet(
                         "voltar-das-issues",
                         "Voltar",

@@ -13,8 +13,8 @@ use gpui_kit_assets::IconName as Lucide;
 use super::{theme::*, widgets::*};
 use crate::{
     flow::model::{
-        exit_y, height, lane_label, shows_text, Exit, Flow, Kind, Step, StepId, EXIT, HEAD, SKILLS,
-        TEXT, WIDTH,
+        exit_y, height, lane_label, shows_text, Exit, Flow, Kind, Step, StepId, CONVERSATION, EXIT,
+        HEAD, SKILLS, TEXT, WIDTH,
     },
     harness::Harness,
 };
@@ -264,8 +264,13 @@ pub fn draw(board: &Board, flow: &Flow, extra: Extra, look: impl Fn(&Step) -> Lo
         .filter(|l| l.back || extra.editable)
         .map(|l| {
             let (x, y) = at(l.mid);
-            let max = flow.step(l.from).map_or(0, |s| s.max_returns);
-            badge(x, y, z, (l.back && l.exit == Exit::No).then_some(max))
+            let max = || match (flow.attempts, flow.step(l.from).map_or(0, |s| s.max_returns)) {
+                (Some(1), _) => "1 tentativa".to_string(),
+                (Some(n), _) => format!("até {n} tentativas"),
+                (None, 1) => "volta até 1 vez".into(),
+                (None, n) => format!("volta até {n} vezes"),
+            };
+            badge(x, y, z, (l.back && l.exit == Exit::No).then(max))
         })
         .collect();
     let pulled = extra.pulling.and_then(|(id, exit, to)| {
@@ -299,7 +304,9 @@ pub fn draw(board: &Board, flow: &Flow, extra: Extra, look: impl Fn(&Step) -> Lo
     .size_full();
     let cards = flow.steps.iter().map(|s| {
         let (x, y) = at((s.x, s.y));
-        card(s, look(s), z, extra.target == Some(s.id)).left(px(x)).top(px(y))
+        card(s, look(s), z, extra.target == Some(s.id), flow.conversation_label(s))
+            .left(px(x))
+            .top(px(y))
     });
     // Por cima dos cartões: a borda deles cortaria os pontos ao meio.
     let ports = flow.steps.iter().flat_map(|s| {
@@ -375,7 +382,7 @@ fn paint(
 }
 
 /// No meio da ligação: o limite de voltas, ou o ponto onde se insere uma etapa.
-fn badge(x: f32, y: f32, z: f32, max: Option<u32>) -> Div {
+fn badge(x: f32, y: f32, z: f32, max: Option<String>) -> Div {
     let (w, h) = if max.is_some() { (100. * z, 22. * z) } else { (20. * z, 20. * z) };
     div()
         .absolute()
@@ -393,8 +400,7 @@ fn badge(x: f32, y: f32, z: f32, max: Option<u32>) -> Div {
         .text_size(px(11. * z))
         .text_color(muted())
         .map(|d| match max {
-            Some(1) => d.child("volta até 1 vez"),
-            Some(n) => d.child(format!("volta até {n} vezes")),
+            Some(text) => d.child(text),
             None => d.child(Icon::new(Lucide::Plus).size(px(11. * z))),
         })
 }
@@ -435,7 +441,7 @@ pub fn step_tile(kind: Kind, harness: Option<&Harness>, size: f32) -> Div {
         .child(Icon::new(kind_icon(kind)).size(px(size * 0.6)))
 }
 
-fn card(s: &Step, look: Look, z: f32, target: bool) -> Div {
+fn card(s: &Step, look: Look, z: f32, target: bool, conversation: String) -> Div {
     let p = |v: f32| px(v * z);
     let agent = look.harness.as_ref().map(|h| h.name.clone());
     let mut detail: String = match (&look.state, s.kind) {
@@ -506,6 +512,18 @@ fn card(s: &Step, look: Look, z: f32, target: bool) -> Div {
                 )
                 .children(look.state.map(|(color, on, _)| dot(DOT * z, color, on))),
         )
+        .when(s.kind == Kind::Agent, |d| {
+            d.child(
+                div()
+                    .h(p(CONVERSATION))
+                    .px(p(12.))
+                    .truncate()
+                    .text_size(p(11.5))
+                    .line_height(p(20.))
+                    .text_color(muted())
+                    .child(conversation),
+            )
+        })
         .when(shows_text(s), |d| {
             d.child(
                 div()

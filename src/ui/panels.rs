@@ -237,14 +237,6 @@ impl Workspace {
         Some(self.tab_of(d.other())?.view.entity_id())
     }
 
-    pub fn task_beside(&self) -> Option<i64> {
-        self.visible_beside()?;
-        match self.panels.layout.0?.other() {
-            Content::Terminal { task, .. } => Some(task),
-            Content::Picker => None,
-        }
-    }
-
     // ---- mudanças ----
 
     /// Antes de trocar de tarefa: se o outro painel mostra a pedida, é aquele mesmo
@@ -392,7 +384,8 @@ impl Workspace {
                 self.visible_beside().and_then(|_| self.tab_of(self.panels.layout.0?.other()))
             {
                 let view = tab.view.clone();
-                if view.read(cx).status() == Status::Done {
+                let terminal = view.read(cx);
+                if terminal.status() != Status::NeedsReply && terminal.event().is_some() {
                     cx.defer(move |cx| view.update(cx, |v, cx| v.mark_seen(cx)));
                 }
             }
@@ -422,11 +415,7 @@ impl Workspace {
                 item(None, "parado");
             }
             for tab in tabs_here {
-                let name = if tab.agent {
-                    self.harness(&task.harness).name
-                } else {
-                    tab.label.to_string()
-                };
+                let name = self.tab_name(task, tab);
                 item(Some(Self::key_of(tab)), &name);
             }
         }
@@ -582,18 +571,22 @@ impl Workspace {
             Content::Picker => (SharedString::from("Novo painel"), None),
             Content::Terminal { task, .. } => {
                 let task = self.task(task);
+                let id = task.map(|t| t.id);
                 let title = task.map_or(String::new(), |t| t.title.clone());
                 let tab_key = self.tab_of(c).map(|tab| {
-                    let name = if tab.agent {
-                        task.map_or(String::new(), |t| self.harness(&t.harness).name)
-                    } else {
-                        tab.label.to_string()
-                    };
-                    (name, tab.view.read(cx).status())
+                    let name = task.map_or(tab.label.clone(), |t| self.tab_name(t, tab));
+                    let view = tab.view.read(cx);
+                    (name, view.status(), origin_label(view.origin()))
                 });
                 match tab_key {
-                    Some((tab_key, s)) => (format!("{title} · {tab_key}").into(), Some(Some(s))),
-                    None => (title.into(), Some(None)),
+                    Some((tab_key, s, said)) => {
+                        (format!("{title} · {tab_key}").into(), Some((Some(s), said)))
+                    }
+                    None => {
+                        // O quadro de um fluxo não é um terminal, mas tem estado.
+                        let status = id.and_then(|id| self.runs.get(&id)).map(|l| l.status());
+                        (title.into(), Some((status, status_label(status))))
+                    }
                 }
             }
         };
@@ -630,7 +623,9 @@ impl Workspace {
                     .rounded_full()
                     .when(focused, |d| d.bg(accent())),
             )
-            .children(mark.map(status_mark))
+            .children(mark.map(|(status, said)| {
+                div().id("estado-do-painel").tooltip(tip(said)).child(status_mark(status))
+            }))
             .child(
                 div()
                     .flex_1()
@@ -681,7 +676,12 @@ impl Workspace {
                         if self.task(task).is_some_and(|t| t.harness == harness::TERMINAL));
                     match self.tab_of(c) {
                         Some(tab) => {
-                            status_mark(Some(tab.view.read(cx).status())).into_any_element()
+                            let view = tab.view.read(cx);
+                            div()
+                                .id("estado-da-opcao")
+                                .tooltip(super::widgets::tip(origin_label(view.origin())))
+                                .child(status_mark(Some(view.status())))
+                                .into_any_element()
                         }
                         None if common => Icon::new(Lucide::SquareTerminal)
                             .size(px(14.))

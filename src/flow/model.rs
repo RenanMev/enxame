@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::Harness;
+
 pub type StepId = u32;
 
 /// Largura de uma etapa no quadro e espaço padrão entre duas.
@@ -42,6 +44,8 @@ pub struct Step {
     /// Quem trabalha nela; em Juntar, quem resolve conflitos.
     pub harness: String,
     pub model: String,
+    /// Reutiliza a conversa desta etapa anterior, enquanto o terminal estiver aberto.
+    pub conversation_from: Option<StepId>,
     pub skills: Vec<String>,
     /// Uma revisão aprova ou pede ajustes, em vez de só terminar.
     pub review: bool,
@@ -62,6 +66,7 @@ impl Default for Step {
             links: BTreeMap::new(),
             harness: "claude".into(),
             model: String::new(),
+            conversation_from: None,
             skills: vec![],
             review: false,
             writes: true,
@@ -117,6 +122,29 @@ impl Step {
 pub struct Flow {
     pub name: String,
     pub steps: Vec<Step>,
+    /// Se um agente pode mandar executar este fluxo por conta própria.
+    #[serde(default)]
+    pub agents: bool,
+    /// Só no Ralph: quantas tentativas cabem no total, contando a primeira. Sem valor, é
+    /// um fluxo comum e quem limita a volta é o `max_returns` de cada etapa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    /// Só no Ralph: quanto o agente e o teste podem trabalhar, somados. A espera pela pessoa
+    /// não conta. Sem valor, é um Ralph de antes do prazo existir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+}
+
+pub const MAX_ATTEMPTS: u32 = 20;
+pub const MAX_MINUTES: u32 = 24 * 60;
+pub const DEFAULT_MINUTES: u32 = 60;
+
+/// O prazo seguinte no editor: de 5 em 5 minutos, sem sair do que é aceito. Um Ralph sem
+/// prazo ganha o de um novo.
+pub fn step_minutes(now: Option<u32>, more: bool) -> u32 {
+    let Some(now) = now else { return DEFAULT_MINUTES };
+    let next = if more { (now / 5 + 1) * 5 } else { now.saturating_sub(1) / 5 * 5 };
+    next.clamp(1, MAX_MINUTES)
 }
 
 /// Um caminho paralelo. Vazio é o tronco; cada divisão acrescenta `/etapa.saída.número`.
@@ -160,13 +188,24 @@ pub enum Problem {
     Endless(StepId),
     Loose(Vec<StepId>),
     NoText(StepId),
+    Conversation(StepId),
+    /// Um Ralph com um teto de tentativas que não existe.
+    Attempts,
+    /// Um Ralph com um prazo que não existe.
+    Minutes,
+    /// Um Ralph que deixou de ser um agente e um teste.
+    Shape,
 }
 
 impl Problem {
     pub fn step(&self) -> Option<StepId> {
         match self {
-            Self::Empty => None,
-            Self::Crossed(s) | Self::Open(s) | Self::Endless(s) | Self::NoText(s) => Some(*s),
+            Self::Empty | Self::Attempts | Self::Minutes | Self::Shape => None,
+            Self::Crossed(s)
+            | Self::Open(s)
+            | Self::Endless(s)
+            | Self::NoText(s)
+            | Self::Conversation(s) => Some(*s),
             Self::Loose(all) => all.first().copied(),
         }
     }
@@ -188,6 +227,16 @@ impl Problem {
             }
             Self::Endless(s) => format!("“{}” está numa volta que nunca termina.", name(s)),
             Self::NoText(s) => format!("Falta o comando de “{}”.", name(s)),
+            Self::Conversation(s) => format!(
+                "Confira a conversa de “{}”: escolha uma etapa anterior no mesmo caminho, com o \
+                 mesmo agente e modelo, ou Nova conversa.",
+                name(s)
+            ),
+            Self::Attempts => format!("Escolha de 1 a {MAX_ATTEMPTS} tentativas no total."),
+            Self::Minutes => format!("Escolha um prazo de 1 a {MAX_MINUTES} minutos."),
+            Self::Shape => "Um Ralph é a tarefa, um agente que altera arquivos e um teste que \
+                            devolve para ele. Para outras etapas, crie um fluxo comum."
+                .into(),
             Self::Loose(all) if all.len() == 1 => {
                 format!("“{}” não está ligada ao fluxo.", name(&all[0]))
             }
@@ -204,7 +253,11 @@ pub struct Analysis {
 
 impl Flow {
     pub fn empty(name: &str) -> Self {
-        Self { name: name.into(), steps: vec![Step::new(1, Kind::Start, 0., 40.)] }
+        Self {
+            name: name.into(),
+            steps: vec![Step::new(1, Kind::Start, 0., 40.)],
+            ..Default::default()
+        }
     }
 
     pub fn step(&self, id: StepId) -> Option<&Step> {
@@ -221,6 +274,60 @@ impl Flow {
 
     pub fn next_id(&self) -> StepId {
         self.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    /// Só percorre uma sequência inequívoca, sem atravessar divisões nem junções.
+    /// Devoluções não são predecessoras: elas retomam uma conversa já existente.
+    pub fn conversation_sources(&self, id: StepId) -> Vec<StepId> {
+        let Some(target) = self.step(id).filter(|s| s.kind == Kind::Agent) else {
+            return vec![];
+        };
+        let mut found = vec![];
+        let mut seen = BTreeSet::from([id]);
+        let mut at = id;
+        loop {
+            let parents: Vec<_> = self
+                .steps
+                .iter()
+                .flat_map(|s| {
+                    s.live_links()
+                        .filter(move |(exit, targets)| *exit != Exit::No && targets.contains(&at))
+                        .map(move |(_, targets)| (s, targets.len()))
+                })
+                .collect();
+            let [(parent, 1)] = parents.as_slice() else { break };
+            if !seen.insert(parent.id) || matches!(parent.kind, Kind::Start | Kind::Join) {
+                break;
+            }
+            if parent.kind == Kind::Agent
+                && parent.harness == target.harness
+                && parent.model.trim() == target.model.trim()
+            {
+                found.push(parent.id);
+            }
+            at = parent.id;
+        }
+        found
+    }
+
+    pub fn conversation_root(&self, id: StepId) -> StepId {
+        let mut at = id;
+        let mut seen = BTreeSet::new();
+        while seen.insert(at) {
+            let Some(from) = self.step(at).and_then(|s| s.conversation_from) else { break };
+            at = from;
+        }
+        at
+    }
+
+    pub fn conversation_label(&self, step: &Step) -> String {
+        match step.conversation_from {
+            Some(from) => format!(
+                "Continua de {}",
+                self.step(from).map_or("etapa removida", |s| s.name.as_str())
+            ),
+            None => "Nova conversa".into(),
+        }
     }
 
     /// Percorre o fluxo uma vez e diz em que caminho cada etapa roda. Cada divisão
@@ -276,6 +383,11 @@ impl Flow {
         out.problems.extend(crossed.into_iter().map(Problem::Crossed));
         out.problems.extend(self.endless(&out.lanes).map(Problem::Endless));
         for s in &self.steps {
+            if let Some(from) = s.conversation_from {
+                if !self.conversation_sources(s.id).contains(&from) {
+                    out.problems.push(Problem::Conversation(s.id));
+                }
+            }
             if s.kind == Kind::Command && s.text.trim().is_empty() && out.lanes.contains_key(&s.id)
             {
                 out.problems.push(Problem::NoText(s.id));
@@ -286,7 +398,38 @@ impl Flow {
         if !loose.is_empty() {
             out.problems.push(Problem::Loose(loose));
         }
+        if let Some(attempts) = self.attempts {
+            if !(1..=MAX_ATTEMPTS).contains(&attempts) {
+                out.problems.push(Problem::Attempts);
+            }
+            if self.minutes.is_some_and(|m| !(1..=MAX_MINUTES).contains(&m)) {
+                out.problems.push(Problem::Minutes);
+            }
+            if !self.is_agent_and_test() {
+                out.problems.push(Problem::Shape);
+            }
+        }
         out
+    }
+
+    /// Tarefa, um agente que escreve e um comando que devolve para ele e, se passar, encerra.
+    fn is_agent_and_test(&self) -> bool {
+        let only = |kind| {
+            let mut all = self.steps.iter().filter(move |s| s.kind == kind);
+            all.next().filter(|_| all.next().is_none())
+        };
+        let (Some(start), Some(agent), Some(test)) =
+            (only(Kind::Start), only(Kind::Agent), only(Kind::Command))
+        else {
+            return false;
+        };
+        self.steps.len() == 3
+            && agent.writes
+            && !agent.review
+            && start.targets(Exit::Next) == [agent.id]
+            && agent.targets(Exit::Next) == [test.id]
+            && test.targets(Exit::Ok).is_empty()
+            && test.targets(Exit::No) == [agent.id]
     }
 
     /// Tira as etapas sem entrada ou sem saída até não sobrar nenhuma; o que resta é uma volta.
@@ -319,6 +462,27 @@ impl Flow {
     /// O que impede o fluxo de começar.
     pub fn blocker(&self) -> Option<Problem> {
         self.analyze().problems.into_iter().find(Problem::blocks)
+    }
+
+    /// Por que este fluxo não pode começar com este pedido.
+    pub fn refuses(&self, request: &str) -> Option<String> {
+        if request.trim().is_empty() {
+            return Some("Escreva a tarefa: é o pedido que todas as etapas recebem.".into());
+        }
+        self.blocker().map(|p| format!("{} Corrija em Fluxos.", p.text(self)))
+    }
+
+    /// Um Ralph só pode ter um controlador: não começa com um agente que já repete sozinho.
+    /// Num fluxo comum ele pode trabalhar, porque ali ninguém mais repete a tarefa.
+    pub fn rival_loop(&self, harness: impl Fn(&str) -> Harness) -> Option<String> {
+        self.attempts?;
+        let agents = self.steps.iter().filter(|s| s.kind == Kind::Agent);
+        let rival = agents.map(|s| harness(&s.harness)).find(|h| h.own_loop)?;
+        Some(format!(
+            "{} já repete sozinho, como está em Agentes, e um Ralph repetiria por cima. Escolha \
+             outro agente ou use um fluxo comum.",
+            rival.name
+        ))
     }
 
     fn crossings(&self) -> usize {
@@ -534,6 +698,7 @@ impl Flow {
 pub const HEAD: f32 = 52.;
 pub const TEXT: f32 = 44.;
 pub const SKILLS: f32 = 26.;
+pub const CONVERSATION: f32 = 26.;
 pub const EXIT: f32 = 30.;
 
 /// O texto mostrado no cartão; em Juntar ele explica o conflito.
@@ -548,6 +713,9 @@ pub fn height(step: &Step) -> f32 {
 /// Centro da saída, medido do topo da etapa.
 pub fn exit_y(step: &Step, index: usize) -> f32 {
     let mut y = HEAD;
+    if step.kind == Kind::Agent {
+        y += CONVERSATION;
+    }
     if shows_text(step) {
         y += TEXT;
     }
@@ -601,6 +769,9 @@ pub fn examples() -> Vec<Flow> {
                 },
                 pr(4, col(3.), 40.),
             ],
+            agents: false,
+            attempts: None,
+            minutes: None,
         },
         Flow {
             name: "Corrigir bug com testes".into(),
@@ -627,6 +798,9 @@ pub fn examples() -> Vec<Flow> {
                 ),
                 pr(5, col(4.), 40.),
             ],
+            agents: false,
+            attempts: None,
+            minutes: None,
         },
         Flow {
             name: "Dividir e juntar".into(),
@@ -663,7 +837,140 @@ pub fn examples() -> Vec<Flow> {
                     "Corrija o que os testes apontaram.",
                 ),
             ],
+            agents: false,
+            attempts: None,
+            minutes: None,
         },
+    ]
+}
+
+/// Um agente e um teste, repetidos até o teste passar ou as tentativas acabarem. O comando
+/// nasce vazio: quem usa escolhe o que prova que a tarefa está pronta.
+pub fn ralph() -> Flow {
+    let col = |n: f32| n * (WIDTH + GAP);
+    let step = |id, kind, x, links: &[(Exit, StepId)]| Step {
+        links: links.iter().map(|(e, t)| (*e, vec![*t])).collect(),
+        ..Step::new(id, kind, x, 40.)
+    };
+    Flow {
+        name: "Ralph".into(),
+        steps: vec![
+            step(1, Kind::Start, 0., &[(Exit::Next, 2)]),
+            Step {
+                name: "Fazer".into(),
+                text: "Implemente a tarefa e faça commits pequenos. Um teste roda depois do seu \
+                       aviso e é ele que decide se acabou."
+                    .into(),
+                ..step(2, Kind::Agent, col(1.), &[(Exit::Next, 3)])
+            },
+            Step {
+                name: "Teste".into(),
+                text: String::new(),
+                ..step(3, Kind::Command, col(2.), &[(Exit::No, 2)])
+            },
+        ],
+        agents: false,
+        attempts: Some(3),
+        minutes: Some(DEFAULT_MINUTES),
+    }
+}
+
+/// O Ralph da abertura rápida: o modelo, com o agente, o teste e os limites escolhidos.
+pub fn ralph_with(harness: &str, command: &str, attempts: u32, minutes: u32) -> Flow {
+    let mut flow = ralph();
+    for step in &mut flow.steps {
+        match step.kind {
+            Kind::Agent => step.harness = harness.into(),
+            Kind::Command => step.text = command.into(),
+            _ => {}
+        }
+    }
+    flow.attempts = Some(attempts);
+    flow.minutes = Some(minutes);
+    flow
+}
+
+/// Os que o agente pode executar numa tarefa do quadro. Nenhum sobe PR: quem pediu junta.
+pub fn agent_flows() -> Vec<Flow> {
+    use {Exit::*, Kind::*};
+    let line = |name: &str, steps: Vec<Step>| {
+        let mut all = vec![Step::new(1, Start, 0., 40.)];
+        all.extend(steps);
+        let last = all.len();
+        // Em fila; quem confere devolve para a etapa que faz.
+        let maker = all.iter().rev().find(|s| s.kind == Agent && s.writes).map_or(2, |s| s.id);
+        for (i, step) in all.iter_mut().enumerate() {
+            step.x = i as f32 * (WIDTH + GAP);
+            let next = (i + 1 < last).then_some(i as StepId + 2);
+            let exit = if step.review { Ok } else { Next };
+            step.links = next.map(|n| (exit, vec![n])).into_iter().collect();
+            if step.review {
+                step.links.insert(No, vec![maker]);
+            }
+        }
+        Flow { name: name.into(), steps: all, agents: true, ..Default::default() }
+    };
+    let step = |id, name: &str, text: &str| Step {
+        name: name.into(),
+        text: text.into(),
+        ..Step::new(id, Agent, 0., 40.)
+    };
+    let test = |id| Step {
+        review: true,
+        writes: false,
+        ..step(
+            id,
+            "Testar",
+            "Rode os testes do projeto e exercite cada critério da tarefa como a pessoa usaria. \
+             Aprove só com prova: diga o que rodou e o resultado.",
+        )
+    };
+    let review = |id| Step {
+        review: true,
+        writes: false,
+        ..step(
+            id,
+            "Revisar",
+            "Compare as mudanças com o pedido e com cada critério. Peça ajustes só por problema \
+             real, com o comando que falha ou a linha que contraria o critério.",
+        )
+    };
+    vec![
+        line(
+            "Simples",
+            vec![step(2, "Fazer", "Implemente a tarefa e faça commits pequenos."), test(3)],
+        ),
+        line(
+            "Bug",
+            vec![
+                step(
+                    2,
+                    "Reproduzir",
+                    "Ache a causa e escreva um teste que falha por este defeito. Não corrija \
+                     ainda. No resumo, diga a causa e o comando que falha.",
+                ),
+                step(3, "Corrigir", "Corrija a causa. O teste da etapa anterior tem de passar."),
+                test(4),
+                review(5),
+            ],
+        ),
+        line(
+            "Completo",
+            vec![
+                Step {
+                    writes: false,
+                    ..step(
+                        2,
+                        "Planejar",
+                        "Leia o código e divida o trabalho em fatias que possam ser conferidas \
+                         sozinhas. Escreva o plano no resumo.",
+                    )
+                },
+                step(3, "Fazer", "Siga o plano, uma fatia por vez, com um commit em cada."),
+                test(4),
+                review(5),
+            ],
+        ),
     ]
 }
 
@@ -677,7 +984,7 @@ mod tests {
 
     #[test]
     fn examples_are_ready_to_run() {
-        for f in examples() {
+        for f in examples().into_iter().chain(agent_flows()) {
             assert_eq!(f.analyze().problems, vec![], "{}", f.name);
         }
     }
@@ -765,5 +1072,170 @@ mod tests {
             let text = serde_json::to_string(&f).unwrap();
             assert_eq!(serde_json::from_str::<Flow>(&text).unwrap(), f);
         }
+    }
+
+    #[test]
+    fn conversations_survive_json_and_old_steps_start_separately() {
+        let mut f = agent_flows().remove(1);
+        f.step_mut(3).unwrap().conversation_from = Some(2);
+        f.step_mut(4).unwrap().conversation_from = Some(3);
+        assert_eq!(f.blocker(), None);
+        assert_eq!(f.conversation_root(4), 2);
+        assert_eq!(f.conversation_root(5), 5, "a revisão continua independente");
+        let mut value = serde_json::to_value(&f).unwrap();
+        assert_eq!(serde_json::from_value::<Flow>(value.clone()).unwrap(), f);
+        for s in value["steps"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("conversation_from");
+        }
+        let old: Flow = serde_json::from_value(value).unwrap();
+        assert!(old.steps.iter().all(|s| s.conversation_from.is_none()));
+    }
+
+    #[test]
+    fn conversations_require_matching_agents_models_and_existing_sources() {
+        let mut f = agent_flows().remove(1);
+        f.step_mut(3).unwrap().conversation_from = Some(2);
+        f.step_mut(2).unwrap().model = "outro".into();
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)));
+        f.step_mut(2).unwrap().model.clear();
+        f.step_mut(2).unwrap().harness = "codex".into();
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)));
+        f.step_mut(2).unwrap().harness = "claude".into();
+        assert_eq!(f.blocker(), None);
+        f.step_mut(3).unwrap().conversation_from = Some(4);
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)), "não vem do futuro");
+        f.step_mut(3).unwrap().conversation_from = Some(3);
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)), "não pode apontar para si");
+        f.step_mut(3).unwrap().conversation_from = Some(2);
+        f.remove(2);
+        assert_eq!(f.blocker(), Some(Problem::Conversation(3)), "não perde a escolha em silêncio");
+    }
+
+    #[test]
+    fn conversations_cross_commands_but_not_parallel_boundaries() {
+        let mut f = agent_flows().remove(1);
+        f.step_mut(3).unwrap().kind = Kind::Command;
+        f.step_mut(3).unwrap().text = "cargo test".into();
+        f.step_mut(3).unwrap().links = [(Exit::Ok, vec![4])].into();
+        assert!(f.conversation_sources(4).contains(&2));
+        f.step_mut(4).unwrap().conversation_from = Some(2);
+        assert_eq!(f.blocker(), None);
+
+        let mut split = Flow::empty("Paralelo");
+        let a = split.add(Kind::Agent, Some((1, Exit::Next)), None).unwrap();
+        let b = split.add(Kind::Agent, Some((a, Exit::Next)), None).unwrap();
+        let c = split.add(Kind::Agent, Some((a, Exit::Next)), None).unwrap();
+        let join = split.close_split(b).unwrap();
+        let after = split.add(Kind::Agent, Some((join, Exit::Next)), None).unwrap();
+        assert!(split.conversation_sources(b).is_empty());
+        assert!(split.conversation_sources(c).is_empty());
+        assert!(split.conversation_sources(after).is_empty());
+        split.step_mut(c).unwrap().conversation_from = Some(b);
+        assert!(split.analyze().problems.contains(&Problem::Conversation(c)));
+    }
+
+    #[test]
+    fn checks_of_agent_flows_send_back_to_who_writes() {
+        let bug = agent_flows().remove(1);
+        assert_eq!(bug.step(5).unwrap().targets(Exit::No), [3]);
+        assert_eq!(bug.step(4).unwrap().targets(Exit::Ok), [5]);
+        assert!(examples().iter().all(|f| !f.agents), "os que sobem PR não são do agente");
+    }
+
+    fn tested(attempts: u32) -> Flow {
+        let mut f = ralph();
+        f.attempts = Some(attempts);
+        f.step_mut(3).unwrap().text = "cargo test".into();
+        f
+    }
+
+    #[test]
+    fn a_ralph_only_starts_with_a_test_and_a_request() {
+        assert_eq!(ralph().analyze().problems, vec![Problem::NoText(3)], "a pessoa escolhe");
+        let mut blank = ralph();
+        blank.step_mut(3).unwrap().text = " \n ".into();
+        assert_eq!(blank.blocker(), Some(Problem::NoText(3)));
+        assert!(blank.refuses("frete").unwrap().contains("Falta o comando"));
+
+        assert_eq!(tested(3).refuses("frete"), None);
+        assert!(tested(3).refuses(" \n").unwrap().contains("Escreva a tarefa"));
+    }
+
+    #[test]
+    fn a_ralph_needs_at_least_one_attempt() {
+        for ok in [1, 3, MAX_ATTEMPTS] {
+            assert_eq!(tested(ok).analyze().problems, vec![], "{ok}");
+        }
+        for bad in [0, MAX_ATTEMPTS + 1] {
+            assert_eq!(tested(bad).blocker(), Some(Problem::Attempts), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_deadline_of_a_ralph_is_positive() {
+        for ok in [Some(1), Some(60), Some(MAX_MINUTES), None] {
+            assert_eq!(Flow { minutes: ok, ..tested(3) }.refuses("frete"), None, "{ok:?}");
+        }
+        for bad in [0, MAX_MINUTES + 1] {
+            let f = Flow { minutes: Some(bad), ..tested(3) };
+            assert_eq!(f.blocker(), Some(Problem::Minutes), "{bad}");
+            assert!(f.refuses("frete").unwrap().contains("prazo"));
+        }
+        let old: Flow = serde_json::from_str(r#"{"name":"x","steps":[],"attempts":3}"#).unwrap();
+        assert_eq!(old.minutes, None);
+    }
+
+    #[test]
+    fn an_agent_with_its_own_loop_cannot_be_in_a_ralph() {
+        let agent = |own_loop| {
+            move |id: &str| Harness {
+                id: id.into(),
+                name: "Meu CLI".into(),
+                own_loop,
+                ..Default::default()
+            }
+        };
+        assert!(tested(3).rival_loop(agent(true)).unwrap().contains("Meu CLI"));
+        assert_eq!(tested(3).rival_loop(agent(false)), None);
+        for f in examples().into_iter().chain(agent_flows()) {
+            assert_eq!(f.rival_loop(agent(true)), None, "{}", f.name);
+        }
+    }
+
+    #[test]
+    fn the_editor_never_leaves_the_accepted_deadlines() {
+        let less = [60, 7, 5, 1].map(|n| step_minutes(Some(n), false));
+        assert_eq!(less, [55, 5, 1, 1]);
+        let more = [1, 7, 60, MAX_MINUTES].map(|n| step_minutes(Some(n), true));
+        assert_eq!(more, [5, 10, 65, MAX_MINUTES]);
+        assert_eq!(step_minutes(None, false), 60);
+    }
+
+    #[test]
+    fn a_ralph_is_one_agent_and_one_test() {
+        let broken: [fn(&mut Flow); 6] = [
+            |f| assert!(f.add(Kind::Human, Some((3, Exit::Ok)), None).is_ok()),
+            |f| assert!(f.add(Kind::Agent, None, None).is_ok()),
+            |f| f.unlink(3, Exit::No, 2),
+            |f| f.step_mut(2).unwrap().writes = false,
+            |f| f.step_mut(2).unwrap().review = true,
+            |f| assert!(f.remove(2)),
+        ];
+        for (i, change) in broken.iter().enumerate() {
+            let mut f = tested(3);
+            change(&mut f);
+            assert!(f.analyze().problems.contains(&Problem::Shape), "{i}");
+            assert!(f.refuses("frete").is_some(), "{i}");
+        }
+    }
+
+    #[test]
+    fn the_limit_of_attempts_survives_json_and_old_flows_have_none() {
+        let text = serde_json::to_string(&tested(1)).unwrap();
+        assert_eq!(serde_json::from_str::<Flow>(&text).unwrap(), tested(1));
+
+        let old: Flow = serde_json::from_str(r#"{"name":"x","steps":[]}"#).unwrap();
+        assert_eq!(old.attempts, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("attempts"));
     }
 }

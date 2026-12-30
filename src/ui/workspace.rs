@@ -9,30 +9,37 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui::{
     actions, prelude::*, App, Context, Entity, FocusHandle, KeyBinding, SharedString, Subscription,
-    SystemNotification, Task as Job, UniformListScrollHandle, Window,
+    Task as Job, UniformListScrollHandle, Window,
 };
 
 use super::{
     archive::Arquivo,
+    attention::Alert,
     commands::Comandos,
     compare::Launcher,
     conflict::Radar,
+    control::Control,
     delivery::Entrega,
     flows::{Drag, Editor},
-    harnesses::HarnessForm,
+    guests::Guests,
+    harnesses::{HarnessForm, VersionCheck},
+    kanban::Kanban,
     modals::{Modal, NewTaskForm},
     panels::Panels,
     prefs::{self, Prefs},
     runs::LiveRun,
+    widgets::{origin_label, status_label},
 };
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::{
+    commands::proof::Reading,
     flow::model::StepId,
     git::{self, DiffLine, FileChange},
     harness::{self, Harness, Start},
     store::{Project, SavedFlow, Store, Task},
-    term::{session, Launch, Status, TerminalEvent, TerminalView},
+    term::{session, Launch, Origin, Status, TerminalEvent, TerminalView},
+    waiting::Place,
 };
 
 actions!(
@@ -41,6 +48,7 @@ actions!(
         NewTask,
         AddProject,
         NewShell,
+        StartRalph,
         CloseTab,
         NextTab,
         PreviousTab,
@@ -120,6 +128,8 @@ pub enum Page {
     Flows,
     /// As tentativas de um mesmo pedido, lado a lado.
     Compare,
+    /// O quadro de tarefas de um projeto.
+    Kanban,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +170,8 @@ pub struct Changes {
     pub files: Option<Result<Vec<FileChange>, SharedString>>,
     pub selected: Option<String>,
     pub lines: std::rc::Rc<Vec<DiffLine>>,
+    /// O código de agora, para saber quais verificações ainda valem.
+    pub version: Reading,
 }
 
 #[derive(Clone)]
@@ -187,8 +199,14 @@ pub struct Workspace {
     pub harnesses: Vec<Harness>,
     /// `None` enquanto o PATH do shell ainda está sendo lido.
     pub installed: Option<HashMap<String, PathBuf>>,
+    /// Só a última busca vale: uma resposta antiga falaria de outro comando.
+    detect_job: Option<Job<()>>,
+    /// As versões que a pessoa pediu para ver, por agente.
+    pub versions: HashMap<String, VersionCheck>,
     pub projects: Vec<Project>,
     pub tasks: Vec<Task>,
+    /// Cada terminal aberto por um agente, e quem o abriu.
+    pub openers: HashMap<i64, i64>,
     pub terminals: HashMap<i64, Terminals>,
     pub totals: HashMap<i64, (usize, usize)>,
     pub active: Option<i64>,
@@ -199,6 +217,8 @@ pub struct Workspace {
     pub editor: Option<Editor>,
     pub board_drag: Option<Drag>,
     pub runs: HashMap<i64, LiveRun>,
+    /// Os fluxos cujo andamento não deu para ler, e por quê.
+    pub lost_runs: HashMap<i64, String>,
     /// Só existe enquanto algum fluxo está andando.
     pub runs_job: Option<Job<()>>,
     opened_at: std::time::Instant,
@@ -227,6 +247,8 @@ pub struct Workspace {
     pub start: Launcher,
     pub archive: Arquivo,
     pub radar: Radar,
+    pub guests: Guests,
+    pub kanban: Kanban,
     pub commands: Comandos,
     pub panels: Panels,
     /// O que já está gravado, para só escrever quando algo mudar.
@@ -237,13 +259,18 @@ pub struct Workspace {
     prefs_job: Option<Job<()>>,
     pub(super) changes_job: Option<Job<()>>,
     _poll: Job<()>,
+    /// A porta da tarefa de fluxo à frente e o que se constatou nela.
+    pub port: Option<(i64, u16, crate::flow::work::Server)>,
+    _ports: Job<()>,
     pub attention: super::attention::Attention,
     pub usage: super::usage::Usage,
+    pub control: Control,
 }
 
 impl Workspace {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Result<Self> {
         let store = Store::open(&paths.data.join("enxame.db"))?;
+        store.interrupt_proofs()?;
         let (harnesses, warning) = match harness::load(&paths.config.join("harnesses.json")) {
             Ok(h) => (h, None),
             Err(e) => (harness::builtin(), Some(format!("Usando os agentes padrão: {e:#}"))),
@@ -262,6 +289,7 @@ impl Workspace {
                 }
                 if window.is_window_active() {
                     this.refresh_compare(cx);
+                    this.refresh_radar(cx);
                 }
             });
             if alive.is_err() {
@@ -269,6 +297,7 @@ impl Workspace {
             }
         });
 
+        let ports = super::runs::watch_port(window, cx);
         let mut this = Self {
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
@@ -276,10 +305,13 @@ impl Workspace {
             store,
             harnesses,
             installed: None,
+            detect_job: None,
+            versions: HashMap::new(),
             projects,
             tasks,
             terminals: HashMap::new(),
             totals: HashMap::new(),
+            openers: HashMap::new(),
             active,
             page: Page::Task,
             modal: None,
@@ -288,6 +320,7 @@ impl Workspace {
             editor: None,
             board_drag: None,
             runs: HashMap::new(),
+            lost_runs: HashMap::new(),
             runs_job: None,
             opened_at: std::time::Instant::now(),
             toast: None,
@@ -309,6 +342,8 @@ impl Workspace {
             start: Launcher::default(),
             archive,
             radar: Radar::default(),
+            guests: Guests::default(),
+            kanban: Kanban::default(),
             commands: Comandos::default(),
             panels: Panels::new(cx),
             saved: prefs,
@@ -317,10 +352,16 @@ impl Workspace {
             prefs_job: None,
             changes_job: None,
             _poll: poll,
+            port: None,
+            _ports: ports,
             attention: Default::default(),
             usage: Default::default(),
+            control: Default::default(),
         };
         this.detect(cx);
+        this.watch_guests(cx);
+        this.load_openers();
+        this.load_boards(cx);
         this.load_totals(cx);
         if this.changes_open {
             this.refresh_changes(cx);
@@ -329,7 +370,11 @@ impl Workspace {
         this.load_groups(cx);
         this.load_prompts(cx);
         this.start_attention(window, cx);
-        this.start_usage(window, cx);
+        // Ler a cota executa o Claude e o Codex instalados: um teste não pode fazer isso.
+        if !cfg!(test) {
+            this.start_usage(window, cx);
+        }
+        this.start_control(window, cx);
         if let Some(w) = warning {
             this.say(w, true, cx);
         }
@@ -346,6 +391,11 @@ impl Workspace {
                     tab.view.clone().update(cx, |v, cx| v.mark_seen(cx));
                 }
             }
+            // Atrás de outra janela o painel não acompanha o código: um “passou” antigo não
+            // pode receber a pessoa de volta.
+            if window.is_window_active() && this.changes_open && this.page == Page::Task {
+                this.refresh_changes(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -355,18 +405,13 @@ impl Workspace {
         // Clicar na notificação leva ao terminal que chamou.
         let (weak, handle) = (cx.entity().downgrade(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
-            let Some(id) = response.tag.strip_prefix("tarefa-").and_then(|t| t.parse().ok()) else {
-                return;
-            };
             let weak = weak.clone();
             cx.defer(move |cx| {
                 handle
                     .update(cx, |_, window, cx| {
                         window.activate_window();
                         weak.update(cx, |this, cx| {
-                            if this.modal.is_none() && this.task(id).is_some() {
-                                this.select_task(id, window, cx);
-                            }
+                            this.follow_notification(&response.tag, window, cx)
                         })
                         .ok();
                     })
@@ -418,6 +463,23 @@ impl Workspace {
         Some(tab.view.read(cx).status())
     }
 
+    /// De onde veio o estado do agente. Um fluxo não tem: ele não depende de palpite.
+    pub fn origin(&self, task: i64, cx: &App) -> Option<Origin> {
+        if self.runs.contains_key(&task) {
+            return None;
+        }
+        self.terminals.get(&task)?.tabs.iter().find(|t| t.agent)?.view.read(cx).origin()
+    }
+
+    /// O estado em palavras, com a origem dele.
+    pub fn status_text(&self, task: i64, cx: &App) -> SharedString {
+        let status = self.status(task, cx);
+        if status.is_none() || self.runs.contains_key(&task) {
+            return status_label(status);
+        }
+        origin_label(self.origin(task, cx))
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         let id = self.active.filter(|_| !self.picking())?;
         // Com o quadro do fluxo à frente, nenhum terminal recebe teclas.
@@ -432,8 +494,25 @@ impl Workspace {
     pub fn ordered_tasks(&self) -> Vec<i64> {
         self.projects
             .iter()
-            .flat_map(|p| self.tasks.iter().filter(move |t| t.project_id == p.id).map(|t| t.id))
+            .flat_map(|p| self.tasks_in(p.id).into_iter().map(|(t, _)| t.id))
             .collect()
+    }
+
+    /// Os terminais de um projeto, com cada ajudante logo abaixo de quem o abriu.
+    pub fn tasks_in(&self, project: i64) -> Vec<(&Task, bool)> {
+        let all: Vec<_> = self.tasks.iter().filter(|t| t.project_id == project).collect();
+        // Sem quem o abriu na lista, o ajudante fica como os outros.
+        let opener = |t: &Task| {
+            let by = self.openers.get(&t.id)?;
+            all.iter().any(|o| o.id == *by).then_some(*by)
+        };
+        let mut out = vec![];
+        for t in all.iter().filter(|t| opener(t).is_none()) {
+            out.push((*t, false));
+            let helpers = all.iter().filter(|h| opener(h) == Some(t.id));
+            out.extend(helpers.map(|h| (*h, true)));
+        }
+        out
     }
 
     /// Os terminais à vista na barra lateral: são eles que Alt com número alcança.
@@ -441,16 +520,6 @@ impl Workspace {
         let shown =
             |id: &i64| self.task(*id).is_some_and(|t| !self.collapsed.contains(&t.project_id));
         self.ordered_tasks().into_iter().filter(shown).collect()
-    }
-
-    /// Quantos terminais, fora o que está à frente, esperam a pessoa.
-    pub fn waiting(&self, cx: &App) -> usize {
-        let front = self.active.filter(|_| self.page == Page::Task);
-        self.tasks
-            .iter()
-            .filter(|t| Some(t.id) != front && Some(t.id) != self.task_beside())
-            .filter(|t| matches!(self.status(t.id, cx), Some(Status::NeedsReply | Status::Done)))
-            .count()
     }
 
     // ---- memória da janela ----
@@ -489,6 +558,16 @@ impl Workspace {
             ..self.saved.clone()
         };
         self.write_prefs(next, cx);
+    }
+
+    /// A última escolha no formulário; sem ela, o que o terminal mais novo roda.
+    pub fn usual_harness(&self) -> Option<String> {
+        let newest = || self.tasks.iter().rev().map(|t| &t.harness).find(|h| *h != harness::FLOW);
+        self.saved.last_harness.as_ref().or_else(newest).cloned()
+    }
+
+    pub fn remember_harness(&mut self, id: String, cx: &mut Context<Self>) {
+        self.write_prefs(Prefs { last_harness: Some(id), ..self.saved.clone() }, cx);
     }
 
     /// Espera um instante antes de gravar: redimensionar gera dezenas de mudanças.
@@ -559,7 +638,7 @@ impl Workspace {
     pub fn detect(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<(String, String)> =
             self.harnesses.iter().map(|h| (h.id.clone(), h.command.clone())).collect();
-        cx.spawn(async move |this, cx| {
+        self.detect_job = Some(cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
                     let path = harness::login_path();
@@ -570,18 +649,19 @@ impl Workspace {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                // Outro caminho é outro programa: a versão lida antes não é a dele.
+                this.versions.retain(|id, check| found.get(id) == Some(&check.path));
                 this.installed = Some(found);
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     pub fn open_terminal(
         &mut self,
         task: i64,
-        launch: Launch,
+        mut launch: Launch,
         role: Role,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -589,8 +669,18 @@ impl Workspace {
         if !launch.cwd.is_dir() {
             anyhow::bail!("a pasta {} não existe mais", launch.cwd.display());
         }
+        self.give_control(task, &mut launch);
+        let observed = self.observe_launch(task, &role, &mut launch);
+        // Numa cópia de fluxo, o terminal sabe a porta sugerida a ela.
+        if let Some(port) = crate::flow::work::port_of(&launch.cwd) {
+            launch.env.push(("PORTA".into(), port.to_string()));
+        }
         let parts = TerminalView::prepare(&launch)?;
         let view = cx.new(|cx| TerminalView::new(parts, cx));
+        if let Some(instance) = observed {
+            self.register_observation(instance, view.entity_id().as_u64());
+        }
+        self.refresh_radar(cx);
         let sub = cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
             let TerminalEvent::StatusChanged(status) = event;
             this.on_status(task, view.entity_id(), *status, window, cx);
@@ -606,8 +696,15 @@ impl Workspace {
         };
         let step = if let Role::Step(id, _) = role { Some(id) } else { None };
         let tab = Tab { view, agent: role == Role::Agent, step, label, _sub: sub };
+        // Um agente aberto a pedido de outro começa ao fundo. Uma verificação também, se a
+        // pessoa saiu dali enquanto o código era lido.
+        let behind = match role {
+            Role::Agent => self.active != Some(task),
+            Role::Command(_) => self.active != Some(task) || self.page != Page::Task,
+            _ => false,
+        };
         // Uma aba pedida pela pessoa entra no painel em foco.
-        self.panels.request |= !matches!(role, Role::Step(..));
+        self.panels.request |= !behind && !matches!(role, Role::Step(..));
         match role {
             Role::Agent => {
                 set.tabs.retain(|t| !t.agent);
@@ -638,7 +735,9 @@ impl Workspace {
                 return Ok(());
             }
         }
-        self.focus_terminal(window, cx);
+        if !behind {
+            self.focus_terminal(window, cx);
+        }
         cx.notify();
         Ok(())
     }
@@ -662,11 +761,18 @@ impl Workspace {
             .filter(|t| t.harness == harness::TERMINAL)
             .and_then(|t| self.short_prompt(&program, t))
             .unwrap_or_else(|| (h.arguments(start), vec![]));
+        // Ler o PATH do shell pode levar segundos na primeira vez. Um terminal puro não
+        // espera por ele: a primeira tecla se perderia.
+        let path = if task.harness == harness::TERMINAL && self.installed.is_none() {
+            std::env::var("PATH").unwrap_or_default()
+        } else {
+            harness::login_path().into()
+        };
         let launch = Launch {
             program,
             args,
             cwd: task.dir,
-            path_env: Some(harness::login_path().into()),
+            path_env: Some(path),
             env,
             unset_env: h.unset_env(),
         };
@@ -675,8 +781,15 @@ impl Workspace {
         }
     }
 
+    /// Uma aba na pasta da tarefa; sem tarefa à frente, um shell no projeto.
     pub fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(task) = self.active_task().cloned() else { return };
+        let Some(task) = self.active_task().cloned() else {
+            match self.projects.first().map(|p| p.id) {
+                Some(project) => self.open_project_shell(project, window, cx),
+                None => self.open_add_project(window, cx),
+            }
+            return;
+        };
         self.page = Page::Task;
         let program = harness::shell();
         let (args, env) = self.short_prompt(&program, &task).unwrap_or_default();
@@ -685,6 +798,42 @@ impl Workspace {
         if let Err(e) = self.open_terminal(task.id, launch, Role::Shell, window, cx) {
             self.say(format!("O terminal não abriu: {e:#}"), true, cx);
         }
+    }
+
+    /// Um shell na pasta do projeto, sem formulário. Tudo na mesma volta: a tecla
+    /// seguinte ao clique já é dele.
+    pub fn open_project_shell(
+        &mut self,
+        project: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.project(project).map(|p| p.path.clone()) else { return };
+        if !dir.is_dir() {
+            self.say(format!("A pasta {} não existe mais.", dir.display()), true, cx);
+            return;
+        }
+        let mut task = Task {
+            id: 0,
+            project_id: project,
+            title: harness::terminal().name,
+            harness: harness::TERMINAL.into(),
+            model: None,
+            dir,
+            branch: None,
+            base_commit: None,
+        };
+        if let Err(e) = self.store.add_task(&mut task) {
+            self.say(format!("O terminal não abriu: {e:#}"), true, cx);
+            return;
+        }
+        // Um shell avulso não muda o agente que o formulário sugere.
+        if let Some(usual) = self.usual_harness() {
+            self.remember_harness(usual, cx);
+        }
+        let id = task.id;
+        self.tasks.push(task);
+        self.select_task(id, window, cx);
     }
 
     fn on_status(
@@ -697,7 +846,16 @@ impl Workspace {
     ) {
         let Some(set) = self.terminals.get(&task) else { return };
         let Some(index) = set.tabs.iter().position(|t| t.view.entity_id() == view) else { return };
+        let event = set.tabs[index].view.read(cx).event();
         if let Some(step) = set.tabs[index].step {
+            // Sem esperar a ronda, que não vê uma pergunta trocada por outra.
+            let tab = Place::Tab { task, tab: view.as_u64() };
+            if self.run_waits(task, cx).iter().any(|i| i.place == tab) {
+                if let Some(event) = event.filter(|_| status == Status::NeedsReply) {
+                    let tab = Some(view.as_u64());
+                    self.notify_person(task, tab, event, Alert::StepQuestion, window, cx);
+                }
+            }
             // O terminal ainda está no meio da própria atualização.
             cx.defer_in(window, move |this, window, cx| {
                 this.on_step_status(task, step, view, status, window, cx)
@@ -707,8 +865,14 @@ impl Workspace {
         if !set.tabs[index].agent {
             // Um shell encerrado com `exit` fecha a própria aba; a de um comando fica,
             // mostrando o resultado.
-            if matches!(status, Status::Exited(_)) {
+            if let Status::Exited(code) = status {
                 if self.commands.is_command(view) {
+                    let view = set.tabs[index].view.clone();
+                    // O terminal ainda está no meio da própria atualização.
+                    let weak = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        weak.update(cx, |this, cx| this.command_ended(&view, code, cx)).ok();
+                    });
                     self.refresh_totals(task, cx);
                     cx.notify();
                 } else {
@@ -722,24 +886,17 @@ impl Workspace {
             && self.page == Page::Task
             && window.is_window_active();
         match status {
-            Status::Done if watching => {
+            Status::Done | Status::Exited(_) if watching => {
                 let view = set.tabs[index].view.clone();
                 // O terminal ainda está no meio da própria atualização.
                 cx.defer(move |cx| view.update(cx, |v, cx| v.mark_seen(cx)));
             }
-            Status::Done | Status::NeedsReply if !window.is_window_active() => {
-                let title = self.task(task).map(|t| t.title.clone()).unwrap_or_default();
-                let body = match status {
-                    Status::Done => "O terminal terminou.",
-                    _ => "O terminal está esperando uma resposta.",
-                };
-                cx.show_system_notification(SystemNotification {
-                    tag: format!("tarefa-{task}").into(),
-                    title: title.into(),
-                    body: body.into(),
-                    actions: vec![],
-                });
-                window.request_attention();
+            Status::Done | Status::NeedsReply => {
+                let done = status == Status::Done;
+                let alert = if done { Alert::Ended } else { Alert::Question };
+                if let Some(event) = event {
+                    self.notify_person(task, Some(view.as_u64()), event, alert, window, cx);
+                }
             }
             _ => {}
         }
@@ -826,6 +983,7 @@ impl Workspace {
         if set.tabs.is_empty() {
             self.terminals.remove(&task);
         }
+        self.drop_proofs();
         if self.active == Some(task) && self.modal.is_none() {
             self.focus_terminal(window, cx);
         }
@@ -963,14 +1121,10 @@ impl Workspace {
             return;
         }
         let Some(task) = self.active_task().cloned() else {
-            if self.projects.is_empty() {
-                self.open_add_project(window, cx);
-            } else {
-                self.open_new_task(None, window, cx);
-            }
+            self.open_shell(window, cx);
             return;
         };
-        if self.runs.contains_key(&task.id) {
+        if self.runs.contains_key(&task.id) || self.lost_runs.contains_key(&task.id) {
             return;
         }
         let start = if self.harness(&task.harness).resume_args.is_empty() {
@@ -987,40 +1141,11 @@ impl Workspace {
         self.start_agent(id, Start::Resume { model: model.as_deref() }, window, cx);
     }
 
-    /// Pula para a próxima tarefa que espera a pessoa.
-    pub fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.ordered_tasks();
-        let at = order.iter().position(|t| Some(*t) == self.active).map_or(0, |i| i + 1);
-        let next = (0..order.len())
-            .map(|i| order[(at + i) % order.len()])
-            .find(|id| matches!(self.status(*id, cx), Some(Status::NeedsReply | Status::Done)));
-        match next {
-            Some(id) => {
-                self.select_task(id, window, cx);
-                // Quem espera pode estar numa aba que não é a última vista.
-                let waits = |s: Status| matches!(s, Status::NeedsReply | Status::Done);
-                let tab = self.terminals.get(&id).and_then(|set| {
-                    let here = set.tabs.get(set.active)?;
-                    let in_front = self.runs.get(&id).is_none_or(|l| !l.overview);
-                    if in_front && waits(here.view.read(cx).status()) {
-                        return None;
-                    }
-                    set.tabs.iter().position(|t| {
-                        (t.agent || t.step.is_some()) && waits(t.view.read(cx).status())
-                    })
-                });
-                if let Some(tab) = tab {
-                    self.select_tab(tab, window, cx);
-                }
-            }
-            None => self.say("Nenhum terminal está esperando você.", false, cx),
-        }
-    }
-
     fn close_terminals(&mut self, id: i64, cx: &mut Context<Self>) {
         for tab in self.terminals.remove(&id).into_iter().flat_map(|set| set.tabs) {
             tab.view.update(cx, |v, _| v.close());
         }
+        self.drop_proofs();
     }
 
     /// Fecha a janela que pediu a operação, não outra aberta enquanto ela rodava.
@@ -1034,16 +1159,42 @@ impl Workspace {
         ) {
             self.modal = None;
         }
+        // O pedido de sair pode ter coberto a janela que esperava.
+        if let Some(Modal::ConfirmQuit { back, .. }) = &mut self.modal {
+            if matches!(back.as_deref(), Some(Modal::NewTask(NewTaskForm { busy: true, .. }))) {
+                *back = None;
+            }
+        }
     }
 
     /// O erro aparece na janela que pediu; se ela já fechou, num aviso.
     pub fn new_task_failed(&mut self, text: String, cx: &mut Context<Self>) {
-        match &mut self.modal {
-            Some(Modal::NewTask(form)) if form.busy => {
+        match self.new_task_form().filter(|f| f.busy) {
+            Some(form) => {
                 form.busy = false;
                 form.error = Some(text.into());
             }
-            _ => self.say(text, true, cx),
+            None => self.say(text, true, cx),
+        }
+    }
+
+    /// Como `new_task_failed`; se a base mudou, mostra a nova e espera outro clique.
+    pub fn creation_failed(&mut self, what: &str, e: anyhow::Error, cx: &mut Context<Self>) {
+        // O remoto pode ter mudado com a janela aberta: a revisão mostra o de agora.
+        if e.is::<crate::flow::work::Unapproved>() {
+            self.load_origin(cx);
+        }
+        let moved = e.is::<git::BaseMoved>() && self.new_task_form().is_some_and(|f| f.busy);
+        if moved {
+            self.load_base(cx);
+            self.new_task_failed(
+                "O projeto mudou de commit depois da conferência, e nada foi criado. Confira a \
+                 nova base e abra de novo."
+                    .into(),
+                cx,
+            );
+        } else {
+            self.new_task_failed(format!("{what}: {e:#}"), cx);
         }
     }
 
@@ -1054,7 +1205,9 @@ impl Workspace {
         model: Option<String>,
         prompt: String,
         name: String,
-        worktree: bool,
+        // O commit que a pessoa viu; `None` abre na própria pasta.
+        base: Option<String>,
+        cancel: git::Cancel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1063,14 +1216,26 @@ impl Workspace {
         let title = task_title(&name, &prompt, &self.harness(&harness_id).name);
         let title2 = title.clone();
         let root = project.path.clone();
+        let asked = cancel.clone();
         let work = cx.background_spawn(async move {
-            let made =
-                if worktree { Some(git::create_worktree(&project.path, &title2)?) } else { None };
+            let made = if let Some(base) = base {
+                git::create_worktrees(&project.path, &[title2], &base, &asked)?.pop().transpose()?
+            } else {
+                None
+            };
             anyhow::Ok((project.path, made))
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             this.update_in(cx, |this, window, cx| {
+                // Cancelado depois da última conferência: ainda dá para desfazer.
+                if cancel.is_set() {
+                    if let Ok((_, Some(tree))) = made {
+                        cx.background_spawn(async move { git::undo_worktrees(&root, [&tree]) })
+                            .detach();
+                    }
+                    return;
+                }
                 let saved = made.and_then(|(path, tree)| {
                     let mut task = Task {
                         id: 0,
@@ -1094,6 +1259,7 @@ impl Workspace {
                     Ok(task) => {
                         let id = task.id;
                         this.tasks.push(task);
+                        this.link_started(id, cx);
                         this.close_busy_modal();
                         this.select_task(id, window, cx);
                         if !this.terminals.contains_key(&id) {
@@ -1105,7 +1271,7 @@ impl Workspace {
                             );
                         }
                     }
-                    Err(e) => this.new_task_failed(format!("Não consegui criar: {e:#}"), cx),
+                    Err(e) => this.creation_failed("Não consegui criar", e, cx),
                 }
                 cx.notify();
             })
@@ -1161,6 +1327,7 @@ impl Workspace {
                         this.forget_files(id, cx);
                         this.totals.remove(&id);
                         this.runs.remove(&id);
+                        this.lost_runs.remove(&id);
                         this.delivery.forget(id);
                         this.close_busy_modal();
                         if this.active == Some(id) {
@@ -1201,8 +1368,7 @@ impl Workspace {
     // ---- projetos ----
 
     pub fn add_project(&mut self, path: &Path) -> Result<i64> {
-        let path = path
-            .canonicalize()
+        let path = crate::sys::canonicalize(path)
             .with_context(|| format!("não encontrei a pasta {}", path.display()))?;
         if !path.is_dir() {
             anyhow::bail!("{} não é uma pasta", path.display());
@@ -1230,6 +1396,7 @@ impl Workspace {
         match self.store.remove_project(id) {
             Ok(()) => {
                 self.projects.retain(|p| p.id != id);
+                self.kanban.boards.remove(&id);
                 self.collapsed.remove(&id);
             }
             Err(e) => self.say(format!("Não removi o projeto: {e:#}"), true, cx),
@@ -1244,6 +1411,8 @@ impl Workspace {
         if self.changes_open {
             self.changes_opened = Some(std::time::Instant::now());
             self.page = Page::Task;
+            // Fechado, o painel não acompanhava o código.
+            self.changes.version = Reading::Pending;
             self.refresh_changes(cx);
         }
         if self.modal.is_none() {
@@ -1283,8 +1452,15 @@ impl Workspace {
         let Some(task) = self.active_task().cloned() else { return };
         let id = task.id;
         let selected = self.changes.selected.clone();
+        // Sem verificação escolhida, não há o que conferir.
+        let checks = self.has_checks(task.project_id);
         let work = cx.background_spawn(async move {
             let files = read_changes(&task)?;
+            let version = match checks.then(|| read_version(&task)) {
+                Some(Ok(version)) => Reading::At(version),
+                Some(Err(_)) => Reading::Unreadable,
+                None => Reading::Pending,
+            };
             let file = files
                 .iter()
                 .find(|f| Some(&f.path) == selected.as_ref())
@@ -1294,7 +1470,7 @@ impl Workspace {
                 Some(f) => git::file_diff(&task.dir, &base_of(&task), f)?,
                 None => vec![],
             };
-            anyhow::Ok((files, file.map(|f| f.path), lines))
+            anyhow::Ok((files, file.map(|f| f.path), lines, version))
         });
         self.changes_job = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -1304,10 +1480,11 @@ impl Workspace {
                     return;
                 }
                 match result {
-                    Ok((files, selected, lines)) => {
+                    Ok((files, selected, lines, version)) => {
                         this.totals.insert(id, sum(&files));
                         this.note_files(id, &files, false, cx);
-                        let same = this.changes.selected == selected
+                        let same = this.changes.version == version
+                            && this.changes.selected == selected
                             && *this.changes.lines == lines
                             && matches!(&this.changes.files, Some(Ok(f)) if *f == files);
                         if same {
@@ -1316,10 +1493,12 @@ impl Workspace {
                         this.changes.files = Some(Ok(files));
                         this.changes.selected = selected;
                         this.changes.lines = lines.into();
+                        this.changes.version = version;
                     }
                     Err(e) => {
                         this.changes = Changes {
                             files: Some(Err(format!("{e:#}").into())),
+                            version: Reading::Unreadable,
                             ..Default::default()
                         }
                     }
@@ -1370,6 +1549,7 @@ impl Workspace {
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.flush_prefs();
+        self.settle_runs();
         for id in self.terminals.keys().copied().collect::<Vec<_>>() {
             self.close_terminals(id, cx);
         }
@@ -1381,6 +1561,10 @@ impl Workspace {
 /// Compara com o ponto de partida do worktree; sem worktree, com o último commit.
 pub(super) fn base_of(task: &Task) -> String {
     task.base_commit.clone().unwrap_or_else(|| "HEAD".into())
+}
+
+pub(super) fn read_version(task: &Task) -> Result<git::Version> {
+    git::version(&task.dir, &base_of(task))
 }
 
 pub(super) fn read_changes(task: &Task) -> Result<Vec<FileChange>> {

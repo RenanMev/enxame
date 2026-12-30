@@ -4,8 +4,6 @@
 
 use std::{
     io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt as _,
-    path::Path,
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -14,7 +12,10 @@ use std::{
 use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::harness::{self, Harness};
+use crate::{
+    harness::{self, Harness},
+    sys,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -56,8 +57,7 @@ pub fn tightest(limits: &[Limit]) -> Option<&Limit> {
 
 /// Só os programas oficiais: um comando trocado pela pessoa não saberia responder.
 pub fn supports(h: &Harness) -> bool {
-    let name = Path::new(&h.command).file_name().and_then(|n| n.to_str());
-    matches!(h.id.as_str(), "claude" | "codex") && name == Some(h.id.as_str())
+    matches!(h.id.as_str(), "claude" | "codex") && h.is_official()
 }
 
 pub fn read(h: &Harness, path: &str) -> Result<Vec<Limit>> {
@@ -109,11 +109,11 @@ fn talk<T>(
     ask: &[Value],
     mut done: impl FnMut(&str) -> Option<T>,
 ) -> Result<Option<T>> {
+    sys::detach(&mut cmd);
     let mut child = cmd
         .stdin(if ask.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
         .spawn()?;
     let out = child.stdout.take().context("sem saída")?;
     let (tx, rx) = mpsc::channel();
@@ -143,8 +143,8 @@ fn talk<T>(
             Err(mpsc::RecvTimeoutError::Timeout) => break Err(anyhow::anyhow!("demorou demais")),
         }
     };
-    // SAFETY: o filho é líder do próprio grupo e ainda não foi recolhido.
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    // O filho é líder do próprio grupo e ainda não foi recolhido.
+    sys::kill(child.id());
     let _ = child.wait();
     result
 }
@@ -222,14 +222,7 @@ fn percent(value: f64) -> u32 {
 }
 
 fn local(epoch: i64) -> Option<Reset> {
-    // SAFETY: `tm` é só dados, e `localtime_r` escreve apenas no que recebe.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&(epoch as libc::time_t), &mut tm).is_null() {
-            return None;
-        }
-        tm
-    };
+    let tm = sys::local_time(epoch)?;
     Some(Reset {
         date: Some((tm.tm_mon as u32 + 1, tm.tm_mday as u32)),
         hour: tm.tm_hour as u32,

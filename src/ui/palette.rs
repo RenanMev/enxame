@@ -111,6 +111,7 @@ impl Workspace {
 
     fn palette_items(&self, p: &Palette, cx: &Context<Self>) -> Vec<Item> {
         let commands: Vec<(&str, &str, Lucide, Box<dyn Action>)> = vec![
+            ("Começar Ralph", "", Lucide::Repeat, Box::new(StartRalph)),
             ("Novo terminal", "Ctrl Shift N", Lucide::Plus, Box::new(NewTask)),
             ("Começar de uma issue", "Ctrl Shift I", Lucide::CircleDot, Box::new(FromIssue)),
             ("Pedidos salvos", "Ctrl Shift S", Lucide::Bookmark, Box::new(SavedPrompts)),
@@ -134,7 +135,7 @@ impl Workspace {
                 Box::new(CommitChanges),
             ),
             ("Abrir no editor", "Ctrl Shift Y", Lucide::SquarePen, Box::new(OpenInEditor)),
-            ("Nova aba neste terminal", "Ctrl Shift T", Lucide::SquareTerminal, Box::new(NewShell)),
+            ("Abrir shell", "Ctrl Shift T", Lucide::SquareTerminal, Box::new(NewShell)),
             (
                 "Fila: escrever o próximo pedido",
                 "Ctrl Shift L",
@@ -247,11 +248,13 @@ impl Workspace {
                     Entry::Task(id) => {
                         let status = self.status(*id, cx);
                         state = match status {
-                            Some(Status::NeedsReply) => Some((status_label(status), coral())),
-                            Some(Status::Done) => Some((status_label(status), green())),
-                            Some(Status::Working) => Some((status_label(status), muted())),
+                            Some(Status::NeedsReply) => Some(coral()),
+                            Some(Status::Done) => Some(green()),
+                            Some(Status::Working) => Some(muted()),
+                            Some(Status::Exited(code)) if code != 0 => Some(coral()),
                             _ => None,
-                        };
+                        }
+                        .map(|color| (self.status_text(*id, cx), color));
                         if self.archive.has(*id) {
                             Icon::new(Lucide::Archive)
                                 .size(px(13.))

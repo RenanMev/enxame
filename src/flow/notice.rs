@@ -4,7 +4,6 @@
 
 use std::{
     io::Write as _,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -12,7 +11,7 @@ use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use super::model::StepId;
-use crate::{git, text::shell_quote};
+use crate::{git, sys, text::shell_quote};
 
 /// Subcomando interno do binário, chamado pelo comando que fica no worktree.
 pub const SUBCOMMAND: &str = "avisar";
@@ -68,7 +67,7 @@ fn prepare_with(exe: &str, dir: &Path, step: StepId, round: u32) -> Result<()> {
     // Recria: o projeto pode ter posto ali um link para outro arquivo.
     std::fs::remove_file(&path).ok();
     std::fs::write(&path, script)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    sys::make_executable(&path)?;
     Ok(())
 }
 
@@ -159,10 +158,16 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         // `echo` no lugar do app mostra os argumentos como chegariam.
         prepare_with("/bin/echo", &dir, 7, 1).unwrap();
-        let out = std::process::Command::new(command_path(&dir, 7))
-            .args(["1", "terminou", "a  b"])
-            .output()
-            .unwrap();
+        // O fork de outro teste pode segurar por um instante o arquivo recém-escrito.
+        let out = loop {
+            let mut cmd = std::process::Command::new(command_path(&dir, 7));
+            match cmd.args(["1", "terminou", "a  b"]).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                out => break out.unwrap(),
+            }
+        };
         let want = format!("avisar {} 7 1 terminou a  b\n", dir.display());
         assert_eq!(String::from_utf8_lossy(&out.stdout), want);
     }

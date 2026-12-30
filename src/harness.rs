@@ -1,6 +1,12 @@
 //! Quais agentes existem e como cada um é iniciado. O Enxame só executa o CLI
 //! oficial que a pessoa instalou; login e assinatura ficam com ele.
 
+mod capabilities;
+pub mod observe;
+pub mod version;
+
+pub use capabilities::{Capability, Support};
+
 use std::{
     io::Read as _,
     path::{Path, PathBuf},
@@ -11,6 +17,8 @@ use std::{
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::sys;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +46,11 @@ pub struct Harness {
     /// Chaves de API que fariam o CLI cobrar por uso em vez da assinatura.
     pub api_env: Vec<String>,
     pub subscription_only: bool,
+    /// A pessoa diz que este agente já repete sozinho até a tarefa ficar pronta (um Ralph
+    /// dentro do próprio CLI). Dois controladores na mesma tarefa não têm limite certo.
+    pub own_loop: bool,
+    /// Observação consentida, ligada ao programa e à versão conferidos.
+    pub observe: Option<observe::Checked>,
 }
 
 impl Default for Harness {
@@ -52,6 +65,8 @@ impl Default for Harness {
             prompt: PromptStyle::Positional,
             api_env: vec![],
             subscription_only: true,
+            own_loop: false,
+            observe: None,
         }
     }
 }
@@ -102,12 +117,6 @@ impl Harness {
         }
     }
 
-    /// Todos os agentes que vêm com o app aceitam `--model`; de um próprio não dá para saber.
-    /// Decidido pelo `id` para valer também para configurações já salvas.
-    pub fn takes_model(&self) -> bool {
-        builtin().iter().any(|b| b.id == self.id)
-    }
-
     /// Sugestões, da mais nova para a mais antiga. Vazio: a pessoa digita.
     pub fn models(&self) -> Vec<String> {
         match self.id.as_str() {
@@ -127,10 +136,10 @@ impl Harness {
     /// Libera só o comando de aviso, para o agente não parar pedindo permissão. O resto
     /// segue as regras da pessoa. Com `=`: separado, o Claude leria o pedido como regra.
     pub fn allowing(mut self, command: &Path) -> Self {
-        if self.id == "claude" {
+        if self.id == "claude" && self.is_official() {
             self.args.push(format!(
                 "--allowedTools=Bash({} *)",
-                crate::text::shell_quote(&command.to_string_lossy())
+                crate::text::shell_quote(&sys::shell_path(command))
             ));
         }
         self
@@ -230,10 +239,65 @@ pub fn builtin() -> Vec<Harness> {
     ]
 }
 
+/// De onde vem a configuração de um agente.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Factory,
+    /// De fábrica, com estes campos mudados pela pessoa.
+    Changed(Vec<&'static str>),
+    Yours,
+}
+
+impl Harness {
+    pub fn origin(&self) -> Origin {
+        let Some(base) = builtin().into_iter().find(|b| b.id == self.id) else {
+            return Origin::Yours;
+        };
+        let changed: Vec<_> = [
+            ("nome", self.name != base.name),
+            ("comando", self.command != base.command),
+            ("argumentos", self.args != base.args),
+            ("início", self.start_args != base.start_args),
+            ("retomada", self.resume_args != base.resume_args),
+            ("pedido", self.prompt != base.prompt),
+            ("chaves de API", self.api_env != base.api_env),
+            ("só assinatura", self.subscription_only != base.subscription_only),
+            ("observação", self.observe != base.observe),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect();
+        if changed.is_empty() {
+            Origin::Factory
+        } else {
+            Origin::Changed(changed)
+        }
+    }
+}
+
+/// Um campo que falta num agente de fábrica vem da fábrica; um presente, até vazio, é da
+/// pessoa. Sem isso, um JSON escrito à mão perderia a proteção da assinatura.
+fn parse(text: &str) -> serde_json::Result<Vec<Harness>> {
+    let saved: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)?;
+    let base = builtin();
+    saved
+        .into_iter()
+        .map(|entry| {
+            let id = entry.get("id").and_then(|id| id.as_str());
+            let mut whole = match base.iter().find(|b| Some(b.id.as_str()) == id) {
+                Some(b) => serde_json::to_value(b)?,
+                None => serde_json::json!({}),
+            };
+            whole.as_object_mut().expect("um agente é um objeto").extend(entry);
+            serde_json::from_value(whole)
+        })
+        .collect()
+}
+
 /// Os de fábrica, com as mudanças da pessoa por cima, e depois os criados por ela.
 pub fn load(file: &Path) -> Result<Vec<Harness>> {
     let saved: Vec<Harness> = match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+        Ok(text) => parse(&text).map_err(|e| {
             // A próxima mudança grava por cima; o original fica ao lado.
             std::fs::copy(file, file.with_extension("json.invalido")).ok();
             anyhow::anyhow!("{} não é um JSON válido ({e}); guardei uma cópia", file.display())
@@ -315,14 +379,15 @@ pub fn login_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
         let own = std::env::var("PATH").unwrap_or_default();
-        let from_shell = query_shell_path().unwrap_or_default();
+        // No Windows o ambiente do app já é o da pessoa, e o bash o escreveria do jeito dele.
+        let from_shell = if cfg!(windows) { None } else { query_shell_path() }.unwrap_or_default();
         let mut parts: Vec<&str> = Vec::new();
-        for p in from_shell.split(':').chain(own.split(':')) {
+        for p in from_shell.split(sys::PATH_SEPARATOR).chain(own.split(sys::PATH_SEPARATOR)) {
             if !p.is_empty() && !parts.contains(&p) {
                 parts.push(p);
             }
         }
-        parts.join(":")
+        parts.join(&sys::PATH_SEPARATOR.to_string())
     })
 }
 
@@ -366,9 +431,7 @@ pub fn flow() -> Harness {
     Harness { id: FLOW.into(), name: "Fluxo".into(), ..Default::default() }
 }
 
-pub fn shell() -> String {
-    std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or("/bin/bash".into())
-}
+pub use crate::sys::shell;
 
 /// Argumentos e variáveis de ambiente.
 pub type ShellSetup = (Vec<String>, Vec<(String, String)>);
@@ -395,7 +458,6 @@ pub fn short_prompt(shell: &str, data: &Path, dir: &Path, project: &Path) -> Opt
 
 fn query_shell_path() -> Option<String> {
     const MARK: &str = "__ENXAME_PATH__";
-    use std::os::unix::process::CommandExt as _;
     let mut cmd = Command::new(shell());
     cmd.args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$(printenv PATH)\"")])
         .stdin(Stdio::null())
@@ -403,12 +465,7 @@ fn query_shell_path() -> Option<String> {
         .stderr(Stdio::null());
     // Sessão própria: um shell interativo não pode mexer no terminal de quem
     // abriu o app.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    sys::isolate(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -436,15 +493,28 @@ fn query_shell_path() -> Option<String> {
     result
 }
 
-pub fn find_program(command: &str, path: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let runnable =
-        |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if command.contains('/') {
-        let p = expand_home(command);
-        return runnable(&p).then_some(p);
+/// O agente que uma linha de comando está rodando. Os feitos em Node aparecem como
+/// `node /pasta/agente`.
+pub fn running<'a>(args: &[String], known: &'a [Harness]) -> Option<&'a Harness> {
+    fn name(arg: &str) -> &str {
+        let last = arg.rsplit('/').next().unwrap_or(arg);
+        last.split_whitespace().next().unwrap_or("")
     }
-    path.split(':').map(|d| Path::new(d).join(command)).find(|p| runnable(p))
+    let find = |arg: &String| known.iter().find(|h| name(arg) == name(&h.command));
+    let program = args.first().filter(|a| !name(a).is_empty())?;
+    let script = || {
+        ["node", "bun", "deno", "python3", "bash", "sh"]
+            .contains(&name(program))
+            .then(|| args[1..].iter().find(|a| !a.starts_with('-')))?
+    };
+    find(program).or_else(|| find(script()?))
+}
+
+pub fn find_program(command: &str, path: &str) -> Option<PathBuf> {
+    if command.contains(std::path::is_separator) {
+        return sys::runnable(&expand_home(command));
+    }
+    std::env::split_paths(path).find_map(|dir| sys::runnable(&dir.join(command)))
 }
 
 pub fn expand_home(path: &str) -> PathBuf {
@@ -468,6 +538,21 @@ pub fn shorten_home(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_opened_by_hand_are_recognized() {
+        let known = builtin();
+        let run = |line: &str| {
+            let args: Vec<String> = line.split('|').map(Into::into).collect();
+            running(&args, &known).map(|h| h.id.clone())
+        };
+        assert_eq!(run("claude").as_deref(), Some("claude"));
+        assert_eq!(run("/usr/bin/codex|resume|--last").as_deref(), Some("codex"));
+        assert_eq!(run("node|--no-warnings|/opt/bin/gemini").as_deref(), Some("gemini"));
+        assert_eq!(run("vim|claude"), None);
+        assert_eq!(run("bash"), None);
+        assert_eq!(run(""), None);
+    }
 
     #[test]
     fn bash_prompt_shows_the_project() {
@@ -565,6 +650,19 @@ mod tests {
     }
 
     #[test]
+    fn a_native_loop_is_declared_and_saved() {
+        assert!(builtin().iter().all(|h| !h.own_loop), "ninguém adivinha");
+        let old: Harness = serde_json::from_str(r#"{"id":"claude","command":"claude"}"#).unwrap();
+        assert!(!old.own_loop);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h.json");
+        let mut all = load(&file).unwrap();
+        all[0].own_loop = true;
+        save(&file, &all).unwrap();
+        assert!(load(&file).unwrap()[0].own_loop);
+    }
+
+    #[test]
     fn args_round_trip() {
         let args = strings(&["--model", "a b", "", "x\"y", "c\\d"]);
         assert_eq!(split_args(&join_args(&args)), args);
@@ -582,6 +680,60 @@ mod tests {
         save(&file, &all).unwrap();
         assert_eq!(load(&file).unwrap(), all);
         assert!(!std::fs::read_to_string(&file).unwrap().contains("claude"));
+    }
+
+    fn load_text(text: &str) -> Result<Vec<Harness>> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h.json");
+        std::fs::write(&file, text).unwrap();
+        load(&file)
+    }
+
+    #[test]
+    fn missing_fields_come_from_the_factory() {
+        let all = load_text(
+            r#"[{"id":"claude","args":["x"]},
+                {"id":"kiro","resume_args":[],"api_env":[]},
+                {"id":"meu","command":"m"}]"#,
+        )
+        .unwrap();
+        assert_eq!(all[0], Harness { args: strings(&["x"]), ..get("claude") });
+        assert!(all[0].unset_env().contains(&"ANTHROPIC_API_KEY".into()));
+        let kiro = all.iter().find(|h| h.id == "kiro").unwrap();
+        // Vazio de propósito continua vazio.
+        assert_eq!((kiro.resume_args.len(), kiro.api_env.len()), (0, 0));
+        assert_eq!(kiro.start_args, ["chat"]);
+        let mine = Harness { id: "meu".into(), command: "m".into(), ..Default::default() };
+        assert_eq!(all.last(), Some(&mine));
+        assert!(load_text(r#"[{"id":"claude","args":3}]"#).is_err());
+        assert!(load_text("{").is_err());
+    }
+
+    #[test]
+    fn editing_keeps_arguments_and_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h.json");
+        let mut all = builtin();
+        // Um arquivo completo, como as versões anteriores gravavam.
+        all[0].args = split_args(r#"--append-system-prompt "diga \"oi\"" 'a b'"#);
+        all[1].args = strings(&["--search"]);
+        all[1].subscription_only = false;
+        save(&file, &all).unwrap();
+        let again = load(&file).unwrap();
+        assert_eq!(again, all);
+        assert_eq!(again[0].args, ["--append-system-prompt", "diga \"oi\"", "a b"]);
+        assert!(again[0].unset_env().contains(&"ANTHROPIC_API_KEY".into()));
+        assert!(!again[1].unset_env().contains(&"OPENAI_API_KEY".into()));
+    }
+
+    #[test]
+    fn factory_and_changes_are_told_apart() {
+        assert!(builtin().iter().all(|h| h.origin() == Origin::Factory));
+        let mut h = get("codex");
+        h.args = strings(&["--search"]);
+        h.subscription_only = false;
+        assert_eq!(h.origin(), Origin::Changed(vec!["argumentos", "só assinatura"]));
+        assert_eq!(Harness { id: "meu".into(), ..h }.origin(), Origin::Yours);
     }
 
     #[test]
