@@ -1,25 +1,48 @@
 name: CI
 
+# Para a `dev`, só confere o código. Os pacotes são gerados quando algo sobe para a `main`:
+# no PR, para conferir antes de juntar, e na release, que chama este arquivo.
 on:
   push:
-    branches: [main]
+    branches: [dev]
   pull_request:
+    branches: [dev, main]
   workflow_call:
-  workflow_dispatch:
+    inputs:
+      pacotes:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Uma release em andamento nunca é interrompida.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  PACOTES: ${{ inputs.pacotes || github.base_ref == 'main' }}
 
 jobs:
+  origem:
+    name: A main só recebe a dev
+    if: github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Conferir de onde vem o PR
+        env:
+          DE: ${{ github.head_ref }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$DE" != dev ] || [ "$REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::Abra este PR para a dev. Só ela sobe para a main."
+            exit 1
+          fi
+
   linux:
-    name: Linux (.deb)
+    name: Linux
     # A biblioteca C mais antiga entre as distribuições que o pacote atende.
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -40,38 +63,48 @@ jobs:
           git config --global init.defaultBranch main
           cargo test --locked
       - name: Pacote
+        if: env.PACOTES == 'true'
         run: packaging/deb.sh
       - name: O pacote instala e o programa responde
+        if: env.PACOTES == 'true'
         run: |
           sudo apt-get install -y ./dist/*.deb
           enxame --version
       - uses: actions/upload-artifact@v4
+        if: env.PACOTES == 'true'
         with:
           name: linux
           path: dist/*.deb
           if-no-files-found: error
 
   windows:
-    name: Windows (instalador e zip)
+    name: Windows
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - name: Conferir o código
+        if: env.PACOTES != 'true'
+        run: cargo check --locked --features windows-app
       - name: Compilar
+        if: env.PACOTES == 'true'
         run: cargo build --release --locked --features windows-app
       - name: Pacotes
+        if: env.PACOTES == 'true'
         shell: pwsh
         run: packaging/windows/pacotes.ps1
       - name: Instalar, abrir e usar de verdade
+        if: env.PACOTES == 'true'
         shell: pwsh
         run: packaging/windows/conferir.ps1
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.PACOTES == 'true'
         with:
           name: windows-conferencia
           path: conferencia/
       - uses: actions/upload-artifact@v4
+        if: env.PACOTES == 'true'
         with:
           name: windows
           path: |
