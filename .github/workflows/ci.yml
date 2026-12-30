@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (.deb)
+    # A biblioteca C mais antiga entre as distribuições que o pacote atende.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config git \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libssl-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup component add rustfmt && cargo fmt --all --check
+      - name: Testes
+        run: |
+          git config --global user.name CI
+          git config --global user.email ci@example.invalid
+          git config --global init.defaultBranch main
+          cargo test --locked
+      - name: Pacote
+        run: packaging/deb.sh
+      - name: O pacote instala e o programa responde
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          enxame --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows (instalador e zip)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Compilar
+        run: cargo build --release --locked --features windows-app
+      - name: Pacotes
+        shell: pwsh
+        run: packaging/windows/pacotes.ps1
+      - name: Instalar, abrir e usar de verdade
+        shell: pwsh
+        run: packaging/windows/conferir.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-conferencia
+          path: conferencia/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
