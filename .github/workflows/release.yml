@@ -1,30 +1,56 @@
 name: Release
 
+# Publica quando a `main` recebe uma versão que ainda não saiu.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  versao:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ler.outputs.tag }}
+      nova: ${{ steps.ler.outputs.nova }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # Uma falha de rede não pode parecer "ainda não publicada".
+          saiu=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "$tag" <<< "$saiu"; then nova=false; else nova=true; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "nova=$nova" >> "$GITHUB_OUTPUT"
+          echo "$tag: nova=$nova" >> "$GITHUB_STEP_SUMMARY"
+
   pacotes:
+    needs: versao
+    if: needs.versao.outputs.nova == 'true'
     uses: ./.github/workflows/ci.yml
+    with:
+      pacotes: true
 
   publicar:
-    needs: pacotes
+    needs: [versao, pacotes]
+    # O CI pula etapas que não valem aqui, e isso não pode pular a publicação.
+    if: ${{ !cancelled() && needs.pacotes.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.versao.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: A versão do pacote é a da tag
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "v$version" = "$TAG"
       - uses: actions/download-artifact@v4
         with:
           pattern: "{linux,windows}"
@@ -32,11 +58,11 @@ jobs:
           merge-multiple: true
       - name: Somas de verificação
         run: cd dist && sha256sum -- * | tee ../SHA256SUMS && mv ../SHA256SUMS .
-      - name: Criar a release
+      - name: Criar a tag e a release
         run: |
           version=${TAG#v}
-          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' \
+          awk -v v="$version" 'index($0, "## [" v "]") == 1 {on=1; next} /^## \[/ {on=0} on' \
             CHANGELOG.md > notas.md
           test -s notas.md
           gh release create "$TAG" dist/* --title "Enxame $version" --notes-file notas.md \
-            --verify-tag
+            --target "$GITHUB_SHA"

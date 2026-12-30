@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RenanMev/enxame/releases/latest"><img src="https://img.shields.io/github/v/release/RenanMev/enxame?label=vers%C3%A3o&color=e0966e&labelColor=161618" alt="Última versão"></a>
-  <a href="https://github.com/RenanMev/enxame/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RenanMev/enxame/ci.yml?branch=main&label=CI&labelColor=161618" alt="Estado do CI"></a>
+  <a href="https://github.com/RenanMev/enxame/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RenanMev/enxame/ci.yml?branch=dev&label=CI&labelColor=161618" alt="Estado do CI"></a>
   <img src="https://img.shields.io/badge/Linux-.deb-8fc79a?labelColor=161618" alt="Linux: .deb">
   <img src="https://img.shields.io/badge/Windows-pr%C3%A9via-82aadc?labelColor=161618" alt="Windows: prévia">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-uso%20n%C3%A3o%20comercial-a5a5ad?labelColor=161618" alt="Licença: uso não comercial"></a>
