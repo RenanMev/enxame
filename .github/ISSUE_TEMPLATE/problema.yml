@@ -1,0 +1,33 @@
+name: Problema
+description: Algo não funciona como deveria
+labels: [bug]
+body:
+  - type: textarea
+    id: que
+    attributes:
+      label: O que aconteceu
+      description: E o que você esperava. Imagens ajudam, mas confira se não mostram senhas.
+    validations: { required: true }
+  - type: textarea
+    id: como
+    attributes:
+      label: Como repetir
+      placeholder: "1. Abri…\n2. Cliquei em…"
+    validations: { required: true }
+  - type: input
+    id: versao
+    attributes:
+      label: Versão
+      description: A saída de `enxame --version`
+    validations: { required: true }
+  - type: dropdown
+    id: sistema
+    attributes:
+      label: Sistema
+      options: [Linux com Wayland, Linux com X11, Windows 11, Windows 10]
+    validations: { required: true }
+  - type: input
+    id: agente
+    attributes:
+      label: Agente
+      placeholder: Claude Code 2.1, Codex, só o shell…

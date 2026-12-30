@@ -1,0 +1,14 @@
+name: Ideia
+description: Algo que o Enxame poderia fazer
+labels: [enhancement]
+body:
+  - type: textarea
+    id: falta
+    attributes:
+      label: O que falta hoje
+      description: O que você tentou fazer e onde parou.
+    validations: { required: true }
+  - type: textarea
+    id: ideia
+    attributes:
+      label: Como você imagina
